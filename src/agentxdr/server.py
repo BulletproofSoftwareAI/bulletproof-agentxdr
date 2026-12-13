@@ -12,6 +12,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/ledger/verify   auditor | operator  verify the hash chain
   GET  /v1/feed            auditor | operator  recent agent-events
   GET  /v1/alerts          auditor | operator  recent alerts
+  GET  /v1/holds           auditor | operator  steps held (enforce) or that would be held (shadow)
   GET  /v1/stats           auditor | operator  engine, judge and alert counters
   GET  /v1/catalog         auditor | operator  the loaded detection catalog
 
@@ -44,6 +45,7 @@ from .detect import Engine, Judge, detection_dict
 from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
+from .respond.hold import decide
 from ._core.wire import RouterEvent
 
 CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -74,7 +76,7 @@ class Plane:
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
-        self.feeds = FeedPuller(self.ingest, config.feeds_path, config.feed_interval_s)
+        self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s)
         if config.broker_url:
             self.feeds.add_broker(httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if config.router_url:
@@ -88,11 +90,14 @@ class Plane:
             return MemgraphGraph(config.memgraph_uri, config.memgraph_user, config.memgraph_password)
         return InMemoryGraph()
 
-    def ingest(self, raw) -> dict[str, Any]:
+    def ingest(self, raw, *, inline: bool = True) -> dict[str, Any]:
+        """Ingest one step. ``inline`` is True when the caller waits on the
+        answer (the HTTP ingest routes); feed pulls pass False, since a step read
+        from a log has already happened and cannot be held."""
         with self._ingest_lock:
-            return self._ingest(raw)
+            return self._ingest(raw, inline)
 
-    def _ingest(self, raw) -> dict[str, Any]:
+    def _ingest(self, raw, inline: bool = True) -> dict[str, Any]:
         # The raw event (with plaintext) is only ever held here, in memory: the
         # collector signs the minimized copy, the engine reads plaintext for
         # credential patterns and the judge, and emits enum/id-only detections.
@@ -115,8 +120,16 @@ class Plane:
                 self.ledger.append("alert", alert)
                 self.alerter.emit(alert)
                 alerted = True
+        # DEC-07: irreversible, financial, exfiltration and unlabeled tool calls
+        # wait for a verdict in enforce mode. Shadow records what it would hold.
+        disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce",
+                             inline=inline)
+        if disposition.would_hold:
+            self.engine.counters["held" if disposition.held else "would_hold"] += 1
+            self.ledger.append("hold", {"record_id": record["record_id"], "trace_id": stored.trace_id,
+                                        "agent_id": stored.identity.agent_id, **disposition.to_dict()})
         return {"record_id": record["record_id"], "seq": record["seq"],
-                "detections": detections, "alert": alerted}
+                "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
 
     def health(self) -> dict[str, Any]:
         """The health/v1 document: one check per dependency, worst status wins.
@@ -248,6 +261,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None) ->
     @app.get("/v1/alerts")
     def alerts(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
         return {"alerts": plane.records("alert", max(1, min(limit, 1000)))}
+
+    @app.get("/v1/holds")
+    def holds(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
+        return {"holds": plane.records("hold", max(1, min(limit, 1000)))}
 
     @app.get("/v1/stats")
     def stats(_c: TokenEntry = reader) -> dict[str, Any]:

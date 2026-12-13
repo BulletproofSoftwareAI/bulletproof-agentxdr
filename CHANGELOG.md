@@ -4,6 +4,35 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Changed
+
+- **Unlabeled tool calls are held in enforce mode (DEC-07).** A step whose emitter set
+  no consequence used to default to `read_only` (the model default, both normalizers,
+  and every broker decision without an amount), so in enforce mode an unclassified call
+  would have proceeded: fail-open on exactly the calls nobody classified. The
+  consequence is now left unset (unlabeled), and in enforce mode an unlabeled
+  `tool_call` is held for a verdict, the same as an irreversible one. An unknown
+  consequence value is still refused (422).
+- Signed `agent_event` records of unlabeled steps no longer carry
+  `consequence: read_only`; the field is absent. The tier-3 judge is told
+  `consequence: unlabeled`. Tier-1/2 detection rules are unchanged: an unlabeled step
+  still does not count as consequential for `indirect_injection`,
+  `unauthorized_action` or `multi_agent_cascade`.
+- The console shows `consequence: unlabeled` on a tool call with no label.
+
+### Added
+
+- Every ingest answer carries a `disposition` (`action`, `mode`, `inline`,
+  `would_hold`, `reasons`). In enforce mode an inline ingest is `hold` for an
+  unlabeled tool call, an `irreversible` or `financial` step, or an `exfiltration`
+  detection. Shadow (still the default) never holds and reports `would_hold`. Steps
+  pulled from the broker feed or routing log have already happened and are never
+  reported as held (`inline: false`). Each such step gets a signed `hold` ledger
+  record, listed by `GET /v1/holds` (auditor, operator) and counted in
+  `GET /v1/stats` as `held` / `would_hold`. See OPERATIONS.md, "Holds".
+
 ## 0.4.3 — 2026-12-11 — the README installs the release it ships with
 
 ### Fixed

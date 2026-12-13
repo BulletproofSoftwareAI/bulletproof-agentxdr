@@ -172,7 +172,7 @@ class Engine:
         if not (self.judge and self.judge.enabled and text and risky):
             return Evaluation([])
         try:
-            v = self.judge.judge(tool=raw.tool, origin=raw.origin.value, consequence=raw.consequence.value,
+            v = self.judge.judge(tool=raw.tool, origin=raw.origin.value, consequence=raw.consequence.value if raw.consequence else "unlabeled",
                                  objective=self.objectives.get(raw.trace_id), content=text)
         except Exception:  # noqa: BLE001 - fail-open: the judge never blocks ingest
             self.counters["judge_unavailable"] += 1

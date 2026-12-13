@@ -40,7 +40,11 @@ class Origin(str, Enum):
 
 
 class Consequence(str, Enum):
-    """Drives the fail-open vs fail-closed decision in Respond."""
+    """Drives the fail-open vs fail-closed decision in Respond.
+
+    An event the emitter did not label carries no consequence (``None``). It is
+    never assumed to be ``read_only``: in enforce mode an unlabeled tool call is
+    held for a verdict, the same as an irreversible one (DEC-07)."""
 
     read_only = "read_only"
     reversible = "reversible"
@@ -76,7 +80,8 @@ class AgentEvent(BaseModel):
     kind: SpanKind
     identity: Identity
     origin: Origin = Origin.unknown
-    consequence: Consequence = Consequence.read_only
+    consequence: Optional[Consequence] = Field(
+        default=None, description="Consequence class the emitter labeled; None = unlabeled (never read_only by default)")
     tool: Optional[str] = None
     sink_trust: Optional[SinkTrust] = Field(default=None, description="Trust of the destination this step sends data to")
     data_sensitivity: Optional[Sensitivity] = Field(default=None, description="Highest sensitivity of data the step handles")

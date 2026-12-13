@@ -111,9 +111,11 @@ def test_broker_decision_maps_to_a_tool_call_by_its_agent_instance():
     assert ev.fingerprint == "ap-clerk@1"
 
 
-def test_untainted_decision_has_unknown_origin_and_no_amount_is_read_only():
+def test_untainted_decision_has_unknown_origin_and_no_amount_is_unlabeled():
+    # The broker record says nothing about reversibility: without an amount the
+    # step is unlabeled, never assumed read-only (DEC-07).
     ev = from_broker_record(decision(4, "d4"))
-    assert ev.origin == Origin.unknown and ev.consequence == Consequence.read_only
+    assert ev.origin == Origin.unknown and ev.consequence is None
 
 
 @pytest.mark.parametrize("kind", ["control", "observation"])

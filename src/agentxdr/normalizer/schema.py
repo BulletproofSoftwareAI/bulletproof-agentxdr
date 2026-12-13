@@ -3,7 +3,9 @@
 The OTel GenAI operation name maps to a span kind; the `gen_ai.*` attributes
 pass through unchanged on `attrs`. Identity, provenance and consequence are
 lifted from the suite's own extension attributes (`bulletproof.*`) when the
-emitter sets them, and default conservatively when it does not.
+emitter sets them, and default conservatively when it does not: a missing
+origin is ``unknown`` and a missing consequence stays unset (unlabeled), never
+``read_only``. An unknown origin or consequence value is refused.
 """
 
 from __future__ import annotations
@@ -71,6 +73,16 @@ def _enum_or_none(enum, value):
         return None
 
 
+def _consequence(value: Any) -> Consequence | None:
+    """The labeled consequence class, or None when the emitter set none.
+
+    Unlabeled is not read-only: assuming ``read_only`` would fail open on exactly
+    the calls nobody classified. A value outside the enum raises (the caller's
+    error, refused at ingest), as before.
+    """
+    return None if value is None else Consequence(value)
+
+
 def _extensions(attrs: dict[str, Any]) -> dict[str, Any]:
     """The suite's `bulletproof.*` detection fields; unknown values become None."""
     model = attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")
@@ -98,7 +110,7 @@ def from_otel_span(span: dict[str, Any], emitter: str = "otel") -> AgentEvent:
         kind=kind,
         identity=_identity(attrs),
         origin=Origin(attrs.get("bulletproof.origin", "unknown")),
-        consequence=Consequence(attrs.get("bulletproof.consequence", "read_only")),
+        consequence=_consequence(attrs.get("bulletproof.consequence")),
         tool=attrs.get("gen_ai.tool.name"),
         attrs={k: v for k, v in attrs.items() if k.startswith("gen_ai.")},
         emitter=emitter,
@@ -125,7 +137,7 @@ def from_router_event(event: RouterEvent) -> AgentEvent:
         kind=kind,
         identity=_identity(p),
         origin=Origin(p.get("origin", "unknown")),
-        consequence=Consequence(p.get("consequence", "read_only")),
+        consequence=_consequence(p.get("consequence")),
         tool=p.get("tool") or p.get("verb"),
         attrs={k: v for k, v in p.items() if k.startswith("gen_ai.")},
         emitter=event.source,
@@ -159,7 +171,8 @@ def from_broker_record(record: dict[str, Any],
     decision went through the broker's authority check, so it carries a token
     (the decision id) scoped to its own verb. A tainted request is treated as
     coming from tool content; otherwise origin is unknown. Only an amount
-    makes a step financial: the record says nothing about reversibility.
+    makes a step financial: the record says nothing about reversibility, so a
+    decision without an amount is left unlabeled (not read-only).
     ``agent_of`` maps a decision id to the agent instance that made it, so the
     delegating agent of a chained decision can be named (unknown parents are left
     unset).
@@ -200,7 +213,7 @@ def from_broker_record(record: dict[str, Any],
         identity=Identity(agent_id=instance, token_id=str(record["decision_id"]), scope=verb,
                           delegated_by=delegated_by),
         origin=Origin.tool_content if context.get("tainted") else Origin.unknown,
-        consequence=Consequence.financial if context.get("amount") is not None else Consequence.read_only,
+        consequence=Consequence.financial if context.get("amount") is not None else None,
         tool=verb,
         data_sensitivity=_enum_or_none(Sensitivity, resource.get("classification")),
         fingerprint=f"{agent_class}@{principal.get('agent_version')}" if agent_class else None,

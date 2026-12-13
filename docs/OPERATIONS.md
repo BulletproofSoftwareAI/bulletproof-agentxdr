@@ -41,7 +41,7 @@ Environment:
 | --- | --- | --- |
 | `AGENTXDR_DATA_DIR` | `.agentxdr` | node key, privacy key, tokens + ledger location |
 | `AGENTXDR_TOKENS_FILE` | `<data dir>/tokens.yaml` | this node's API tokens: `{tokens: [{name, sha256, roles}]}` |
-| `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts |
+| `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled (and Respond uses it in Phase 2) |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
@@ -113,7 +113,7 @@ compared in constant time. With no tokens file every protected endpoint answers
 | `auditor` | `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` |
 | `operator` | everything `auditor` can (response actions arrive in Phase 2) |
 
-`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/stats` and `GET /v1/catalog`.
+`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/stats` and `GET /v1/catalog`.
 
 ```bash
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
@@ -157,6 +157,40 @@ Unknown `gen_ai.*` attributes are digested by default. See `agentxdr/privacy.py`
 ```bash
 agentxdr verify-ledger   # exits non-zero and names the first broken seq if tampered
 ```
+
+## Holds
+
+Every ingest answer carries a `disposition`:
+
+```json
+{"action": "hold", "mode": "enforce", "inline": true, "would_hold": true, "reasons": ["unlabeled_tool_call"]}
+```
+
+A step waits for a verdict (DEC-07; the PRD's response ADR) when any of these hold:
+
+| Reason | When |
+| --- | --- |
+| `unlabeled_tool_call` | a `tool_call` whose emitter set no consequence. Unlabeled is not read-only: nobody said it is safe. |
+| `irreversible` | consequence `irreversible` |
+| `financial` | consequence `financial` (the broker feed marks a decision financial when it carries an amount) |
+| `exfiltration` | the `exfiltration` detection fired (sensitive or secret data to an untrusted sink, or the judge's data-exfiltration reason), whatever the consequence |
+
+`action` is `hold` only in `enforce` mode and only on an inline ingest
+(`POST /v1/ingest/otel`, `POST /v1/ingest/router`), where the caller waits on the
+answer. A step pulled from the broker feed or the routing log has already
+happened: it is recorded with `inline: false` and never reported as held. In
+`shadow` mode `action` is always `allow`, and `would_hold` with `reasons` show
+what enforce mode would have held.
+
+Each step with a reason gets a signed `hold` ledger record (`GET /v1/holds`),
+and `GET /v1/stats` counts them as `held` or `would_hold`. AgentXDR decides; the
+policy enforcement point (the broker) is what holds the action until a verdict
+returns. A labeled `read_only` or `reversible` step with no exfiltration
+detection proceeds (fail-open, out-of-band).
+
+Emitters should set `bulletproof.consequence` (OTel) or `consequence` (router
+payload) on every tool call. Before turning on `enforce`, read `GET /v1/holds`
+in shadow: every `unlabeled_tool_call` there would be held.
 
 ## Rollout
 

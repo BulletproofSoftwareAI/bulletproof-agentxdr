@@ -228,7 +228,9 @@ function renderSessions(d) {
     if (s.delegatedBy) h.append(el('span', 'muted', `delegated by ${s.delegatedBy}`));
     const facts = el('div', 'facts');
     if (s.origin) facts.append(pill(`origin: ${s.origin}`, s.origin === 'tool_content' ? 'sev-medium' : ''));
-    if (s.consequence) facts.append(pill(`consequence: ${s.consequence}`));
+    // An unlabeled step is not read-only (DEC-07): show it, do not hide it.
+    if (s.kind === 'tool_call' || s.consequence) facts.append(pill(`consequence: ${s.consequence || 'unlabeled'}`,
+                                                                    s.consequence ? '' : 'sev-medium'));
     if (s.sink) facts.append(pill(`sink: ${s.sink}`));
     if (s.sensitivity) facts.append(pill(`data: ${s.sensitivity}`));
     facts.append(el('span', 'muted mono', `seq ${s.seq}`));

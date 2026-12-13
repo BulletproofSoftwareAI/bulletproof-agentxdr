@@ -6,6 +6,23 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (broker check)
+
+- `POST /v1/check` (role `ingest`): the hold question without recording a step, for the
+  authz-broker's pre-decision hold check. Runs the stateless tier-1 rules only (no
+  session graph, rate counters, judge or alert) and writes one signed `check` record, so
+  each broker decision is recorded once (from the broker feed) instead of twice. Holds
+  from checks are listed by `GET /v1/holds`; `GET /v1/stats` counts `checked`.
+- Broker feed records now read the caller's `context.consequence` label (an amount still
+  makes a step financial; an unknown label is unlabeled) and, when the broker ran its
+  hold check, the sink trust and data sensitivity it sent, so exfiltration through the
+  broker is detected and alerted on the recorded step.
+
+### Changed (broker check)
+
+- A step pulled from a feed no longer writes a `hold` ledger record (it can never be held,
+  and the broker's check records its hold); it is counted as `feed_would_hold`.
+
 ### Changed
 
 - **Unlabeled tool calls are held in enforce mode (DEC-07).** A step whose emitter set

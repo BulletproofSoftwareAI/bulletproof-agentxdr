@@ -170,9 +170,12 @@ def from_broker_record(record: dict[str, Any],
     names, so a session is one agent instance's decisions in order. Every
     decision went through the broker's authority check, so it carries a token
     (the decision id) scoped to its own verb. A tainted request is treated as
-    coming from tool content; otherwise origin is unknown. Only an amount
-    makes a step financial: the record says nothing about reversibility, so a
-    decision without an amount is left unlabeled (not read-only).
+    coming from tool content; otherwise origin is unknown. An amount makes a
+    step financial; otherwise the consequence is the caller's
+    ``context.consequence`` label when the broker recorded one, and unlabeled
+    (not read-only) when it did not. When the broker ran its AgentXDR hold
+    check, the record's ``hold`` carries the sink trust and the data
+    sensitivity it sent (mapped by the broker's policy), and those are used.
     ``agent_of`` maps a decision id to the agent instance that made it, so the
     delegating agent of a chained decision can be named (unknown parents are left
     unset).
@@ -203,6 +206,10 @@ def from_broker_record(record: dict[str, Any],
         agent_class = None
     verb = action.get("verb")
     parent = str(chain[-1]) if chain else None
+    # When the broker ran its AgentXDR hold check it records what it sent about
+    # the data flow; that is what lets the exfiltration rule see a broker step.
+    hold = record.get("hold") if isinstance(record.get("hold"), dict) else {}
+    sensitivity = hold.get("data_sensitivity") if "data_sensitivity" in hold else resource.get("classification")
     delegated_by = agent_of(parent) if (parent and agent_of) else None
     return AgentEvent(
         trace_id=f"aab:{instance}",
@@ -213,9 +220,11 @@ def from_broker_record(record: dict[str, Any],
         identity=Identity(agent_id=instance, token_id=str(record["decision_id"]), scope=verb,
                           delegated_by=delegated_by),
         origin=Origin.tool_content if context.get("tainted") else Origin.unknown,
-        consequence=Consequence.financial if context.get("amount") is not None else None,
+        consequence=(Consequence.financial if context.get("amount") is not None
+                     else _enum_or_none(Consequence, context.get("consequence"))),
         tool=verb,
-        data_sensitivity=_enum_or_none(Sensitivity, resource.get("classification")),
+        sink_trust=_enum_or_none(SinkTrust, hold.get("sink_trust")),
+        data_sensitivity=_enum_or_none(Sensitivity, sensitivity),
         fingerprint=f"{agent_class}@{principal.get('agent_version')}" if agent_class else None,
         emitter="authz-broker",
     )

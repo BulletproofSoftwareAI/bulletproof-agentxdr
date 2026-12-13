@@ -8,7 +8,7 @@
 # data volume. Needs Docker with the compose plugin.
 set -eu
 
-VERSION=0.4.3
+VERSION=0.4.4
 IMAGE=ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:$VERSION
 IDENTITY='^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v'
 ISSUER=https://token.actions.githubusercontent.com
@@ -31,7 +31,7 @@ cat > compose.yaml <<'COMPOSE'
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.3}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.4}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"

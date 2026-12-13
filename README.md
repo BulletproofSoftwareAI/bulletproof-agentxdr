@@ -39,7 +39,7 @@ package both components depend on.
 AgentXDR installs and runs on its own; it needs only Docker with the compose plugin.
 
 ```bash
-curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/download/v0.4.3/install.sh
+curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/download/v0.4.4/install.sh
 sh install.sh
 ```
 
@@ -53,7 +53,7 @@ The image is `ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:<version>` (amd
 arm64, non-root, read-only), signed keyless by this repo's release workflow:
 
 ```bash
-cosign verify ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:0.4.3 \
+cosign verify ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:0.4.4 \
   --certificate-identity-regexp '^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -95,7 +95,7 @@ curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 | 2 | Response via broker freeze/escalations | `respond/` |
 | 3 | A2A/delegation detections, SIEM federation, multi-tenant | — |
 
-Released: **0.4.3** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name) — see [CHANGELOG.md](CHANGELOG.md).
+Released: **0.4.4** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check) — see [CHANGELOG.md](CHANGELOG.md).
 
 Design rationale and the full PRD: the AgentXDR PRD doc (see `docs/PRD.md`).
 

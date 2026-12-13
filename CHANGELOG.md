@@ -4,9 +4,13 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.4.4 — 2026-12-13 — enforce mode holds unlabeled tool calls; the broker's hold check
 
-### Added (broker check)
+A patch version, as chosen for this release (0.5.0 is the release that removes the `agentdr`
+aliases). Shadow, the default, still acts on nothing: what changes there is what is recorded
+(unlabeled steps no longer say `read_only`, holds are recorded) and two new endpoints.
+
+### Added (the broker's hold check)
 
 - `POST /v1/check` (role `ingest`): the hold question without recording a step, for the
   authz-broker's pre-decision hold check. Runs the stateless tier-1 rules only (no
@@ -17,11 +21,6 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   makes a step financial; an unknown label is unlabeled) and, when the broker ran its
   hold check, the sink trust and data sensitivity it sent, so exfiltration through the
   broker is detected and alerted on the recorded step.
-
-### Changed (broker check)
-
-- A step pulled from a feed no longer writes a `hold` ledger record (it can never be held,
-  and the broker's check records its hold); it is counted as `feed_would_hold`.
 
 ### Changed
 
@@ -38,6 +37,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   still does not count as consequential for `indirect_injection`,
   `unauthorized_action` or `multi_agent_cascade`.
 - The console shows `consequence: unlabeled` on a tool call with no label.
+- A step pulled from a feed writes no `hold` ledger record (it can never be held, and the
+  broker's check records its hold); it is counted as `feed_would_hold`.
 
 ### Added
 
@@ -46,8 +47,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   unlabeled tool call, an `irreversible` or `financial` step, or an `exfiltration`
   detection. Shadow (still the default) never holds and reports `would_hold`. Steps
   pulled from the broker feed or routing log have already happened and are never
-  reported as held (`inline: false`). Each such step gets a signed `hold` ledger
-  record, listed by `GET /v1/holds` (auditor, operator) and counted in
+  reported as held (`inline: false`). Each inline step with a reason gets a signed
+  `hold` ledger record, listed by `GET /v1/holds` (auditor, operator) and counted in
   `GET /v1/stats` as `held` / `would_hold`. See OPERATIONS.md, "Holds".
 
 ## 0.4.3 — 2026-12-11 — the README installs the release it ships with

@@ -8,6 +8,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /console/{app.js,console.css}   public static assets (strict CSP)
   POST /v1/ingest/router   ingest              ingest one bulletproof-event-router event
   POST /v1/ingest/otel     ingest              ingest one OTel GenAI span
+  POST /v1/check           ingest              hold check before a decision (router shape; not recorded as a step)
   GET  /v1/records/{id}    auditor | operator  read one signed ledger record
   GET  /v1/ledger/verify   auditor | operator  verify the hash chain
   GET  /v1/feed            auditor | operator  recent agent-events
@@ -42,6 +43,7 @@ from .collector import Collector
 from .collector.feeds import FeedPuller
 from .config import Config
 from .detect import Engine, Judge, detection_dict
+from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
@@ -125,11 +127,47 @@ class Plane:
         disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce",
                              inline=inline)
         if disposition.would_hold:
-            self.engine.counters["held" if disposition.held else "would_hold"] += 1
-            self.ledger.append("hold", {"record_id": record["record_id"], "trace_id": stored.trace_id,
-                                        "agent_id": stored.identity.agent_id, **disposition.to_dict()})
+            if inline:
+                self.engine.counters["held" if disposition.held else "would_hold"] += 1
+                self.ledger.append("hold", {"record_id": record["record_id"], "trace_id": stored.trace_id,
+                                            "agent_id": stored.identity.agent_id, **disposition.to_dict()})
+            else:
+                # A step read from a feed already happened and can never be held,
+                # and the broker's own pre-decision check (POST /v1/check) is
+                # where its hold is recorded: count it, write no second hold.
+                self.engine.counters["feed_would_hold"] += 1
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
+
+    def check(self, raw) -> dict[str, Any]:
+        """Answer "must this step wait for a verdict?" without recording it as a step.
+
+        For a policy enforcement point that asks before it decides (the broker's
+        hold check) and whose decision this node then reads from its feed: the
+        step is recorded once, as the feed's agent_event, so session state,
+        baselines and alerts count it once. The check runs the stateless tier-1
+        rules only (no graph, no rate counters, no judge, no alert) and is
+        itself a signed ``check`` record, so a check is never invisible.
+        """
+        with self._ingest_lock:
+            dets = merge_detections(self.engine.tier1(raw, content_text(raw)))
+            detections = [detection_dict(d) for d in dets]
+            disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce")
+            self.engine.counters["checked"] += 1
+            record = self.ledger.append("check", {
+                "span_id": raw.span_id, "trace_id": raw.trace_id, "agent_id": raw.identity.agent_id,
+                "kind": raw.kind.value, "tool": raw.tool, "emitter": raw.emitter,
+                "consequence": raw.consequence.value if raw.consequence else None,
+                "sink_trust": raw.sink_trust.value if raw.sink_trust else None,
+                "data_sensitivity": raw.data_sensitivity.value if raw.data_sensitivity else None,
+                "catalog_version": self.engine.catalog.version,
+                "detections": detections, "disposition": disposition.to_dict()})
+            if disposition.would_hold:
+                self.engine.counters["held" if disposition.held else "would_hold"] += 1
+                self.ledger.append("hold", {"record_id": record["record_id"], "trace_id": raw.trace_id,
+                                            "agent_id": raw.identity.agent_id, **disposition.to_dict()})
+            return {"record_id": record["record_id"], "seq": record["seq"],
+                    "detections": detections, "disposition": disposition.to_dict()}
 
     def health(self) -> dict[str, Any]:
         """The health/v1 document: one check per dependency, worst status wins.
@@ -238,6 +276,11 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None) ->
     @app.post("/v1/ingest/router")
     def ingest_router(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:
         return plane.ingest(normalized(lambda: from_router_event(RouterEvent(**body))))
+
+    @app.post("/v1/check")
+    def check(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:
+        # Router-shaped, like /v1/ingest/router; evaluated, not recorded as a step.
+        return plane.check(normalized(lambda: from_router_event(RouterEvent(**body))))
 
     @app.post("/v1/ingest/otel")
     def ingest_otel(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:

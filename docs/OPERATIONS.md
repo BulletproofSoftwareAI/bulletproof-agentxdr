@@ -175,15 +175,28 @@ A step waits for a verdict (DEC-07; the PRD's response ADR) when any of these ho
 | `financial` | consequence `financial` (the broker feed marks a decision financial when it carries an amount) |
 | `exfiltration` | the `exfiltration` detection fired (sensitive or secret data to an untrusted sink, or the judge's data-exfiltration reason), whatever the consequence |
 
-`action` is `hold` only in `enforce` mode and only on an inline ingest
-(`POST /v1/ingest/otel`, `POST /v1/ingest/router`), where the caller waits on the
-answer. A step pulled from the broker feed or the routing log has already
-happened: it is recorded with `inline: false` and never reported as held. In
-`shadow` mode `action` is always `allow`, and `would_hold` with `reasons` show
-what enforce mode would have held.
+`action` is `hold` only in `enforce` mode and only on an inline call
+(`POST /v1/ingest/otel`, `POST /v1/ingest/router`, `POST /v1/check`), where the
+caller waits on the answer. A step pulled from the broker feed or the routing
+log has already happened: it is never reported as held, gets no `hold` record,
+and is counted as `feed_would_hold`. In `shadow` mode `action` is always
+`allow`, and `would_hold` with `reasons` show what enforce mode would have held.
 
-Each step with a reason gets a signed `hold` ledger record (`GET /v1/holds`),
-and `GET /v1/stats` counts them as `held` or `would_hold`. AgentXDR decides; the
+Each inline step with a reason gets a signed `hold` ledger record
+(`GET /v1/holds`), and `GET /v1/stats` counts them as `held` or `would_hold`.
+
+### The broker's check (`POST /v1/check`)
+
+The authz-broker asks before it decides (its `AAB_AGENTXDR_URL` hold check),
+then this node reads the decision from the broker feed. `POST /v1/check` takes
+the same router shape as `/v1/ingest/router` (role `ingest`) and answers the
+same `disposition`, but does not record a step: it runs the stateless tier-1
+rules only (no session graph, rate counters, judge or alert) and writes one
+signed `check` record (ids, consequence, sink trust, sensitivity, detections,
+disposition; no content). The decision itself is recorded once, from the feed,
+and that record carries the caller's `context.consequence` label and the sink
+trust and data sensitivity the broker sent (its `hold` field), so detection and
+alerts on the recorded step see them. `GET /v1/stats` counts checks as `checked`. AgentXDR decides; the
 policy enforcement point (the broker) is what holds the action until a verdict
 returns. A labeled `read_only` or `reversible` step with no exfiltration
 detection proceeds (fail-open, out-of-band).

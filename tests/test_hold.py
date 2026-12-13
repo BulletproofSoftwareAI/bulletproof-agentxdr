@@ -205,16 +205,16 @@ def test_shadow_is_the_default_and_never_holds(node, monkeypatch):
     assert counters["would_hold"] == 1 and "held" not in counters
 
 
-def test_a_feed_pulled_step_is_recorded_but_not_held(node, enforce):
+def test_a_feed_pulled_step_is_counted_but_not_held_or_recorded_as_a_hold(node, enforce):
     app, client, _, rd = node
     plane = app.state.plane
     record = {"kind": "decision", "decision_id": "d9", "ts": "2026-12-13T00:00:00Z",
               "principal": {"agent_class": "c", "agent_version": "1", "agent_instance": "i"},
               "action": {"verb": "delete"}, "context": {}}
     plane.feeds._ingest(from_broker_record(record))
-    holds = client.get("/v1/holds", headers=rd).json()["holds"]
-    assert len(holds) == 1 and holds[0]["action"] == "allow" and holds[0]["inline"] is False
-    assert holds[0]["reasons"] == ["unlabeled_tool_call"]
+    # It already happened, and the broker's pre-decision check records its hold.
+    assert client.get("/v1/holds", headers=rd).json()["holds"] == []
+    assert client.get("/v1/stats", headers=rd).json()["counters"]["feed_would_hold"] == 1
 
 
 def test_holds_endpoint_needs_reader_role(node):

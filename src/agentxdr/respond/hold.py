@@ -13,8 +13,10 @@ and the policy enforcement point is what actually holds the action.
 
 Only an inline ingest can hold: the caller is waiting on the response and can
 act on it. A step pulled from a feed (the broker's decision log, event-router's
-routing log) has already happened, so it is never reported as held; it carries
-``would_hold`` and ``inline: false`` so the record still shows it.
+routing log) has already happened, so it is never reported as held; its answer
+carries ``would_hold`` and ``inline: false``, and it is counted as
+``feed_would_hold`` without a ``hold`` ledger record (a broker that checks
+before it decides has its hold recorded by ``POST /v1/check``).
 
 Shadow mode (the default) never holds. It reports ``would_hold`` and the same
 reasons, so the shadow record measures what enforce mode would stop before

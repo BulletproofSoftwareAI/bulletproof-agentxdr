@@ -4,7 +4,13 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
+
+A patch version, as chosen for this release (0.5.0 stays the release that removes the
+`agentdr` aliases). Shadow, the default, still acts on nothing, and with no
+`AGENTXDR_BROKER_CONTAIN_TOKEN` playbooks are alert-only. The one removal is
+`Responder.step_up()`, a Python method that could never succeed. Containment works with
+broker 0.3.1 (`operator` token) and broker 0.4.0 (`responder` token).
 
 ### Added (Phase 2: human step-up, C2.5)
 

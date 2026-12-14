@@ -37,7 +37,7 @@ where = ["src"]
 include = ["agentxdr*", "agentdr"]
 
 [tool.setuptools.package-data]
-agentxdr = ["console/*.html", "console/*.css", "console/*.js", "detect/*.yaml"]
+agentxdr = ["console/*.html", "console/*.css", "console/*.js", "detect/*.yaml", "respond/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

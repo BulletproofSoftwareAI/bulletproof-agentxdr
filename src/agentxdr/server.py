@@ -14,6 +14,9 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/feed            auditor | operator  recent agent-events
   GET  /v1/alerts          auditor | operator  recent alerts
   GET  /v1/holds           auditor | operator  steps held (enforce) or that would be held (shadow)
+  GET  /v1/responses       auditor | operator  playbook responses (alert, contain, release)
+  GET  /v1/playbooks       auditor | operator  the loaded response playbooks
+  POST /v1/release         operator            unfreeze an agent class this node froze, or cancel an owed freeze
   GET  /v1/stats           auditor | operator  engine, judge and alert counters
   GET  /v1/catalog         auditor | operator  the loaded detection catalog
 
@@ -33,6 +36,7 @@ from typing import Any
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from ._core.crypto import SigningKey
@@ -47,9 +51,13 @@ from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
+from .respond.actions import Responder
 from .respond.hold import decide
+from .respond.playbooks import Link, PlaybookRunner, Playbooks
+
 from ._core.wire import RouterEvent
 
+BROKER_EMITTER = "authz-broker"  # from_broker_record's emitter; only the broker feed maps to it
 CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CONSOLE_ASSETS = {"app.js": "text/javascript", "console.css": "text/css"}
@@ -57,10 +65,16 @@ CONSOLE_ASSETS = {"app.js": "text/javascript", "console.css": "text/css"}
 HEALTH_RANK = {"off": 0, "ok": 0, "degraded": 1, "down": 2}
 
 
+class ReleaseBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_class: str = Field(..., min_length=1, max_length=128)
+    reason: str = Field("", max_length=500)
+
+
 class Plane:
     """Holds the node's ledger, collector, detection engine and correlator."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, broker_client: httpx.Client | None = None):
         self.config = config
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if config.key_path.exists():
@@ -74,13 +88,23 @@ class Plane:
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
         self.alerter = Alerter(config.alert_threshold, config.alert_webhook, config.alert_webhook_token)
+        # Containment needs both a broker URL and its own operator-role token;
+        # without them every playbook is alert-only (C2.1). The Responder always
+        # calls the broker: the runner decides whether enforce mode lets it.
+        link = Link()
+        if config.broker_url and config.broker_contain_token:
+            link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
+                                       client=broker_client)
+        self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
+                                        self.engine.counters)
+        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger if r["kind"] == "response")
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s)
         if config.broker_url:
-            self.feeds.add_broker(httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
+            self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if config.router_url:
             self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token)
 
@@ -103,6 +127,9 @@ class Plane:
         # The raw event (with plaintext) is only ever held here, in memory: the
         # collector signs the minimized copy, the engine reads plaintext for
         # credential patterns and the judge, and emits enum/id-only detections.
+        # A freeze an earlier broker outage left owed (no-op unless one is
+        # pending and the back-off window has passed).
+        self.responses.retry_pending(self.engine.mode())
         stored, record = self.collector.ingest_event(raw)
         self.graph.add_event(stored)
         evaluation = self.engine.evaluate(raw, stored)
@@ -122,6 +149,16 @@ class Plane:
                 self.ledger.append("alert", alert)
                 self.alerter.emit(alert)
                 alerted = True
+            # C2.1: each playbook a detection fires runs and is recorded,
+            # including a step taken from a feed (containment after the fact).
+            self.responses.run(record_id=record["record_id"], trace_id=stored.trace_id,
+                               agent_id=stored.identity.agent_id, agent_class=stored.identity.agent_class,
+                               # Only a step pulled from the broker's feed carries an
+                               # identity the broker verified; HTTP ingest is inline and
+                               # its source/emitter is whatever the caller wrote.
+                               identity_verified=(not inline and stored.emitter == BROKER_EMITTER),
+                               mode=self.engine.mode(),
+                               detections=detections, alerted=alerted)
         # DEC-07: irreversible, financial, exfiltration and unlabeled tool calls
         # wait for a verdict in enforce mode. Shadow records what it would hold.
         disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce",
@@ -201,6 +238,16 @@ class Plane:
                                "detail": f"last pull failed ({f['last_error']}); cursor {f['cursor']}"})
             else:
                 checks.append({"name": label, "status": "ok", "detail": f"cursor {f['cursor']}"})
+        link = self.responses.link
+        if not link.configured:
+            checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
+        elif link.last_ok is False:
+            checks.append({"name": "containment", "status": "degraded",
+                           "detail": "last broker freeze or unfreeze failed"})
+        else:
+            checks.append({"name": "containment", "status": "ok",
+                           "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
+                                                                         else ", shadow: will not act")})
         if not self.alerter.webhook:
             checks.append({"name": "alert_webhook", "status": "off", "detail": "not configured"})
         elif self.alerter.delivery_ok is False:
@@ -234,9 +281,10 @@ def role(*allowed: str):
     return dep
 
 
-def build_app(config: Config | None = None, tokens: TokenStore | None = None) -> FastAPI:
+def build_app(config: Config | None = None, tokens: TokenStore | None = None,
+              broker_client: httpx.Client | None = None) -> FastAPI:
     config = config or Config.from_env()
-    plane = Plane(config)
+    plane = Plane(config, broker_client=broker_client)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -252,6 +300,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None) ->
     app.state.tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
     ingester = Depends(role("ingest"))
     reader = Depends(role("auditor", "operator"))
+    operator = Depends(role("operator"))
 
     @app.get("/health")
     def health():
@@ -308,6 +357,32 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None) ->
     @app.get("/v1/holds")
     def holds(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
         return {"holds": plane.records("hold", max(1, min(limit, 1000)))}
+
+    @app.get("/v1/responses")
+    def responses(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
+        return {"responses": plane.records("response", max(1, min(limit, 1000)))}
+
+    @app.get("/v1/playbooks")
+    def playbooks(_c: TokenEntry = reader) -> dict[str, Any]:
+        p = plane.responses.playbooks
+        return {"version": p.version, "containment_link": plane.responses.link.configured,
+                "playbooks": [{"id": pb.id, "signals": list(pb.signals), "actions": list(pb.actions),
+                               "description": pb.description} for pb in p.playbooks]}
+
+    @app.post("/v1/release")
+    def release(body: ReleaseBody, caller: TokenEntry = operator) -> dict[str, Any]:
+        # A human's call: unfreeze at the broker, recorded as a signed response.
+        try:
+            return plane.responses.release(body.agent_class, actor=caller.name, reason=body.reason)
+        except KeyError:
+            raise HTTPException(409, "not contained by this node; lift a broker-side freeze at the broker") from None
+        except LookupError:
+            raise HTTPException(409, "containment link not configured "
+                                     "(AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN)") from None
+        except httpx.HTTPStatusError as err:
+            raise HTTPException(502, f"broker refused the unfreeze ({err.response.status_code})") from None
+        except httpx.HTTPError as err:
+            raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
 
     @app.get("/v1/stats")
     def stats(_c: TokenEntry = reader) -> dict[str, Any]:

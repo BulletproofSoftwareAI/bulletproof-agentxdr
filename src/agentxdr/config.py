@@ -8,6 +8,9 @@ AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
 AGENTXDR_MODE       shadow | enforce (default shadow)
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
+AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment (operator role at the
+                    broker: /v1/freeze, /v1/unfreeze). Unset = alert-only; with it,
+                    the broker URL and enforce mode, playbooks can freeze an agent
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
@@ -64,6 +67,7 @@ class Config:
     router_url: str | None = None
     router_token: str | None = None
     feed_interval_s: float = 5.0
+    broker_contain_token: str | None = None
 
     @property
     def feeds_path(self) -> Path:
@@ -107,4 +111,5 @@ class Config:
             router_url=_env("ROUTER_URL") or None,
             router_token=_env("ROUTER_TOKEN") or None,
             feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),
+            broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
         )

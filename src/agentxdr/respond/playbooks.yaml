@@ -1,0 +1,79 @@
+# AgentXDR response playbooks: versioned content, not code (PRD: "Playbooks are
+# versioned content, not code").
+#
+# A playbook fires when any of its `signals` (detection catalog ids) is raised
+# on a step. Its `actions` run in order of force. The actions this version can
+# run:
+#
+#   alert     record that the step was alerted on (or that its detections were
+#             below AGENTXDR_ALERT_THRESHOLD); runs in every deployment
+#   contain   freeze the caller's agent class at the authz broker
+#             (POST /v1/freeze). Only acts in enforce mode with
+#             AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN set;
+#             otherwise it is recorded as would_contain / not acted, so a
+#             standalone node is alert-only.
+#
+# The rest of the PRD's ladder (step-up, revoke, memory rollback, quarantine)
+# arrives with the tasks that build it (C2.5, C2.4); an action name this
+# version cannot run is refused when the file loads, never skipped silently.
+#
+# Every detection in the catalog must be covered by at least one playbook.
+# Bump `version` on any change; every response record carries it.
+#
+# `contain` only acts on a deterministic (tier-1) detection over the step
+# itself, on an identity the broker verified: evidence that only a broker-feed
+# step carries. A tier-2 or tier-3 detection rests on session state or a judge
+# that unverified ingest can feed, so it never freezes anyone.
+#
+# Defaults (conservative, listed for sign-off): only exfiltration (PRD: "block +
+# revoke token") contains. multi_agent_cascade (PRD: "contain identity") is
+# alert-only until the delegation graph keeps verified edges apart from
+# asserted ones: today any ingest caller can assert a delegation. runaway_loop
+# and goal_drift (PRD: "freeze session") are alert-only: a loop threshold or an
+# LLM judge verdict is not trusted to freeze an identity on its own.
+version: 1
+playbooks:
+  - id: contain-exfiltration
+    signals: [exfiltration]
+    actions: [alert, contain]
+    description: Sensitive or secret data sent to an untrusted sink. Freeze the caller's agent class.
+
+  - id: alert-cascade
+    signals: [multi_agent_cascade]
+    actions: [alert]
+    description: Delegation edges can be asserted by any ingest caller; alert-only until verified edges exist.
+
+  - id: alert-indirect-injection
+    signals: [indirect_injection]
+    actions: [alert]
+    description: The hold (DEC-07) stops the consequential step; step-up arrives with C2.5.
+
+  - id: alert-scope-violation
+    signals: [scope_violation]
+    actions: [alert]
+    description: The broker already refuses out-of-scope calls inline.
+
+  - id: alert-unauthorized-action
+    signals: [unauthorized_action]
+    actions: [alert]
+    description: The hold (DEC-07) stops the step for a human verdict.
+
+  - id: alert-goal-drift
+    signals: [goal_drift]
+    actions: [alert]
+    description: Judge-raised; alert-only until judge verdicts are trusted to freeze.
+
+  - id: alert-memory-poisoning
+    signals: [memory_poisoning]
+    actions: [alert]
+    description: Rollback and quarantine arrive with C2.4.
+
+  - id: alert-runaway-loop
+    signals: [runaway_loop]
+    actions: [alert]
+    description: Threshold-raised; alert-only until a throttle exists.
+
+  - id: alert-secret-in-content
+    signals: [secret_in_content]
+    actions: [alert]
+    description: A credential pattern in content.

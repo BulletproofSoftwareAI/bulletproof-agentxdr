@@ -1,8 +1,15 @@
 """Response actions: thin client over the broker's existing control plane.
 
-Contain-by-identity is the broker's `/v1/freeze`; human step-up is its
-`/v1/escalations`. AgentXDR does not re-implement enforcement — it decides, and
-calls these.
+Contain-by-identity is the broker's ``POST /v1/freeze``, undone by
+``POST /v1/unfreeze``; both take exactly one of ``agent_instance`` or
+``agent_class`` and need a token with the broker's ``operator`` role. AgentXDR
+freezes the class: the broker binds keys to classes, while an instance is a
+name the agent chooses (see :mod:`agentxdr.respond.playbooks`). AgentXDR
+does not re-implement enforcement: it decides, and calls these.
+
+Human step-up (``step_up``) is not wired yet (C2.5): the broker opens an
+escalation itself when ``/v1/decide`` answers ``escalate``, and offers no route
+to open one from outside, so the call below has no broker endpoint to reach.
 """
 
 from __future__ import annotations
@@ -13,30 +20,36 @@ import httpx
 
 
 class Responder:
-    def __init__(self, broker_url: str, token: Optional[str] = None, enforce: bool = False):
+    """Calls the broker. ``client`` is injectable so tests can point it at a broker app."""
+
+    def __init__(self, broker_url: str, token: Optional[str] = None, enforce: bool = False,
+                 client: Optional[httpx.Client] = None, timeout_s: float = 3.0):
         self._url = broker_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._enforce = enforce
+        self._client = client or httpx.Client(timeout=timeout_s)
 
-    def contain(self, principal: str, reason: str) -> dict[str, Any]:
-        """Freeze a principal at the broker (the identity-bound kill switch).
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        resp = self._client.post(f"{self._url}{path}", json=body, headers=self._headers)
+        resp.raise_for_status()
+        return resp.json()
 
-        In shadow mode, records the intent without calling the broker.
+    def contain(self, agent_class: str, reason: str) -> dict[str, Any]:
+        """Freeze one agent class at the broker (the identity-bound kill switch).
+
+        In shadow mode, returns the intent without calling the broker.
         """
-        action = {"action": "freeze", "principal": principal, "reason": reason}
+        action = {"action": "freeze", "agent_class": agent_class, "reason": reason}
         if not self._enforce:
             return {"shadow": True, **action}
-        resp = httpx.post(f"{self._url}/v1/freeze", json={"principal": principal, "reason": reason},
-                          headers=self._headers, timeout=5.0)
-        resp.raise_for_status()
-        return {"shadow": False, **action, "broker": resp.json()}
+        return {"shadow": False, **action,
+                "broker": self._post("/v1/freeze", {"agent_class": agent_class, "reason": reason[:500]})}
+
+    def release(self, agent_class: str, reason: str) -> dict[str, Any]:
+        """Unfreeze one agent class at the broker. A human's call, in any mode."""
+        return {"action": "unfreeze", "agent_class": agent_class, "reason": reason,
+                "broker": self._post("/v1/unfreeze", {"agent_class": agent_class, "reason": reason[:500]})}
 
     def step_up(self, principal: str, request: dict[str, Any]) -> dict[str, Any]:
-        """Open a broker escalation for a human to approve or reject."""
-        action = {"action": "escalate", "principal": principal, "request": request}
-        if not self._enforce:
-            return {"shadow": True, **action}
-        resp = httpx.post(f"{self._url}/v1/escalations", json={"principal": principal, "request": request},
-                          headers=self._headers, timeout=5.0)
-        resp.raise_for_status()
-        return {"shadow": False, **action, "broker": resp.json()}
+        """Not wired (C2.5): the broker has no route to open an escalation from outside."""
+        raise NotImplementedError("step-up is C2.5: the broker offers no route to open an escalation")

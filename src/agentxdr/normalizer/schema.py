@@ -218,7 +218,7 @@ def from_broker_record(record: dict[str, Any],
         ts=str(record["ts"]),
         kind=SpanKind.tool_call,
         identity=Identity(agent_id=instance, token_id=str(record["decision_id"]), scope=verb,
-                          delegated_by=delegated_by),
+                          delegated_by=delegated_by, agent_class=agent_class),
         origin=Origin.tool_content if context.get("tainted") else Origin.unknown,
         consequence=(Consequence.financial if context.get("amount") is not None
                      else _enum_or_none(Consequence, context.get("consequence"))),

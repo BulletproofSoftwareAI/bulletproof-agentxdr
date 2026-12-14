@@ -2,7 +2,7 @@
 #   docker compose run --rm agentxdr init node   # once: keys, ledger, first tokens (printed once)
 #   docker compose up -d                        # console: http://127.0.0.1:8701/console
 # Optional settings go in a .env file beside this one (see docs/OPERATIONS.md):
-#   AGENTXDR_JUDGE_URL, AGENTXDR_BROKER_URL / _TOKEN, AGENTXDR_ROUTER_URL / _TOKEN, ...
+#   AGENTXDR_JUDGE_URL, AGENTXDR_BROKER_URL / _TOKEN / _CONTAIN_TOKEN, AGENTXDR_ROUTER_URL / _TOKEN, ...
 # AgentXDR runs alone: with none of them set it ingests over its own API only.
 name: agentxdr
 services:
@@ -18,6 +18,7 @@ services:
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
       AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-}
+      AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-}
       AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-}
       AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-}
       AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-high}

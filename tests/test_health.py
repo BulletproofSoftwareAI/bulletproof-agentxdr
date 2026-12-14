@@ -34,7 +34,8 @@ def test_alone_is_ok_and_every_optional_dependency_is_off(tmp_path):
     assert doc["status"] == "ok" and doc["ok"] is True and doc["mode"] == "shadow"
     c = checks(doc)
     assert c["ledger"]["status"] == "ok" and c["ledger"]["detail"] == "0 records"
-    assert {n for n, v in c.items() if v["status"] == "off"} == {"judge", "broker_feed", "router_feed", "alert_webhook"}
+    assert {n for n, v in c.items() if v["status"] == "off"} == {"judge", "broker_feed", "router_feed", "alert_webhook",
+                                                                  "containment"}
     assert all(set(v) == {"name", "status", "detail"} for v in doc["checks"])
 
 

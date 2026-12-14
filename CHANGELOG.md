@@ -4,6 +4,52 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Added (Phase 2: graduated playbooks, C2.1; containment link, C2.2)
+
+- **Response playbooks** (`src/agentxdr/respond/playbooks.yaml`, versioned content,
+  validated against the detection catalog at load; every detection must be answered,
+  and an action this version cannot run is refused rather than skipped). Each fired
+  playbook writes a signed `response` record with each step's outcome; `GET
+  /v1/responses` and `GET /v1/playbooks` (auditor or operator).
+- **Containment through the broker.** The `contain` action freezes the acting agent's
+  **class** at the broker (`POST /v1/freeze`) in enforce mode when
+  `AGENTXDR_BROKER_URL` and the new `AGENTXDR_BROKER_CONTAIN_TOKEN` (operator role at
+  the broker) are set; otherwise it records `not_acted` with the reason, so a node with
+  no broker is alert-only. The class, because the broker binds keys to classes while
+  an instance is a name the agent chooses: an instance freeze could be aimed at
+  someone else's instance, or dodged by renaming. Version 1 contains on
+  `exfiltration` only.
+- Only deterministic (tier-1) evidence about a step the broker verified freezes
+  anything: a step pulled from its decision feed whose caller it bound to the class. A
+  step posted to `/v1/ingest/*` names its agent unchecked and is never contained
+  (`identity_not_verified`); a tier-2/3 detection never contains
+  (`evidence_not_deterministic`).
+- A failed broker call backs off for 30 s; the freeze stays owed and is retried after
+  (enforce mode only, bounded), survives restarts, and can be cancelled.
+- `POST /v1/release` (operator): unfreeze, at the broker (`POST /v1/unfreeze`), a class
+  this node froze, or cancel a freeze it owes; recorded with the caller's name.
+- `agent_class` on the identity of steps read from the broker feed (set only when the
+  broker bound the caller).
+- Health check `containment` (off, ok, or degraded after a failed broker call).
+- End-to-end test against the released broker (v0.3.1), the whole loop: the broker's
+  hold check asks this node, which holds an exfiltration; this node reads the decision
+  from the broker's feed and freezes the class; the agent's next `/v1/decide` is
+  refused as `frozen`, release restores it, and with the link removed the same call is
+  allowed. A second test shows an agent naming another class's instance gets only its
+  own class frozen. CI runs them in their own job (`contain-e2e`), and checks that the
+  wheel ships the catalog and playbook files.
+
+### Fixed
+
+- `Responder.contain()` sent `{"principal": ...}`, a body the broker's `/v1/freeze`
+  refuses (it takes `agent_instance` or `agent_class`, extra fields forbidden), so the
+  Phase 0 containment call could never have succeeded. It now sends
+  `{"agent_class", "reason"}`. `Responder.step_up()` has no broker route to call
+  (the broker opens escalations itself), so it now raises `NotImplementedError`
+  instead of posting to a route that does not exist; that is C2.5.
+
 ## 0.4.4 — 2026-12-13 — enforce mode holds unlabeled tool calls; the broker's hold check
 
 A patch version, as chosen for this release (0.5.0 is the release that removes the `agentdr`

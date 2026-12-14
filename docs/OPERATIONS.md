@@ -42,8 +42,9 @@ Environment:
 | `AGENTXDR_DATA_DIR` | `.agentxdr` | node key, privacy key, tokens + ledger location |
 | `AGENTXDR_TOKENS_FILE` | `<data dir>/tokens.yaml` | this node's API tokens: `{tokens: [{name, sha256, roles}]}` |
 | `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
-| `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled (and Respond uses it in Phase 2) |
+| `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
+| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `operator` role, used only for `/v1/freeze` and `/v1/unfreeze` (see [Response playbooks](#response-playbooks)) |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
@@ -184,6 +185,46 @@ and is counted as `feed_would_hold`. In `shadow` mode `action` is always
 
 Each inline step with a reason gets a signed `hold` ledger record
 (`GET /v1/holds`), and `GET /v1/stats` counts them as `held` or `would_hold`.
+
+## Response playbooks
+
+Each detection runs the playbooks that answer it
+(`src/agentxdr/respond/playbooks.yaml`, versioned content; `GET /v1/playbooks`).
+Every fired playbook writes one signed `response` record (`GET /v1/responses`),
+including one that did not act, with each step's outcome. A step pulled from a
+feed runs them too: containment after the fact is still containment.
+
+| Action | What it does |
+| --- | --- |
+| `alert` | outcome `alerted`, or `below_threshold` when the step's detections were under `AGENTXDR_ALERT_THRESHOLD` |
+| `contain` | freezes the acting agent's instance at the broker (`POST /v1/freeze`) |
+
+`contain` acts only when all three hold: `AGENTXDR_MODE=enforce`,
+`AGENTXDR_BROKER_URL`, and `AGENTXDR_BROKER_CONTAIN_TOKEN`. Otherwise its
+outcome is `not_acted` with `why` (`shadow`, `no_broker_link`), so a standalone
+node is alert-only and its records show what enforce mode with a broker would
+have done. Other outcomes: `contained` (with the broker's record id),
+`already_contained` (this node froze it and has not released it), `failed`
+(broker error; recorded, ingest goes on, health check `containment` turns
+`degraded`) and `skipped`: an identity the broker recorded as unverified
+(`unverified:` prefix) or `unknown` is never frozen, since anyone could claim
+that name.
+
+The containment token is separate from the feed token on purpose: the feed
+needs only `auditor`, and the broker's freeze needs `operator`, a role that can
+also reload policy. Mint a token for AgentXDR alone, and know that it carries
+the whole operator role at the broker.
+
+Defaults in version 1: `exfiltration` and `multi_agent_cascade` alert and
+contain; every other detection alerts only. `runaway_loop` and `goal_drift`
+(PRD: "freeze session") stay alert-only until a loop threshold or a judge
+verdict is trusted to freeze an identity on its own.
+
+Release is a human's call: `POST /v1/release` (role `operator`)
+`{"agent_instance": "...", "reason": "..."}` unfreezes at the broker
+(`POST /v1/unfreeze`) and writes a `response` record naming the caller. It
+answers 409 with no containment link and 502 when the broker refuses or cannot
+be reached.
 
 ### The broker's check (`POST /v1/check`)
 

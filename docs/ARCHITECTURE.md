@@ -28,7 +28,10 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
   (the PRD's nine behaviors). Shadow by default.
 - **alerts** — detections at or above a threshold become signed `alert`
   records, `GET /v1/alerts`, and an optional event-router-shaped webhook.
-- **respond** — thin client over the broker's `/v1/freeze` and `/v1/escalations` (Phase 2).
+- **respond** — the hold rule (DEC-07), and graduated playbooks (`respond/playbooks.yaml`):
+  alert everywhere, contain by freezing the agent's identity at the broker
+  (`/v1/freeze`, released by `/v1/unfreeze`) only in enforce mode with a broker
+  link. Every fired playbook is a signed `response` record.
 
 ## Detection tiers
 

@@ -4,6 +4,35 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Added (Phase 2: graduated playbooks, C2.1; containment link, C2.2)
+
+- **Response playbooks** (`src/agentxdr/respond/playbooks.yaml`, versioned content,
+  validated against the detection catalog at load; every detection must be answered,
+  and an action this version cannot run is refused rather than skipped). Each fired
+  playbook writes a signed `response` record with each step's outcome; `GET
+  /v1/responses` and `GET /v1/playbooks` (auditor or operator).
+- **Containment through the broker.** The `contain` action freezes the acting agent's
+  instance at the broker (`POST /v1/freeze`) in enforce mode when
+  `AGENTXDR_BROKER_URL` and the new `AGENTXDR_BROKER_CONTAIN_TOKEN` (operator role at
+  the broker) are set; otherwise it records `not_acted` with the reason, so a node with
+  no broker is alert-only. Unverified or unknown identities are never frozen.
+- `POST /v1/release` (operator): unfreeze an agent at the broker (`POST
+  /v1/unfreeze`), recorded with the caller's name.
+- Health check `containment` (off, ok, or degraded after a failed broker call).
+- End-to-end test against the released broker (v0.3.1): after containment the agent's
+  next `/v1/decide` is refused as `frozen`, release restores it, and with the link
+  removed the same call is allowed. CI runs it in its own job (`contain-e2e`).
+
+### Fixed
+
+- `Responder.contain()` sent `{"principal": ...}`, a body the broker's `/v1/freeze`
+  refuses (it takes `agent_instance` or `agent_class`, extra fields forbidden), so the
+  Phase 0 containment call could never have succeeded. It now sends
+  `{"agent_instance", "reason"}`. `Responder.step_up()` still has no broker route to
+  call (the broker opens escalations itself); that is C2.5.
+
 ## 0.4.4 — 2026-12-13 — enforce mode holds unlabeled tool calls; the broker's hold check
 
 A patch version, as chosen for this release (0.5.0 is the release that removes the `agentdr`

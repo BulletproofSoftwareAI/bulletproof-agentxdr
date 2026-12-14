@@ -58,6 +58,8 @@ class Identity(BaseModel):
     token_id: Optional[str] = Field(default=None, description="AAB capability/token id")
     scope: Optional[str] = Field(default=None, description="Granted scope on that token (space-separated tools/verbs)")
     delegated_by: Optional[str] = Field(default=None, description="Agent that delegated this work (A2A parent)")
+    agent_class: Optional[str] = Field(
+        default=None, description="Agent class the broker bound the caller's key to (broker feed only)")
 
 
 class SinkTrust(str, Enum):

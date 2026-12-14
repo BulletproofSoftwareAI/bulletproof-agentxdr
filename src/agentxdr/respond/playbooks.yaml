@@ -7,7 +7,7 @@
 #
 #   alert     record that the step was alerted on (or that its detections were
 #             below AGENTXDR_ALERT_THRESHOLD); runs in every deployment
-#   contain   freeze the acting agent's identity at the authz broker
+#   contain   freeze the caller's agent class at the authz broker
 #             (POST /v1/freeze). Only acts in enforce mode with
 #             AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN set;
 #             otherwise it is recorded as would_contain / not acted, so a
@@ -36,7 +36,7 @@ playbooks:
   - id: contain-exfiltration
     signals: [exfiltration]
     actions: [alert, contain]
-    description: Sensitive or secret data sent to an untrusted sink. Freeze the agent's identity.
+    description: Sensitive or secret data sent to an untrusted sink. Freeze the caller's agent class.
 
   - id: alert-cascade
     signals: [multi_agent_cascade]

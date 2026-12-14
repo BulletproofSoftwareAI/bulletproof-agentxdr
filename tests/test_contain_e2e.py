@@ -52,10 +52,10 @@ VERSION = "sha256:" + hashlib.sha256(b"agent definition v1").hexdigest()
 
 
 class Agent:
-    def __init__(self):
+    def __init__(self, agent_class="research", instance="research-1"):
         self.key = SigningKey.generate()
-        self.agent_class = "research"
-        self.instance = "research-1"
+        self.agent_class = agent_class
+        self.instance = instance
 
     def decide_body(self, *, classification="internal", reach="internal", consequence="read_only") -> dict:
         now = int(time.time())
@@ -69,14 +69,16 @@ class Agent:
                 "context": {"reach": reach, "consequence": consequence}, "surface": "a2a"}
 
 
+GRANT = {"capabilities": {"db.read": ["get"]}, "ceiling": "restricted", "reach": ["internal", "web:*.example.com"]}
+
+
 @pytest.fixture
 def broker(tmp_path):
     agent = Agent()
+    other = Agent("payments", "payments-1")  # a second class, for the impersonation test
     policy = {"policy_version": "e2e.1", "classification_levels": ["public", "internal", "confidential", "restricted"],
-              "agents": {"research": {
-                  "mode": "enforce", "identities": [agent.key.did],
-                  "grant": {"capabilities": {"db.read": ["get"]}, "ceiling": "restricted",
-                            "reach": ["internal", "web:*.example.com"]}}}}
+              "agents": {"research": {"mode": "enforce", "identities": [agent.key.did], "grant": GRANT},
+                         "payments": {"mode": "enforce", "identities": [other.key.did], "grant": GRANT}}}
     d = tmp_path / "broker"
     d.mkdir()
     (d / "policy.yaml").write_text(yaml.safe_dump(policy))
@@ -85,7 +87,9 @@ def broker(tmp_path):
                          CredentialBroker(allow_dev=True))
     tokens = TokenStore([TokenEntry(name, hashlib.sha256(tok.encode()).digest(), frozenset(roles))
                          for tok, (name, roles) in BROKER_TOKENS.items()])
-    return TestClient(create_app(plane, tokens)), plane, agent
+    client = TestClient(create_app(plane, tokens))
+    client.other_agent = other
+    return client, plane, agent
 
 
 def decide(broker_client, agent, **kw) -> dict:
@@ -129,9 +133,9 @@ def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_pa
     refused = decide(broker_client, agent)
     assert (refused["decision"], refused["reason"]) == ("deny", "frozen")
     freezes = broker_client.get("/v1/freezes", headers={"Authorization": "Bearer op-secret"}).json()
-    assert agent.instance in str(freezes)
+    assert agent.agent_class in str(freezes)
 
-    r = node.post("/v1/release", json={"agent_instance": agent.instance, "reason": "cleared"},
+    r = node.post("/v1/release", json={"agent_class": agent.agent_class, "reason": "cleared"},
                   headers=h["operator"])
     assert r.status_code == 200, r.text
     assert decide(broker_client, agent)["decision"] == "allow"
@@ -145,3 +149,17 @@ def test_negative_control_without_the_link_the_agent_is_not_refused(tmp_path, mo
     detections = [r for r in node.app.state.plane.records("detections", 10)]
     assert any(d["signal"] == "exfiltration" for r in detections for d in r["detections"])  # detected
     assert decide(broker_client, agent)["decision"] == "allow"  # but nothing contained it
+
+
+def test_an_agent_naming_another_agents_instance_gets_only_its_own_class_frozen(tmp_path, monkeypatch, broker):
+    # The broker binds a key to a class; agent_instance is a name the agent writes in
+    # its own proof. "research" signs a request that names payments' instance.
+    broker_client, _, agent = broker
+    victim = broker_client.other_agent
+    node, _ = agentxdr_node(tmp_path, monkeypatch, broker, link=True)
+    impostor = Agent("research", victim.instance)
+    impostor.key = agent.key  # research's own, bound key
+    exfiltrate(broker_client, node, impostor)
+    assert decide(broker_client, victim)["decision"] == "allow"  # the named instance's own class is untouched
+    refused = decide(broker_client, agent)
+    assert (refused["decision"], refused["reason"]) == ("deny", "frozen")  # the caller's class is frozen

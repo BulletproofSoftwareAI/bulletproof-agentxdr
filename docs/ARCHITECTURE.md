@@ -29,9 +29,9 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
 - **alerts** — detections at or above a threshold become signed `alert`
   records, `GET /v1/alerts`, and an optional event-router-shaped webhook.
 - **respond** — the hold rule (DEC-07), and graduated playbooks (`respond/playbooks.yaml`):
-  alert everywhere, contain by freezing the agent's identity at the broker
+  alert everywhere, contain by freezing the caller's agent class at the broker
   (`/v1/freeze`, released by `/v1/unfreeze`) only in enforce mode with a broker
-  link. Every fired playbook is a signed `response` record.
+  link, and only on tier-1 evidence about a step the broker verified. Every fired playbook is a signed `response` record.
 
 ## Detection tiers
 

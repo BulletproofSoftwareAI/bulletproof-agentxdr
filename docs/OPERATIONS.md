@@ -44,7 +44,7 @@ Environment:
 | `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
-| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `operator` role, used only for `/v1/freeze` and `/v1/unfreeze` (see [Response playbooks](#response-playbooks)) |
+| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `operator` role, used only for `/v1/freeze` and `/v1/unfreeze` of an agent class (see [Response playbooks](#response-playbooks)) |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
@@ -197,26 +197,33 @@ feed runs them too: containment after the fact is still containment.
 | Action | What it does |
 | --- | --- |
 | `alert` | outcome `alerted`, or `below_threshold` when the step's detections were under `AGENTXDR_ALERT_THRESHOLD` |
-| `contain` | freezes the acting agent's instance at the broker (`POST /v1/freeze`) |
+| `contain` | freezes the acting agent's **class** at the broker (`POST /v1/freeze` with `agent_class`) |
 
-**Only deterministic evidence about a broker-verified step freezes anyone.**
-The playbook's signal must have been raised by tier 1 on the step itself
-(sink trust × sensitivity, scope, provenance; the detection's `tiers` include
-1). Tier 2 and 3 rest on session state and judge input that any ingest caller
-can feed (an asserted delegation, another agent's flag), so they record
-`skipped` with `evidence_not_deterministic`.
+**Why the class, not the instance.** The broker binds a key to an agent class
+(the class's `identities` in its policy). The `agent_instance` in a request is
+a name the agent writes in its own proof, and the broker does not check it
+against the key. Freezing by instance would let any bound agent name another
+agent's instance and get that one frozen, and would let a frozen agent carry on
+under a new instance name. A class freeze is what the broker can prove: the
+caller held a key bound to that class. It stops every instance of the class.
+The record keeps the instance the caller named (`agent_instance`) for the
+analyst.
 
-The identity must be one the broker verified: a step this node pulled
-from the broker's decision feed, whose principal the broker bound. A step
-posted to `/v1/ingest/otel` or `/v1/ingest/router` names its agent in the
-request body, and nothing checks that name, so it is never contained (outcome
-`skipped`, `why: identity_not_verified`), whatever its `source` says; otherwise
-every `ingest` token would carry the broker's freeze over any name. Also
-skipped: a broker caller the broker recorded as unverified (`unverified:`
-prefix) or `unknown` (`unattributable_identity`), and an instance longer than
-the broker accepts (`identity_too_long`). In practice containment covers agents
-whose calls go through the broker, which are the only ones a broker freeze
-stops anyway.
+**Only deterministic evidence about a broker-verified step freezes anything.**
+
+- The step must come from the broker's decision feed, with a caller the
+  broker bound to its class. A step posted to `/v1/ingest/otel` or
+  `/v1/ingest/router` names its agent in the request body, and nothing checks
+  that name, so it is never contained (`skipped`, `why:
+  identity_not_verified`), whatever its `source` says. Also skipped: a caller
+  the broker recorded as unverified or unbound, or with no class
+  (`unattributable_identity`), and a class longer than the broker accepts
+  (`identity_too_long`).
+- The playbook's signal must have been raised by tier 1 on that step (sink
+  trust × sensitivity, scope, provenance; the detection's `tiers` include 1).
+  Tier 2 and 3 rest on session state and judge input that any ingest caller can
+  feed (an asserted delegation, another agent's flag), so they record
+  `skipped` with `evidence_not_deterministic`.
 
 `contain` acts only when all three hold: `AGENTXDR_MODE=enforce`,
 `AGENTXDR_BROKER_URL`, and `AGENTXDR_BROKER_CONTAIN_TOKEN`. Otherwise its
@@ -224,15 +231,20 @@ outcome is `not_acted` with `why` (`shadow`, `no_broker_link`), so a standalone
 node is alert-only and its records show what enforce mode with a broker would
 have done. Other outcomes: `contained` (with the broker's record id; every
 offence calls the broker again, since its freeze is idempotent and someone may
-have unfrozen the agent there) and `failed` (broker error or error status;
-recorded, ingest goes on, health check `containment` turns `degraded`). The
-freeze call runs inside ingest, so a broker that does not answer stalls ingest
-for up to its 3 s timeout; after a failure the link backs off for 30 s, so that
-stall happens at most once per window. A freeze that failed or fell in the
-window is kept as owed (`failed` with `pending: true`; `broker_backoff` inside
-the window) and retried on the first ingest after the window, as its own
-`response` record with `retry: true`. Owed freezes are rebuilt from the ledger
-at start, so an outage or restart delays containment but never drops it.
+have unfrozen the class there) and `failed` (broker error or error status;
+recorded, ingest goes on, health check `containment` turns `degraded`).
+
+The freeze call runs inside ingest, so a broker that does not answer stalls
+ingest for up to its 3 s timeout; after a failure the link backs off for 30 s,
+so that stall happens at most once per window. A freeze that failed or fell in
+the window is owed (`failed` with `pending: true`; `broker_backoff` inside the
+window): it is retried after the window on a later ingest, up to 5 per ingest,
+each as its own `response` record with `retry: true`, and only in enforce mode
+(a node restarted in shadow keeps what it owes but does not act). Owed freezes
+are rebuilt from the ledger at start, at most 1000 are kept (more are counted
+as `pending_dropped`), and one whose playbook no longer contains after a
+content change is dropped. The health detail shows how many classes are
+contained and how many freezes are owed.
 
 The containment token is separate from the feed token on purpose: the feed
 needs only `auditor`, and the broker's freeze needs `operator`, a role that can
@@ -246,14 +258,15 @@ ones; `runaway_loop` and `goal_drift` (PRD: "freeze session") until a loop
 threshold or a judge verdict is trusted to freeze an identity on its own.
 
 Release is a human's call: `POST /v1/release` (role `operator`)
-`{"agent_instance": "...", "reason": "..."}` unfreezes at the broker
-(`POST /v1/unfreeze`) and writes a `response` record naming the caller. It
-only releases an agent this node froze (rebuilt from the ledger at start); a
-freeze someone placed at the broker is lifted there. It answers 409 for an
-agent this node did not contain or with no containment link, and 502 when the
-broker refuses or cannot be reached. The broker keeps one frozen flag per
-instance, not a count: if someone also froze the agent at the broker after this
-node did, this release lifts that freeze too.
+`{"agent_class": "...", "reason": "..."}` unfreezes at the broker
+(`POST /v1/unfreeze`), or cancels a freeze still owed, and writes a `response`
+record naming the caller (outcome `released` or `cancelled`). It only acts on
+a class this node froze or owes (rebuilt from the ledger at start); a freeze
+someone placed at the broker is lifted there. It answers 409 for a class this
+node did not freeze or with no containment link, and 502 when the broker
+refuses or cannot be reached. The broker keeps one frozen flag per class, not a
+count: if someone also froze the class at the broker after this node did, this
+release lifts that freeze too.
 
 ### The broker's check (`POST /v1/check`)
 

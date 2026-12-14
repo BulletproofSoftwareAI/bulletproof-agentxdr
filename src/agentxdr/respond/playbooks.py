@@ -5,34 +5,35 @@ detection catalog when they load. :class:`PlaybookRunner` runs the ones a step
 fires and writes one signed ``response`` record per fired playbook, so every
 response, including one that did not act, is in the ledger.
 
-Graduation: ``alert`` runs everywhere. ``contain`` freezes the acting agent's
-identity at the broker only when all three hold: enforce mode, a broker URL,
-and a broker token for containment (``AGENTXDR_BROKER_CONTAIN_TOKEN``, operator
-role at the broker; the feed token stays auditor-only). Without them the step
-records ``not_acted`` with the reason, so a standalone node is alert-only and
-its record shows what enforce mode with a broker would have done.
+Graduation: ``alert`` runs everywhere. ``contain`` freezes at the broker only
+when all three hold: enforce mode, a broker URL, and a broker token for
+containment (``AGENTXDR_BROKER_CONTAIN_TOKEN``, operator role at the broker;
+the feed token stays auditor-only). Without them the step records
+``not_acted`` with the reason, so a standalone node is alert-only and its
+record shows what enforce mode with a broker would have done.
 
-Only deterministic evidence about the step itself contains: the playbook's
-signal must have been raised by tier 1 on this step (``tiers`` includes 1).
-Tier 2 and 3 rest on session state and judge input that any ingest caller can
-feed (asserted delegations, other agents' flags), so a detection from them
-records ``skipped`` with ``evidence_not_deterministic``.
+What is frozen is the agent CLASS, not the instance. The broker binds a key to
+a class (the class's ``identities`` in policy); the ``agent_instance`` is a
+name the agent writes in its own proof, unchecked. Freezing by instance would
+let any bound agent name another agent's instance and get it frozen, and let a
+frozen agent carry on under a new instance name. A class freeze is the unit
+the broker can prove: the caller held a key bound to that class.
 
-Only an identity the broker itself verified is ever contained: a step this
-node pulled from the broker's decision feed whose principal the broker bound
-(not ``unverified:``, not ``unknown``). The caller of ``run`` says which steps
-those are (``identity_verified``); a step posted to ``/v1/ingest/*`` never is,
-whatever its ``source`` or emitter says, because it names its agent in the
-request body, unchecked, and containing it would hand every ``ingest`` token
-the broker's freeze over any name. Those record ``skipped`` with
-``identity_not_verified``.
+Only deterministic evidence about a verified step contains:
+
+- the step came from the broker's decision feed and the broker bound its
+  caller to the class (``identity_verified`` plus a class on the identity). A
+  step posted to ``/v1/ingest/*`` names its agent in the request body, so it
+  records ``skipped`` / ``identity_not_verified``;
+- the playbook's signal was raised by tier 1 on that step (``tiers`` includes
+  1). Tier 2 and 3 rest on session state and judge input that any ingest caller
+  can feed, so they record ``skipped`` / ``evidence_not_deterministic``.
 
 The broker call is bounded: a short timeout, and after a failed call the link
 backs off for ``BACKOFF_S``, so a down broker stalls ingest for at most one
-timeout per window. A freeze that failed or fell in the window is kept as
-pending (``failed`` with ``broker_backoff`` or the error) and retried by
-:meth:`PlaybookRunner.retry_pending` once the window passes, so an outage
-delays containment but never drops it.
+timeout per window. A freeze that failed or fell in the window is owed
+(``pending``) and retried by :meth:`PlaybookRunner.retry_pending` once the
+window passes, in enforce mode only, a few per call; a release cancels it.
 """
 
 from __future__ import annotations
@@ -55,7 +56,10 @@ DEFAULT_PATH = Path(__file__).with_name("playbooks.yaml")
 ACTIONS = ("alert", "contain")
 UNATTRIBUTABLE = "unknown"
 MAX_INSTANCE_LEN = 200  # the broker refuses a longer agent_instance
+MAX_CLASS_LEN = 128  # and a longer agent_class
 BACKOFF_S = 30.0
+MAX_PENDING = 1000
+RETRIES_PER_CALL = 5
 
 
 class PlaybookError(ValueError):
@@ -130,13 +134,13 @@ def broker_record_id(result: dict[str, Any]) -> Optional[str]:
     return broker.get("decision_id") or broker.get("record_id")
 
 
-def containable(agent_id: str, identity_verified: bool) -> list[str]:
-    """Why this identity may not be frozen by name; empty when it may."""
+def containable(agent_id: str, agent_class: Optional[str], identity_verified: bool) -> list[str]:
+    """Why this step's class may not be frozen; empty when it may."""
     if not identity_verified:
         return ["identity_not_verified"]
-    if not attributable(agent_id):
+    if not attributable(agent_id) or not agent_class:
         return ["unattributable_identity"]
-    if len(agent_id) > MAX_INSTANCE_LEN:
+    if len(agent_class) > MAX_CLASS_LEN:
         return ["identity_too_long"]
     return []
 
@@ -147,12 +151,14 @@ class Link:
 
     responder: Optional[Responder] = None
     last_ok: Optional[bool] = None  # outcome of the last broker call (None: none yet)
-    # Instances this node froze and has not released, rebuilt from the ledger at
+    # Classes this node froze and has not released, rebuilt from the ledger at
     # start. Only these can be released here; it never short-cuts a freeze (the
     # broker's freeze is idempotent, and someone may have unfrozen it there).
     contained: set[str] = field(default_factory=set)
     failed_at: Optional[float] = None  # monotonic time of the last failed broker call
-    pending: dict[str, str] = field(default_factory=dict)  # instance -> reason, freezes still owed
+    # Freezes still owed after an outage: class -> (playbook, reason). Bounded by
+    # MAX_PENDING; a class is a policy entry, so the real number is small.
+    pending: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def configured(self) -> bool:
@@ -169,25 +175,35 @@ class PlaybookRunner:
         self._append = append
         self._counters = counters
         self._clock = clock
-        self._lock = threading.Lock()  # contained-set and broker calls, one at a time
+        self._lock = threading.Lock()  # contained/pending state and broker calls, one at a time
+        self._containing = {pb.id for pb in playbooks.playbooks if "contain" in pb.actions}
 
     def restore(self, responses) -> None:
-        """Rebuild the contained set from this node's ``response`` records, oldest first."""
+        """Rebuild contained and owed state from this node's ``response`` records, oldest first.
+
+        An owed freeze whose playbook no longer contains (the content changed
+        since) is dropped, not retried.
+        """
         for body in responses:
             for step in body.get("steps") or []:
-                agent = (step.get("target") or {}).get("agent_instance")
-                if not agent or step.get("action") not in ("contain", "release"):
+                cls = (step.get("target") or {}).get("agent_class")
+                if not cls or step.get("action") not in ("contain", "release"):
                     continue
-                if step.get("outcome") == "contained":
-                    self.link.contained.add(agent)
-                    self.link.pending.pop(agent, None)
-                elif step.get("outcome") == "released":
-                    self.link.contained.discard(agent)
-                elif step.get("outcome") == "failed" and step.get("pending"):
-                    self.link.pending[agent] = "retry after restart"
+                outcome = step.get("outcome")
+                if outcome == "contained":
+                    self.link.contained.add(cls)
+                    self.link.pending.pop(cls, None)
+                elif outcome in ("released", "cancelled"):
+                    self.link.contained.discard(cls)
+                    self.link.pending.pop(cls, None)
+                elif outcome == "failed" and step.get("pending"):
+                    playbook = body.get("playbook") or step.get("playbook")
+                    if playbook in self._containing and len(self.link.pending) < MAX_PENDING:
+                        self.link.pending[cls] = (playbook, "retry after restart")
 
-    def run(self, *, record_id: str, trace_id: str, agent_id: str, identity_verified: bool, mode: str,
-            detections: list[dict[str, Any]], alerted: bool) -> list[dict[str, Any]]:
+    def run(self, *, record_id: str, trace_id: str, agent_id: str, agent_class: Optional[str],
+            identity_verified: bool, mode: str, detections: list[dict[str, Any]],
+            alerted: bool) -> list[dict[str, Any]]:
         signals = {d["signal"] for d in detections}
         # Signals raised by tier 1 on this step: deterministic, from the step alone.
         deterministic = {d["signal"] for d in detections if 1 in (d.get("tiers") or [d.get("tier")])}
@@ -198,12 +214,8 @@ class PlaybookRunner:
                 if action == "alert":
                     steps.append({"action": "alert", "outcome": "alerted" if alerted else "below_threshold"})
                 elif action == "contain":
-                    if deterministic.intersection(pb.signals):
-                        steps.append(self._contain(agent_id, identity_verified, mode, pb.id, record_id))
-                    else:
-                        self._counters["contain_skipped"] += 1
-                        steps.append({"action": "contain", "target": {"agent_instance": agent_id[:MAX_INSTANCE_LEN]},
-                                      "outcome": "skipped", "why": ["evidence_not_deterministic"]})
+                    steps.append(self._contain(agent_id, agent_class, identity_verified, mode, pb.id, record_id,
+                                               bool(deterministic.intersection(pb.signals))))
             body = {"record_id": record_id, "trace_id": trace_id, "agent_id": agent_id, "mode": mode,
                     "playbook": pb.id, "playbooks_version": self.playbooks.version,
                     "signals": sorted(signals.intersection(pb.signals)), "steps": steps}
@@ -212,9 +224,14 @@ class PlaybookRunner:
             responses.append({"response_id": rec["record_id"], **body})
         return responses
 
-    def _contain(self, agent_id: str, identity_verified: bool, mode: str, playbook: str, record_id: str) -> dict[str, Any]:
-        step: dict[str, Any] = {"action": "contain", "target": {"agent_instance": agent_id[:MAX_INSTANCE_LEN]}}
-        skip = containable(agent_id, identity_verified)
+    def _contain(self, agent_id: str, agent_class: Optional[str], identity_verified: bool, mode: str,
+                 playbook: str, record_id: str, deterministic: bool) -> dict[str, Any]:
+        step: dict[str, Any] = {"action": "contain",
+                                "target": {"agent_class": (agent_class or "")[:MAX_CLASS_LEN] or None},
+                                "agent_instance": agent_id[:MAX_INSTANCE_LEN]}
+        skip = containable(agent_id, agent_class, identity_verified)
+        if not skip and not deterministic:
+            skip = ["evidence_not_deterministic"]
         if skip:
             self._counters["contain_skipped"] += 1
             return {**step, "outcome": "skipped", "why": skip}
@@ -222,55 +239,62 @@ class PlaybookRunner:
         if why:
             self._counters["would_contain"] += 1
             return {**step, "outcome": "not_acted", "why": why}
-        reason = f"agentxdr playbook {playbook} on {record_id}"
+        reason = f"agentxdr playbook {playbook} on {record_id} (instance {agent_id[:100]})"
         with self._lock:
-            outcome = self._freeze(agent_id, reason)
+            outcome = self._freeze(agent_class, playbook, reason)
         return {**step, **outcome}
 
-    def _freeze(self, agent_id: str, reason: str) -> dict[str, Any]:
-        """One broker freeze, under the runner lock. A failure or back-off leaves it pending."""
+    def _freeze(self, agent_class: str, playbook: str, reason: str) -> dict[str, Any]:
+        """One broker freeze, under the runner lock. A failure or back-off leaves it owed."""
         if self._backing_off():
-            self.link.pending[agent_id] = reason
+            self._owe(agent_class, playbook, reason)
             self._counters["contain_failed"] += 1
-            return {"outcome": "failed", "error": "broker_backoff", "pending": True}
+            return {"outcome": "failed", "error": "broker_backoff", "pending": agent_class in self.link.pending}
         try:
-            result = self.link.responder.contain(agent_id, reason)
+            result = self.link.responder.contain(agent_class, reason)
             if result.get("shadow") is not False:
                 raise RuntimeError("responder did not call the broker")
         except Exception as exc:  # noqa: BLE001 - a failed freeze is recorded, never raised into ingest
             self.link.last_ok = False
             self.link.failed_at = self._clock()
-            self.link.pending[agent_id] = reason
+            self._owe(agent_class, playbook, reason)
             self._counters["contain_failed"] += 1
-            return {"outcome": "failed", "error": type(exc).__name__, "pending": True}
+            return {"outcome": "failed", "error": type(exc).__name__, "pending": agent_class in self.link.pending}
         self.link.last_ok = True
         self.link.failed_at = None
-        self.link.pending.pop(agent_id, None)
-        self.link.contained.add(agent_id)
+        self.link.pending.pop(agent_class, None)
+        self.link.contained.add(agent_class)
         self._counters["contained"] += 1
         return {"outcome": "contained", "broker_record_id": broker_record_id(result)}
+
+    def _owe(self, agent_class: str, playbook: str, reason: str) -> None:
+        if agent_class in self.link.pending or len(self.link.pending) < MAX_PENDING:
+            self.link.pending[agent_class] = (playbook, reason)
+        else:
+            self._counters["pending_dropped"] += 1
 
     def _backing_off(self) -> bool:
         return self.link.failed_at is not None and self._clock() - self.link.failed_at < BACKOFF_S
 
-    def retry_pending(self) -> list[dict[str, Any]]:
+    def retry_pending(self, mode: str) -> list[dict[str, Any]]:
         """Retry freezes an outage left owed, once the back-off window has passed.
 
-        Cheap when nothing is pending or the window is open. Each retry is its
-        own signed ``response`` record. Stops at the first failure (the window
-        reopens).
+        Enforce mode only: a node restarted in shadow keeps its owed freezes but
+        does not act on them. At most ``RETRIES_PER_CALL`` per call, stopping
+        at the first failure (the window reopens). Each retry is its own signed
+        ``response`` record.
         """
-        if not self.link.pending or not self.link.configured:
+        if mode != "enforce" or not self.link.pending or not self.link.configured:
             return []
         out = []
         with self._lock:
             if self._backing_off():
                 return []
-            for agent_id, reason in list(self.link.pending.items()):
-                outcome = self._freeze(agent_id, reason)
-                body = {"agent_id": agent_id, "playbook": None, "retry": True,
+            for agent_class, (playbook, reason) in list(self.link.pending.items())[:RETRIES_PER_CALL]:
+                outcome = self._freeze(agent_class, playbook, reason)
+                body = {"agent_id": None, "playbook": playbook, "retry": True,
                         "playbooks_version": self.playbooks.version,
-                        "steps": [{"action": "contain", "target": {"agent_instance": agent_id}, **outcome}]}
+                        "steps": [{"action": "contain", "target": {"agent_class": agent_class}, **outcome}]}
                 rec = self._append("response", body)
                 self._counters["responses"] += 1
                 out.append({"response_id": rec["record_id"], **body})
@@ -278,30 +302,35 @@ class PlaybookRunner:
                     break
         return out
 
-    def release(self, agent_id: str, *, actor: str, reason: str) -> dict[str, Any]:
-        """Unfreeze at the broker on a human's call, and record it. Raises when it cannot."""
+    def release(self, agent_class: str, *, actor: str, reason: str) -> dict[str, Any]:
+        """Unfreeze at the broker, or cancel an owed freeze, on a human's call; recorded. Raises when it cannot."""
         if not self.link.configured:
             raise LookupError("containment link not configured")
         with self._lock:
-            if agent_id not in self.link.contained:
+            if agent_class in self.link.pending and agent_class not in self.link.contained:
+                # Owed but never made: cancel it, no broker call.
+                self.link.pending.pop(agent_class)
+                self._counters["cancelled"] += 1
+                outcome, rid = "cancelled", None
+            elif agent_class not in self.link.contained:
                 # Only a freeze this node made: a freeze placed at the broker by
                 # someone else is lifted at the broker, not through AgentXDR.
                 raise KeyError("not contained by this node")
-            try:
-                result = self.link.responder.release(agent_id, f"released by {actor}: {reason}")
-            except Exception:
-                self.link.last_ok = False
-                self._counters["release_failed"] += 1
-                raise
-            self.link.last_ok = True
-            self.link.contained.discard(agent_id)
-            self.link.pending.pop(agent_id, None)
-            self._counters["released"] += 1
-        rid = broker_record_id(result)
-        rec = self._append("response", {"agent_id": agent_id, "playbook": None, "actor": actor,
-                                        "reason": reason[:500], "playbooks_version": self.playbooks.version,
-                                        "steps": [{"action": "release", "target": {"agent_instance": agent_id},
-                                                   "outcome": "released",
-                                                   "broker_record_id": rid}]})
-        return {"response_id": rec["record_id"], "agent_id": agent_id, "outcome": "released",
+            else:
+                try:
+                    result = self.link.responder.release(agent_class, f"released by {actor}: {reason}")
+                except Exception:
+                    self.link.last_ok = False
+                    self._counters["release_failed"] += 1
+                    raise
+                self.link.last_ok = True
+                self.link.contained.discard(agent_class)
+                self.link.pending.pop(agent_class, None)
+                self._counters["released"] += 1
+                outcome, rid = "released", broker_record_id(result)
+            rec = self._append("response", {"agent_id": None, "playbook": None, "actor": actor,
+                                            "reason": reason[:500], "playbooks_version": self.playbooks.version,
+                                            "steps": [{"action": "release", "target": {"agent_class": agent_class},
+                                                       "outcome": outcome, "broker_record_id": rid}]})
+        return {"response_id": rec["record_id"], "agent_class": agent_class, "outcome": outcome,
                 "broker_record_id": rid}

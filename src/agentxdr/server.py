@@ -16,7 +16,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/holds           auditor | operator  steps held (enforce) or that would be held (shadow)
   GET  /v1/responses       auditor | operator  playbook responses (alert, contain, release)
   GET  /v1/playbooks       auditor | operator  the loaded response playbooks
-  POST /v1/release         operator            unfreeze an agent this node contained (via the broker)
+  POST /v1/release         operator            unfreeze an agent class this node froze, or cancel an owed freeze
   GET  /v1/stats           auditor | operator  engine, judge and alert counters
   GET  /v1/catalog         auditor | operator  the loaded detection catalog
 
@@ -55,9 +55,9 @@ from .respond.actions import Responder
 from .respond.hold import decide
 from .respond.playbooks import Link, PlaybookRunner, Playbooks
 
-BROKER_EMITTER = "authz-broker"  # from_broker_record's emitter; only the broker feed maps to it
 from ._core.wire import RouterEvent
 
+BROKER_EMITTER = "authz-broker"  # from_broker_record's emitter; only the broker feed maps to it
 CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CONSOLE_ASSETS = {"app.js": "text/javascript", "console.css": "text/css"}
@@ -67,7 +67,7 @@ HEALTH_RANK = {"off": 0, "ok": 0, "degraded": 1, "down": 2}
 
 class ReleaseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    agent_instance: str = Field(..., min_length=1, max_length=200)
+    agent_class: str = Field(..., min_length=1, max_length=128)
     reason: str = Field("", max_length=500)
 
 
@@ -129,7 +129,7 @@ class Plane:
         # credential patterns and the judge, and emits enum/id-only detections.
         # A freeze an earlier broker outage left owed (no-op unless one is
         # pending and the back-off window has passed).
-        self.responses.retry_pending()
+        self.responses.retry_pending(self.engine.mode())
         stored, record = self.collector.ingest_event(raw)
         self.graph.add_event(stored)
         evaluation = self.engine.evaluate(raw, stored)
@@ -152,7 +152,7 @@ class Plane:
             # C2.1: each playbook a detection fires runs and is recorded,
             # including a step taken from a feed (containment after the fact).
             self.responses.run(record_id=record["record_id"], trace_id=stored.trace_id,
-                               agent_id=stored.identity.agent_id,
+                               agent_id=stored.identity.agent_id, agent_class=stored.identity.agent_class,
                                # Only a step pulled from the broker's feed carries an
                                # identity the broker verified; HTTP ingest is inline and
                                # its source/emitter is whatever the caller wrote.
@@ -246,7 +246,7 @@ class Plane:
                            "detail": "last broker freeze or unfreeze failed"})
         else:
             checks.append({"name": "containment", "status": "ok",
-                           "detail": f"{len(link.contained)} contained" + ("" if self.engine.mode() == "enforce"
+                           "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
                                                                          else ", shadow: will not act")})
         if not self.alerter.webhook:
             checks.append({"name": "alert_webhook", "status": "off", "detail": "not configured"})
@@ -373,7 +373,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def release(body: ReleaseBody, caller: TokenEntry = operator) -> dict[str, Any]:
         # A human's call: unfreeze at the broker, recorded as a signed response.
         try:
-            return plane.responses.release(body.agent_instance, actor=caller.name, reason=body.reason)
+            return plane.responses.release(body.agent_class, actor=caller.name, reason=body.reason)
         except KeyError:
             raise HTTPException(409, "not contained by this node; lift a broker-side freeze at the broker") from None
         except LookupError:

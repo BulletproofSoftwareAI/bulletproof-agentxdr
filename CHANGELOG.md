@@ -14,24 +14,32 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   playbook writes a signed `response` record with each step's outcome; `GET
   /v1/responses` and `GET /v1/playbooks` (auditor or operator).
 - **Containment through the broker.** The `contain` action freezes the acting agent's
-  instance at the broker (`POST /v1/freeze`) in enforce mode when
+  **class** at the broker (`POST /v1/freeze`) in enforce mode when
   `AGENTXDR_BROKER_URL` and the new `AGENTXDR_BROKER_CONTAIN_TOKEN` (operator role at
   the broker) are set; otherwise it records `not_acted` with the reason, so a node with
-  no broker is alert-only. Only deterministic (tier-1) evidence about a step the
-  broker verified freezes anyone: a step pulled from its decision feed whose principal
-  it bound. A step posted to `/v1/ingest/*` names its agent unchecked and is never
-  contained (`identity_not_verified`); a tier-2/3 detection never contains
-  (`evidence_not_deterministic`). Version 1 contains on `exfiltration` only. A failed
-  broker call backs off for 30 s and the freeze is retried after, never dropped.
-- `POST /v1/release` (operator): unfreeze, at the broker (`POST /v1/unfreeze`), an
-  agent this node contained; recorded with the caller's name.
+  no broker is alert-only. The class, because the broker binds keys to classes while
+  an instance is a name the agent chooses: an instance freeze could be aimed at
+  someone else's instance, or dodged by renaming. Version 1 contains on
+  `exfiltration` only.
+- Only deterministic (tier-1) evidence about a step the broker verified freezes
+  anything: a step pulled from its decision feed whose caller it bound to the class. A
+  step posted to `/v1/ingest/*` names its agent unchecked and is never contained
+  (`identity_not_verified`); a tier-2/3 detection never contains
+  (`evidence_not_deterministic`).
+- A failed broker call backs off for 30 s; the freeze stays owed and is retried after
+  (enforce mode only, bounded), survives restarts, and can be cancelled.
+- `POST /v1/release` (operator): unfreeze, at the broker (`POST /v1/unfreeze`), a class
+  this node froze, or cancel a freeze it owes; recorded with the caller's name.
+- `agent_class` on the identity of steps read from the broker feed (set only when the
+  broker bound the caller).
 - Health check `containment` (off, ok, or degraded after a failed broker call).
 - End-to-end test against the released broker (v0.3.1), the whole loop: the broker's
   hold check asks this node, which holds an exfiltration; this node reads the decision
-  from the broker's feed and freezes the agent; the agent's next `/v1/decide` is refused
-  as `frozen`, release restores it, and with the link removed the same call is allowed.
-  CI runs it in its own job (`contain-e2e`), and checks that the wheel ships the
-  catalog and playbook files.
+  from the broker's feed and freezes the class; the agent's next `/v1/decide` is
+  refused as `frozen`, release restores it, and with the link removed the same call is
+  allowed. A second test shows an agent naming another class's instance gets only its
+  own class frozen. CI runs them in their own job (`contain-e2e`), and checks that the
+  wheel ships the catalog and playbook files.
 
 ### Fixed
 

@@ -3,6 +3,8 @@
 Contain-by-identity is the broker's ``POST /v1/freeze``, undone by
 ``POST /v1/unfreeze``; both take exactly one of ``agent_instance`` or
 ``agent_class`` and need a token with the broker's ``operator`` role. AgentXDR
+freezes the class: the broker binds keys to classes, while an instance is a
+name the agent chooses (see :mod:`agentxdr.respond.playbooks`). AgentXDR
 does not re-implement enforcement: it decides, and calls these.
 
 Human step-up (``step_up``) is not wired yet (C2.5): the broker opens an
@@ -32,21 +34,21 @@ class Responder:
         resp.raise_for_status()
         return resp.json()
 
-    def contain(self, agent_instance: str, reason: str) -> dict[str, Any]:
-        """Freeze one agent instance at the broker (the identity-bound kill switch).
+    def contain(self, agent_class: str, reason: str) -> dict[str, Any]:
+        """Freeze one agent class at the broker (the identity-bound kill switch).
 
         In shadow mode, returns the intent without calling the broker.
         """
-        action = {"action": "freeze", "agent_instance": agent_instance, "reason": reason}
+        action = {"action": "freeze", "agent_class": agent_class, "reason": reason}
         if not self._enforce:
             return {"shadow": True, **action}
         return {"shadow": False, **action,
-                "broker": self._post("/v1/freeze", {"agent_instance": agent_instance, "reason": reason[:500]})}
+                "broker": self._post("/v1/freeze", {"agent_class": agent_class, "reason": reason[:500]})}
 
-    def release(self, agent_instance: str, reason: str) -> dict[str, Any]:
-        """Unfreeze one agent instance at the broker. A human's call, in any mode."""
-        return {"action": "unfreeze", "agent_instance": agent_instance, "reason": reason,
-                "broker": self._post("/v1/unfreeze", {"agent_instance": agent_instance, "reason": reason[:500]})}
+    def release(self, agent_class: str, reason: str) -> dict[str, Any]:
+        """Unfreeze one agent class at the broker. A human's call, in any mode."""
+        return {"action": "unfreeze", "agent_class": agent_class, "reason": reason,
+                "broker": self._post("/v1/unfreeze", {"agent_class": agent_class, "reason": reason[:500]})}
 
     def step_up(self, principal: str, request: dict[str, Any]) -> dict[str, Any]:
         """Not wired (C2.5): the broker has no route to open an escalation from outside."""

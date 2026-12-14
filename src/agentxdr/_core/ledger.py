@@ -111,6 +111,17 @@ class Ledger:
             row = self._db.execute("SELECT MAX(seq) FROM records").fetchone()
         return int(row[0] or 0)
 
+    def find(self, kind: str, path: Optional[str] = None, value: Any = None) -> list[dict[str, Any]]:
+        """Records of one kind, oldest first, as dicts; with ``path`` (a JSON path
+        into the record, e.g. ``$.payload.span_id``) only those where it equals ``value``."""
+        sql, args = "SELECT * FROM records WHERE kind = ?", [kind]
+        if path is not None:
+            sql += " AND json_extract(body, ?) = ?"
+            args += [path, value]
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
+        return [dict(r) for r in rows]
+
     def __iter__(self) -> Iterator[sqlite3.Row]:
         with self._lock:
             rows = self._db.execute("SELECT * FROM records ORDER BY seq").fetchall()

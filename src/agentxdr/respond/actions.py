@@ -2,14 +2,18 @@
 
 Contain-by-identity is the broker's ``POST /v1/freeze``, undone by
 ``POST /v1/unfreeze``; both take exactly one of ``agent_instance`` or
-``agent_class`` and need a token with the broker's ``operator`` role. AgentXDR
+``agent_class`` and need a broker token with the ``responder`` role (broker
+releases after 0.3.1; it may freeze, and lift only its own freezes) or, on
+older brokers, the whole ``operator`` role. AgentXDR
 freezes the class: the broker binds keys to classes, while an instance is a
 name the agent chooses (see :mod:`agentxdr.respond.playbooks`). AgentXDR
 does not re-implement enforcement: it decides, and calls these.
 
-Human step-up (``step_up``) is not wired yet (C2.5): the broker opens an
-escalation itself when ``/v1/decide`` answers ``escalate``, and offers no route
-to open one from outside, so the call below has no broker endpoint to reach.
+Human step-up (C2.5) needs no call from here: a held step is escalated by the
+broker itself (its hold check asks ``POST /v1/check``, and a hold on a call
+policy would allow becomes ``escalate``), a person approves or rejects it at
+the broker, and AgentXDR records that verdict from the broker's feed (see
+:mod:`agentxdr.respond.verdicts`).
 """
 
 from __future__ import annotations
@@ -49,7 +53,3 @@ class Responder:
         """Unfreeze one agent class at the broker. A human's call, in any mode."""
         return {"action": "unfreeze", "agent_class": agent_class, "reason": reason,
                 "broker": self._post("/v1/unfreeze", {"agent_class": agent_class, "reason": reason[:500]})}
-
-    def step_up(self, principal: str, request: dict[str, Any]) -> dict[str, Any]:
-        """Not wired (C2.5): the broker has no route to open an escalation from outside."""
-        raise NotImplementedError("step-up is C2.5: the broker offers no route to open an escalation")

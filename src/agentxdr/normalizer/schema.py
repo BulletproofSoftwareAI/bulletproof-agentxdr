@@ -27,6 +27,10 @@ BROKER_UNBOUND_DETAILS = (
     "verified identity is not bound to this agent class",
     "agent card attests a different agent class",
 )
+# A bound identity naming an agent_instance that another identity owns (broker
+# releases after 0.3.1). The class claim held; the instance name is not the
+# caller's, so the step is filed under unverified:<instance>.
+BROKER_INSTANCE_OWNED_DETAIL = "agent_instance is bound to another identity"
 UNVERIFIED_PREFIX = "unverified:"
 
 
@@ -185,7 +189,9 @@ def from_broker_record(record: dict[str, Any],
     any agent, so the step is filed under ``unverified:<claimed instance>``, never
     under the agent it names, and its claimed class and version do not become a
     baseline fingerprint. A bound identity denied only for its version keeps its
-    instance, but its version is unattested, so it adds no fingerprint either.
+    instance, but its version is unattested, so it adds no fingerprint either. A
+    bound identity naming another identity's instance is filed under
+    ``unverified:<instance>`` too, so it never lands in that instance's session.
     """
     if record.get("kind") != "decision":
         return None
@@ -204,6 +210,8 @@ def from_broker_record(record: dict[str, Any],
         agent_class = None
     elif record.get("reason") == BROKER_BINDING_REASON:
         agent_class = None
+        if record.get("detail") == BROKER_INSTANCE_OWNED_DETAIL and not instance.startswith(UNVERIFIED_PREFIX):
+            instance = UNVERIFIED_PREFIX + instance
     verb = action.get("verb")
     parent = str(chain[-1]) if chain else None
     # When the broker ran its AgentXDR hold check it records what it sent about

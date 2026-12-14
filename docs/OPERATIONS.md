@@ -44,7 +44,7 @@ Environment:
 | `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
-| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `operator` role, used only for `/v1/freeze` and `/v1/unfreeze` of an agent class (see [Response playbooks](#response-playbooks)) |
+| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `responder` role (brokers after 0.3.1; `operator` on 0.3.1 and older), used only for `/v1/freeze` and `/v1/unfreeze` of an agent class (see [Response playbooks](#response-playbooks)) |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
@@ -114,7 +114,7 @@ compared in constant time. With no tokens file every protected endpoint answers
 | `auditor` | `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` |
 | `operator` | everything `auditor` can (response actions arrive in Phase 2) |
 
-`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/stats` and `GET /v1/catalog`.
+`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/stats` and `GET /v1/catalog`.
 
 ```bash
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
@@ -252,9 +252,13 @@ content change is dropped. The health detail shows how many classes are
 contained and how many freezes are owed.
 
 The containment token is separate from the feed token on purpose: the feed
-needs only `auditor`, and the broker's freeze needs `operator`, a role that can
-also reload policy. Mint a token for AgentXDR alone, and know that it carries
-the whole operator role at the broker.
+needs only `auditor`, and the freeze needs a role that may freeze. On a broker
+newer than 0.3.1, mint it with the broker's `responder` role (`aab token create
+agentxdr-contain --roles responder`): it may freeze, and lift only freezes a
+responder placed on a class nobody else had frozen, and it reads nothing. A
+freeze an operator placed at the broker stays until an operator lifts it there.
+On broker 0.3.1 and older there is no such role, and the token must carry the
+whole `operator` role, which can also reload policy.
 
 Defaults in version 1: `exfiltration` alerts and contains; every other
 detection alerts only. `multi_agent_cascade` (PRD: "contain identity") stays
@@ -292,6 +296,29 @@ detection proceeds (fail-open, out-of-band).
 Emitters should set `bulletproof.consequence` (OTel) or `consequence` (router
 payload) on every tool call. Before turning on `enforce`, read `GET /v1/holds`
 in shadow: every `unlabeled_tool_call` there would be held.
+
+### Verdicts on held steps (human step-up)
+
+A step the broker held waits for a person. When the broker's hold check is
+wired and this node holds a call that policy would allow, the broker answers
+`escalate` with an `escalation_id`. A person with the broker's `approver` role
+approves or rejects it there (`POST /v1/escalations/{id}/approve` or
+`/reject`). The agent then re-submits the same call with
+`context.approval_id`: an approved one is allowed once, a rejected one is
+refused. AgentXDR approves nothing and needs no extra broker route or token.
+
+The broker writes each verdict as a signed `control` record, and this node
+reads it from the same broker feed (`AGENTXDR_BROKER_URL`, `auditor` token).
+It signs it into its own ledger as a `verdict` record: approved or rejected,
+the escalation and decision ids, the person (the broker token's name), their
+note, and the broker record's id and seq. It is linked to the `check` and
+`hold` records this node wrote when it held that decision (`check_record_id`,
+`hold_record_id`; both null for an escalation that was not one of this node's
+holds, such as a policy escalation). `GET /v1/verdicts` (auditor or operator)
+lists them. A hold with no `verdict` record is still waiting, or was never
+decided. Each broker record is recorded once, also after a crash makes the feed
+re-read a page. A malformed one is skipped and counted. `GET /v1/stats` counts
+`verdict_approved` and `verdict_rejected`, and the broker feed's `verdicts`.
 
 ## Rollout
 

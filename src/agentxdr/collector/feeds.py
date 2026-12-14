@@ -22,6 +22,7 @@ import httpx
 
 from ..models import AgentEvent
 from ..normalizer import from_broker_record, from_routing_row
+from ..respond.verdicts import BrokerVerdict, from_broker_control
 from .sources import fetch_broker_feed, fetch_router_log
 
 log = logging.getLogger("agentxdr.feeds")
@@ -34,18 +35,20 @@ class Feed:
     """One cursor-driven source: how to fetch a page and how to map a row."""
 
     def __init__(self, name: str, cursor_field: str, fetch: Callable[[int], tuple[list[dict[str, Any]], int]],
-                 mapper: Callable[[dict[str, Any]], AgentEvent | None]):
+                 mapper: Callable[[dict[str, Any]], AgentEvent | BrokerVerdict | None]):
         self.name = name
         self.cursor_field = cursor_field  # the row field that is the cursor: broker "seq", routing-log "id"
         self.fetch = fetch
         self.mapper = mapper
-        self.counters = {"pulled": 0, "ingested": 0, "ignored": 0, "skipped": 0, "errors": 0}
+        self.counters = {"pulled": 0, "ingested": 0, "verdicts": 0, "ignored": 0, "skipped": 0, "errors": 0}
         self.last_error: str | None = None
 
 
 class FeedPuller:
-    def __init__(self, ingest: Callable[[AgentEvent], Any], state_path: Path, interval_s: float = 5.0):
+    def __init__(self, ingest: Callable[[AgentEvent], Any], state_path: Path, interval_s: float = 5.0,
+                 verdict: Callable[[BrokerVerdict], Any] | None = None):
         self._ingest = ingest
+        self._verdict = verdict
         self._state_path = state_path
         self._interval = interval_s
         self._feeds: list[Feed] = []
@@ -57,7 +60,11 @@ class FeedPuller:
     # -- configuration -------------------------------------------------------
 
     def add_broker(self, client: httpx.Client, base_url: str, token: str | None) -> None:
-        def mapper(rec: dict[str, Any]) -> AgentEvent | None:
+        def mapper(rec: dict[str, Any]) -> AgentEvent | BrokerVerdict | None:
+            if rec.get("kind") == "control":
+                # A person's approve/reject of an escalation (C2.5); other
+                # control records (freezes, policy) are not steps.
+                return from_broker_control(rec) if self._verdict is not None else None
             event = from_broker_record(rec, agent_of=self._agents.get)
             if event is not None:
                 self._agents[event.span_id] = event.identity.agent_id
@@ -128,6 +135,9 @@ class FeedPuller:
                         feed.counters["skipped"] += 1
                     elif event is None:
                         feed.counters["ignored"] += 1
+                    elif isinstance(event, BrokerVerdict):
+                        self._verdict(event)  # if this raises, the cursor stays before this row
+                        feed.counters["verdicts"] += 1
                     else:
                         self._ingest(event)  # if this raises, the cursor stays before this row
                         feed.counters["ingested"] += 1

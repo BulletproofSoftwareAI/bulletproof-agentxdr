@@ -32,6 +32,9 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
   alert everywhere, contain by freezing the caller's agent class at the broker
   (`/v1/freeze`, released by `/v1/unfreeze`) only in enforce mode with a broker
   link, and only on tier-1 evidence about a step the broker verified. Every fired playbook is a signed `response` record.
+  Step-up: a held step is the broker's escalation; the person's approve or reject is
+  read from the broker feed and signed here as a `verdict` record, linked to the
+  `check` and `hold` it answers (`respond/verdicts.py`).
 
 ## Detection tiers
 

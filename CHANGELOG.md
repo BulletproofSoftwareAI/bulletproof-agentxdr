@@ -4,6 +4,35 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Security (admin consoles plan, Phase 0)
+
+- **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives
+  in one variable of the shared console kit, so reloading the page signs you out and no script
+  can read it back from storage.
+- **Idle sign-out.** The console signs out after `AGENTXDR_CONSOLE_IDLE_MINUTES` (default 15)
+  without a person's input; background refresh does not keep it alive.
+- **Console activity is on the ledger.** `POST /v1/console/signin` (auditor or operator) and
+  `POST /v1/console/signout` (cause `user` or `idle`) write signed `console` records; an
+  `ingest` token cannot sign in. `GET /v1/whoami` (any role) answers who a token is.
+- **Ledger export.** `GET /v1/ledger/export` (auditor or operator) streams the ledger as JSON
+  lines, each row as stored with its hash and signature, and records the export first, so the
+  export lists its own record.
+- **Cross-site writes refused.** A state-changing request a browser marks as cross-site or
+  same-site (`Sec-Fetch-Site`), or whose `Origin` does not match `Host` when that header is
+  absent, answers 403 before authentication. Clients without those headers (collectors, the
+  broker, the CLI) pass. `AGENTXDR_CONSOLE_ORIGINS` lists exact extra origins for a console
+  behind a proxy that rewrites `Host`. The rule is the same as the authz broker's.
+- **Shared console kit.** `src/agentxdr/console/kit.js` is a byte-for-byte copy of the authz
+  broker's `src/aab/console/kit.js` (token, idle sign-out, request sending, escaping), pinned
+  by hash in `tests/test_console_kit.py`.
+
+### Changed
+
+- The ledger gains one `console` record per console sign-in, sign-out and export; a tool that
+  counts records should expect them.
+
 ## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
 
 A patch version, as chosen for this release (0.5.0 stays the release that removes the

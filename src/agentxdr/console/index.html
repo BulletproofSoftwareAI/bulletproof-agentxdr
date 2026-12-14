@@ -6,12 +6,13 @@
   <meta name="referrer" content="no-referrer" />
   <title>AgentXDR console</title>
   <link rel="stylesheet" href="/console/console.css" />
+  <script src="/console/kit.js" defer></script>
   <script src="/console/app.js" defer></script>
 </head>
 <body>
   <section class="signin" id="signin" hidden>
     <h1>AgentXDR console</h1>
-    <p>Read-only. Sign in with an auditor or operator token. It is kept in this tab only and cleared when the tab closes.</p>
+    <p>Read-only. Sign in with an auditor or operator token. It is kept in this page's memory only: reloading the page signs you out.</p>
     <form id="auth">
       <label for="token">Token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" required />

@@ -16,7 +16,7 @@ def _client(tmp_path):
 
 def test_console_and_assets_served_with_strict_csp(tmp_path):
     c = _client(tmp_path)
-    for path, ctype in [("/console", "text/html"), ("/console/app.js", "text/javascript"),
+    for path, ctype in [("/console", "text/html"), ("/console/kit.js", "text/javascript"), ("/console/app.js", "text/javascript"),
                         ("/console/console.css", "text/css")]:
         r = c.get(path)
         assert r.status_code == 200 and r.headers["content-type"].startswith(ctype)
@@ -49,3 +49,33 @@ def test_console_calls_only_existing_read_endpoints(tmp_path):
     routes = {r.path for r in _client(tmp_path).app.routes}
     assert called and called <= routes, called - routes
     assert not any("ingest" in p for p in called)
+
+
+def _strip_comments(js):
+    js = re.sub(r"/\*.*?\*/", "", js, flags=re.S)
+    return re.sub(r"(?m)^\s*//.*$", "", js)
+
+
+def test_kit_loads_before_the_console():
+    html = (CONSOLE / "index.html").read_text()
+    assert re.findall(r'<script src="([^"]+)" defer></script>', html) == ["/console/kit.js", "/console/app.js"]
+
+
+def test_token_is_never_persisted():
+    for name in ("kit.js", "app.js"):
+        js = _strip_comments((CONSOLE / name).read_text())
+        for banned in ("localStorage", "sessionStorage", "document.cookie", "indexedDB", "caches."):
+            assert banned not in js, (name, banned)
+
+
+def test_only_the_kit_sends_requests():
+    kit = _strip_comments((CONSOLE / "kit.js").read_text())
+    assert 'credentials: "omit"' in kit and 'redirect: "error"' in kit and 'cache: "no-store"' in kit
+    assert "fetch(" not in _strip_comments((CONSOLE / "app.js").read_text())
+
+
+def test_idle_sign_out_uses_the_nodes_limit_and_is_recorded():
+    js = _strip_comments((CONSOLE / "app.js").read_text())
+    assert "SESSION.start(me.idle_timeout_s)" in js
+    assert "recordSignout(tok, 'idle')" in js
+    assert "signOut('Signed out.', 'user')" in js

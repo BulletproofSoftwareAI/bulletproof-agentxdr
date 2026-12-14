@@ -14,6 +14,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/feed            auditor | operator  recent agent-events
   GET  /v1/alerts          auditor | operator  recent alerts
   GET  /v1/holds           auditor | operator  steps held (enforce) or that would be held (shadow)
+  GET  /v1/verdicts        auditor | operator  people's approve/reject of held steps, read from the broker feed
   GET  /v1/responses       auditor | operator  playbook responses (alert, contain, release)
   GET  /v1/playbooks       auditor | operator  the loaded response playbooks
   POST /v1/release         operator            unfreeze an agent class this node froze, or cancel an owed freeze
@@ -45,6 +46,7 @@ from .alerts import Alerter
 from .auth import TokenEntry, TokenStore
 from .collector import Collector
 from .collector.feeds import FeedPuller
+from .respond.verdicts import BrokerVerdict
 from .config import Config
 from .detect import Engine, Judge, detection_dict
 from .detect.engine import content_text, merge_detections
@@ -88,7 +90,7 @@ class Plane:
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
         self.alerter = Alerter(config.alert_threshold, config.alert_webhook, config.alert_webhook_token)
-        # Containment needs both a broker URL and its own operator-role token;
+        # Containment needs both a broker URL and its own responder-role token;
         # without them every playbook is alert-only (C2.1). The Responder always
         # calls the broker: the runner decides whether enforce mode lets it.
         link = Link()
@@ -102,7 +104,12 @@ class Plane:
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
-        self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s)
+        # C2.5: verdicts already recorded, by the broker record they came from,
+        # so a page re-read after a crash never records one twice.
+        self._verdicts_seen = {json.loads(r["body"])["payload"]["broker_record_id"]
+                               for r in self.ledger.find("verdict")}
+        self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s,
+                                verdict=self.record_verdict)
         if config.broker_url:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if config.router_url:
@@ -176,7 +183,39 @@ class Plane:
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
 
-    def check(self, raw) -> dict[str, Any]:
+    def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
+        """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
+
+        Linked to the ``check`` record this node wrote when the broker asked
+        about that decision (its ``span_id`` is the broker decision id) and to
+        the ``hold`` record, if the check held it. An escalation that was not a
+        hold of ours (a policy escalation, or the hold check off) is recorded
+        too, with no link: the verdict is still a person's decision on an agent
+        step. Returns None for a verdict already recorded.
+
+        The verdict is what the broker feed returned: the broker's signature and
+        signer are kept on it, but not verified here (no broker key is pinned),
+        so the feed URL should be the broker's own, over a trusted network or TLS.
+        The dedupe set is per process: run one node process per data directory.
+        """
+        with self._ingest_lock:
+            if v.broker_record_id in self._verdicts_seen:
+                return None
+            # The earliest check for the decision id is the broker's own: it asked
+            # before it decided, and the id is unguessable until the broker answers.
+            # Any ingest token can post a check with that id afterwards, so later
+            # ones are never linked, only counted (check_candidates > 1 is worth a look).
+            checks = self.ledger.find("check", "$.payload.span_id", v.decision_id)
+            check_id = checks[0]["record_id"] if checks else None
+            holds = self.ledger.find("hold", "$.payload.record_id", check_id) if check_id else []
+            record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
+                                                    "check_candidates": len(checks),
+                                                    "hold_record_id": holds[0]["record_id"] if holds else None})
+            self._verdicts_seen.add(v.broker_record_id)
+            self.engine.counters["verdict_" + v.verdict] += 1
+            return record
+
+    def check(self, raw, caller: str | None = None) -> dict[str, Any]:
         """Answer "must this step wait for a verdict?" without recording it as a step.
 
         For a policy enforcement point that asks before it decides (the broker's
@@ -193,7 +232,7 @@ class Plane:
             self.engine.counters["checked"] += 1
             record = self.ledger.append("check", {
                 "span_id": raw.span_id, "trace_id": raw.trace_id, "agent_id": raw.identity.agent_id,
-                "kind": raw.kind.value, "tool": raw.tool, "emitter": raw.emitter,
+                "caller": caller, "kind": raw.kind.value, "tool": raw.tool, "emitter": raw.emitter,
                 "consequence": raw.consequence.value if raw.consequence else None,
                 "sink_trust": raw.sink_trust.value if raw.sink_trust else None,
                 "data_sensitivity": raw.data_sensitivity.value if raw.data_sensitivity else None,
@@ -329,7 +368,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.post("/v1/check")
     def check(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:
         # Router-shaped, like /v1/ingest/router; evaluated, not recorded as a step.
-        return plane.check(normalized(lambda: from_router_event(RouterEvent(**body))))
+        return plane.check(normalized(lambda: from_router_event(RouterEvent(**body))), caller=_c.name)
 
     @app.post("/v1/ingest/otel")
     def ingest_otel(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:
@@ -357,6 +396,11 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.get("/v1/holds")
     def holds(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
         return {"holds": plane.records("hold", max(1, min(limit, 1000)))}
+
+    @app.get("/v1/verdicts")
+    def verdicts(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
+        """People's approve/reject verdicts on broker escalations, read from the broker's feed (C2.5)."""
+        return {"verdicts": plane.records("verdict", max(1, min(limit, 1000)))}
 
     @app.get("/v1/responses")
     def responses(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:

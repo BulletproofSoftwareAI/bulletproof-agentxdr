@@ -387,8 +387,7 @@ def test_responder_sends_the_brokers_freeze_and_unfreeze_bodies():
     resp.release("class-1", "x" * 600)
     assert seen[0] == ("/v1/freeze", {"agent_class": "class-1", "reason": "r"}, "Bearer op-token")
     assert seen[1][0] == "/v1/unfreeze" and len(seen[1][1]["reason"]) == 500
-    with pytest.raises(NotImplementedError):
-        resp.step_up("agent-1", {})
+    assert not hasattr(resp, "step_up")  # step-up is the broker's escalation, recorded from its feed (C2.5)
 
 
 @pytest.mark.parametrize("status", [401, 403, 422, 500])

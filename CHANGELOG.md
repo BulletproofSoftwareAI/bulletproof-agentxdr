@@ -6,6 +6,41 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 2: human step-up, C2.5)
+
+- **Verdicts on held steps.** A person's approve or reject of a broker escalation is
+  read from the broker's feed (its signed `aab.escalation.approve` / `reject` control
+  records) and signed into this ledger as a `verdict` record. The record names the
+  person, the escalation and the decision, and links to the `check` and `hold` records
+  this node wrote when it held that decision (the earliest check for that decision id;
+  later checks naming it are counted as `check_candidates`). The broker's signer and
+  signature are kept on it, not verified (no broker key is configured).
+  `GET /v1/verdicts` (auditor or operator) lists them. AgentXDR approves nothing, and the broker needs no new route or token:
+  the hold is the broker's escalation, as the DEC-07 hold check already makes it. Each
+  broker record is recorded once, also when the feed re-reads a page after a crash.
+- End-to-end tests against the real broker: a held exfiltration is escalated, approved
+  at the broker, re-submitted with the approval and allowed, with the verdict linked to
+  its check and hold. A rejected one stays refused. The negative control is a hold
+  nobody decided plus a freeze, which yield no verdict.
+
+### Changed
+
+- `check` records name the token that made them (`caller`). The ledger indexes records
+  by kind and check/hold references, so linking a verdict does not scan the ledger.
+- The containment token (`AGENTXDR_BROKER_CONTAIN_TOKEN`) should carry the broker's new
+  freeze-only `responder` role (broker releases after 0.3.1) instead of `operator`.
+  Nothing in AgentXDR checks which role it holds. On broker 0.3.1 it must still be
+  `operator`.
+- A broker decision refused because the caller named an `agent_instance` that another
+  key owns (brokers after 0.3.1) is filed under `unverified:<instance>`, never in that
+  instance's session. Its class claim held, so it keeps its class (a bound key probing
+  other agents' names can be contained) but adds no baseline fingerprint.
+- `Responder.step_up()` is removed. Step-up is the broker's escalation, recorded from
+  its feed.
+- CI runs the broker end-to-end tests twice: against the released broker v0.3.1, and
+  against broker main at the commit that adds the responder role and instance
+  ownership.
+
 ### Added (Phase 2: graduated playbooks, C2.1; containment link, C2.2)
 
 - **Response playbooks** (`src/agentxdr/respond/playbooks.yaml`, versioned content,
@@ -46,9 +81,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - `Responder.contain()` sent `{"principal": ...}`, a body the broker's `/v1/freeze`
   refuses (it takes `agent_instance` or `agent_class`, extra fields forbidden), so the
   Phase 0 containment call could never have succeeded. It now sends
-  `{"agent_class", "reason"}`. `Responder.step_up()` has no broker route to call
-  (the broker opens escalations itself), so it now raises `NotImplementedError`
-  instead of posting to a route that does not exist; that is C2.5.
+  `{"agent_class", "reason"}`. `Responder.step_up()` posted to a broker route that does
+  not exist; it is gone (see C2.5 above).
 
 ## 0.4.4 — 2026-12-13 — enforce mode holds unlabeled tool calls; the broker's hold check
 

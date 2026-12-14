@@ -27,6 +27,10 @@ BROKER_UNBOUND_DETAILS = (
     "verified identity is not bound to this agent class",
     "agent card attests a different agent class",
 )
+# A bound identity naming an agent_instance that another identity owns (broker
+# releases after 0.3.1). The class claim held; the instance name is not the
+# caller's, so the step is filed under unverified:<instance>.
+BROKER_INSTANCE_OWNED_DETAIL = "agent_instance is bound to another identity"
 UNVERIFIED_PREFIX = "unverified:"
 
 
@@ -185,7 +189,11 @@ def from_broker_record(record: dict[str, Any],
     any agent, so the step is filed under ``unverified:<claimed instance>``, never
     under the agent it names, and its claimed class and version do not become a
     baseline fingerprint. A bound identity denied only for its version keeps its
-    instance, but its version is unattested, so it adds no fingerprint either.
+    instance, but its version is unattested, so it adds no fingerprint either. A
+    bound identity naming another identity's instance is filed under
+    ``unverified:<instance>`` too, so it never lands in that instance's session;
+    its class claim held, so it keeps its class (and can be contained) but adds
+    no fingerprint.
     """
     if record.get("kind") != "decision":
         return None
@@ -198,10 +206,18 @@ def from_broker_record(record: dict[str, Any],
     chain = record.get("delegation_chain") or []
     instance = str(principal.get("agent_instance") or principal.get("agent_class") or "unknown")
     agent_class = principal.get("agent_class")
+    unpinned = False  # True: keep the class, but add no baseline fingerprint
     if not broker_attributable(record):
         if not instance.startswith(UNVERIFIED_PREFIX):
             instance = UNVERIFIED_PREFIX + instance
         agent_class = None
+    elif record.get("reason") == BROKER_BINDING_REASON and record.get("detail") == BROKER_INSTANCE_OWNED_DETAIL:
+        # The class claim held (the key is bound to it), so the class stays and a
+        # bound key probing other agents' names can be contained; the instance
+        # was someone else's, and the step adds no fingerprint.
+        if not instance.startswith(UNVERIFIED_PREFIX):
+            instance = UNVERIFIED_PREFIX + instance
+        unpinned = True
     elif record.get("reason") == BROKER_BINDING_REASON:
         agent_class = None
     verb = action.get("verb")
@@ -225,6 +241,6 @@ def from_broker_record(record: dict[str, Any],
         tool=verb,
         sink_trust=_enum_or_none(SinkTrust, hold.get("sink_trust")),
         data_sensitivity=_enum_or_none(Sensitivity, sensitivity),
-        fingerprint=f"{agent_class}@{principal.get('agent_version')}" if agent_class else None,
+        fingerprint=f"{agent_class}@{principal.get('agent_version')}" if agent_class and not unpinned else None,
         emitter="authz-broker",
     )

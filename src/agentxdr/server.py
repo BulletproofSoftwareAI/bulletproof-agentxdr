@@ -30,24 +30,26 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
 from .alerts import Alerter
-from .auth import TokenEntry, TokenStore
+from .auth import ROLES, TokenEntry, TokenStore
 from .collector import Collector
 from .collector.feeds import FeedPuller
 from .respond.verdicts import BrokerVerdict
-from .config import Config
+from .config import Config, normalize_origin
 from .detect import Engine, Judge, detection_dict
 from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
@@ -62,9 +64,61 @@ from ._core.wire import RouterEvent
 BROKER_EMITTER = "authz-broker"  # from_broker_record's emitter; only the broker feed maps to it
 CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-CONSOLE_ASSETS = {"app.js": "text/javascript", "console.css": "text/css"}
+CONSOLE_ASSETS = {"kit.js": "text/javascript", "app.js": "text/javascript", "console.css": "text/css"}
+#: Roles that may sign in to the console (ingest is a machine role).
+CONSOLE_ROLES = ("auditor", "operator")
+#: Ledger kind for console activity: sign-in, sign-out, export. Nothing is enforced from it.
+CONSOLE_KIND = "console"
+CROSS_SITE_REFUSED = "cross-site request refused"
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+#: One sign-in or sign-out record per token per this many seconds; repeats are answered but not
+#: recorded again, so a read-only token cannot flood the signed ledger.
+CONSOLE_RECORD_COALESCE_S = 60.0
+#: One ledger export per token per this many seconds (each export is recorded).
+EXPORT_MIN_INTERVAL_S = 10.0
+EXPORT_PAGE = 1000
+
+
+def cross_site_refusal(method: str, headers, allowed_origins: frozenset[str]) -> str | None:
+    """Why a state-changing request looks cross-site, or None to let it through.
+
+    Defense in depth: tokens travel in the Authorization header, which a cross-site form
+    cannot set. This also refuses a write a browser marks as from another site
+    (Sec-Fetch-Site) or, without that header, whose Origin is not this host. Requests with
+    neither header (ingest clients, the broker, the CLI) pass. ``allowed_origins`` come from
+    AGENTXDR_CONSOLE_ORIGINS only. Kept the same as the authz broker's rule.
+    """
+    if method.upper() in _SAFE_METHODS:
+        return None
+    origin = headers.get("origin")
+    parts = None
+    if origin is not None:
+        try:
+            parts = urlsplit(origin)
+        except ValueError:
+            return f"{CROSS_SITE_REFUSED} (Origin)"
+        if (parts.scheme in ("http", "https") and parts.netloc and not parts.path
+                and normalize_origin(parts.scheme, parts.netloc) in allowed_origins):
+            return None
+    site = headers.get("sec-fetch-site")
+    if site is not None:
+        return None if site in ("same-origin", "none") else f"{CROSS_SITE_REFUSED} (Sec-Fetch-Site: {site[:20]})"
+    if origin is None:
+        return None
+    host = headers.get("host") or ""
+    if (parts is not None and parts.scheme in ("http", "https") and parts.netloc and not parts.path and host
+            and normalize_origin(parts.scheme, parts.netloc) == normalize_origin(parts.scheme, host)):
+        return None
+    return f"{CROSS_SITE_REFUSED} (Origin)"
 # health/v1 statuses, best to worst; "off" (not configured) never lowers the result.
 HEALTH_RANK = {"off": 0, "ok": 0, "degraded": 1, "down": 2}
+
+
+class SignoutBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # user: signed out; idle: the idle limit passed; unload: the page was closed or
+    # reloaded; error: the console could not load after signing in.
+    cause: Literal["user", "idle", "unload", "error"] = "user"
 
 
 class ReleaseBody(BaseModel):
@@ -337,6 +391,16 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     app.state.plane = plane
     # Fail-closed: with no tokens file, no token authenticates.
     app.state.tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
+    console_last: dict[tuple[str, str], tuple[float, str]] = {}
+    console_last_lock = threading.Lock()
+
+    @app.middleware("http")
+    async def refuse_cross_site_writes(request: Request, call_next):
+        why = cross_site_refusal(request.method, request.headers, config.console_origins)
+        if why is not None:
+            return JSONResponse({"detail": why}, status_code=403)
+        return await call_next(request)
+
     ingester = Depends(role("ingest"))
     reader = Depends(role("auditor", "operator"))
     operator = Depends(role("operator"))
@@ -385,8 +449,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         return {"intact": broken is None, "first_broken_seq": broken}
 
     @app.get("/v1/feed")
-    def feed(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
-        rows = [dict(r) for r in plane.ledger][-limit:]
+    def feed(limit: int = 100, include_console: bool = False, _c: TokenEntry = reader) -> dict[str, Any]:
+        # Console sign-in, sign-out and export records are left out unless asked for, so they
+        # can never push agent activity out of a feed window (they are in the export).
+        rows = [dict(r) for r in plane.ledger if include_console or r["kind"] != CONSOLE_KIND][-limit:]
         return {"events": rows}
 
     @app.get("/v1/alerts")
@@ -427,6 +493,68 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             raise HTTPException(502, f"broker refused the unfreeze ({err.response.status_code})") from None
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
+
+    def console_record(caller: TokenEntry, event: str, **extra: Any) -> dict[str, Any]:
+        rec = plane.ledger.append(CONSOLE_KIND, {"event": event, "actor": caller.name,
+                                                  "roles": sorted(caller.roles), **extra})
+        with console_last_lock:
+            console_last[(caller.name, event)] = (time.monotonic(), rec["record_id"])
+        return rec
+
+    def recent_console_record(name: str, event: str, window_s: float) -> str | None:
+        with console_last_lock:
+            hit = console_last.get((name, event))
+        return hit[1] if hit and time.monotonic() - hit[0] < window_s else None
+
+    def me(caller: TokenEntry) -> dict[str, Any]:
+        return {"name": caller.name, "roles": sorted(caller.roles), "mode": plane.engine.mode(),
+                "idle_timeout_s": config.console_idle_s}
+
+    @app.get("/v1/whoami")
+    def whoami(caller: TokenEntry = Depends(role(*sorted(ROLES)))) -> dict[str, Any]:
+        return me(caller)
+
+    @app.post("/v1/console/signin")
+    def console_signin(caller: TokenEntry = Depends(role(*CONSOLE_ROLES))) -> dict[str, Any]:
+        """The console's sign-in: who this token is, recorded as a signed ``console`` record."""
+        if recent_console_record(caller.name, "signin", CONSOLE_RECORD_COALESCE_S) is None:
+            console_record(caller, "signin")
+        return me(caller)
+
+    @app.post("/v1/console/signout")
+    def console_signout(body: SignoutBody = SignoutBody(),
+                        caller: TokenEntry = Depends(role(*CONSOLE_ROLES))) -> dict[str, Any]:
+        earlier = recent_console_record(caller.name, "signout", CONSOLE_RECORD_COALESCE_S)
+        if earlier is not None:
+            return {"recorded": earlier}
+        rec = console_record(caller, "signout", cause=body.cause)
+        return {"recorded": rec["record_id"]}
+
+    @app.get("/v1/ledger/export")
+    def ledger_export(caller: TokenEntry = reader) -> StreamingResponse:
+        """The whole ledger as JSON lines, each row as stored (verifiable offline with the node
+        key). Recorded before the first byte, so the export lists its own record."""
+        if config.export_min_interval_s > 0 and recent_console_record(caller.name, "export", config.export_min_interval_s):
+            raise HTTPException(429, "one ledger export every few seconds per token; try again shortly")
+        last = console_record(caller, "export")["seq"]
+
+        def lines():
+            # Paged, so ingest is not held up while a large ledger streams out; it ends at the
+            # export's own record.
+            after = 0
+            while after < last:
+                page = plane.ledger.rows_after(after, EXPORT_PAGE)
+                if not page:
+                    return
+                for r in page:
+                    if r["seq"] > last:
+                        return
+                    after = r["seq"]
+                    yield json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n"
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson",
+                                 headers={"Content-Disposition": 'attachment; filename="agentxdr-ledger.jsonl"',
+                                          "Cache-Control": "no-store"})
 
     @app.get("/v1/stats")
     def stats(_c: TokenEntry = reader) -> dict[str, Any]:

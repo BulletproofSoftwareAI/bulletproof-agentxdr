@@ -23,13 +23,57 @@ AGENTXDR_MEMGRAPH_USER / AGENTXDR_MEMGRAPH_PASSWORD  Memgraph auth, if enabled
 AGENTXDR_ALERT_THRESHOLD  low | medium | high (default high)
 AGENTXDR_ALERT_WEBHOOK    POST alerts here in the event-router wire shape
 AGENTXDR_ALERT_WEBHOOK_TOKEN  bearer token for that webhook
+AGENTXDR_CONSOLE_IDLE_MINUTES  console idle sign-out, in minutes without a
+                    person's input (default 15; 0 = off; at most 1440)
+AGENTXDR_CONSOLE_ORIGINS  comma-separated exact origins (scheme://host[:port])
+                    allowed to send writes when a proxy in front rewrites Host
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
+
+#: Console idle sign-out default, in seconds.
+DEFAULT_CONSOLE_IDLE_S = 15 * 60
+
+
+def parse_idle_minutes(value: str | None) -> int:
+    """Whole minutes to seconds; empty = the default, 0 turns idle sign-out off, at most 24 hours."""
+    if value is None or value.strip() == "":
+        return DEFAULT_CONSOLE_IDLE_S
+    minutes = int(value)
+    if not 0 <= minutes <= 1440:
+        raise ValueError("AGENTXDR_CONSOLE_IDLE_MINUTES must be 0 to 1440")
+    return minutes * 60
+
+
+_DEFAULT_PORTS = {"http": ":80", "https": ":443"}
+
+
+def normalize_origin(scheme: str, netloc: str) -> str:
+    """``scheme://host[:port]`` lower-cased, with the scheme's default port dropped."""
+    scheme, netloc = scheme.lower(), netloc.lower()
+    default = _DEFAULT_PORTS.get(scheme)
+    if default and netloc.endswith(default):
+        netloc = netloc[: -len(default)]
+    return f"{scheme}://{netloc}"
+
+
+def parse_origins(value: str | None) -> frozenset[str]:
+    """Comma-separated exact origins (scheme://host[:port]), no paths."""
+    out = set()
+    for item in (value or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        parts = urlsplit(item)
+        if parts.scheme not in ("http", "https") or not parts.netloc or parts.path or parts.query or parts.fragment:
+            raise ValueError(f"not an origin (scheme://host[:port]): {item!r}")
+        out.add(normalize_origin(parts.scheme, parts.netloc))
+    return frozenset(out)
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -68,6 +112,9 @@ class Config:
     router_token: str | None = None
     feed_interval_s: float = 5.0
     broker_contain_token: str | None = None
+    console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
+    console_origins: frozenset[str] = field(default_factory=frozenset)
+    export_min_interval_s: float = 10.0
 
     @property
     def feeds_path(self) -> Path:
@@ -112,4 +159,6 @@ class Config:
             router_token=_env("ROUTER_TOKEN") or None,
             feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),
             broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
+            console_idle_s=parse_idle_minutes(_env("CONSOLE_IDLE_MINUTES")),
+            console_origins=parse_origins(_env("CONSOLE_ORIGINS")),
         )

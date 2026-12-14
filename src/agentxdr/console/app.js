@@ -1,11 +1,18 @@
-// AgentXDR analyst console: read-only, token-gated, built only on the node's
-// public read APIs (/health, /v1/stats, /v1/alerts, /v1/feed, /v1/catalog,
-// /v1/ledger/verify). Every value shown is caller- or ledger-supplied, so the
+// AgentXDR analyst console: read-only, token-gated, built on the node's public
+// read APIs (/health, /v1/stats, /v1/alerts, /v1/feed, /v1/catalog,
+// /v1/ledger/verify). Its only writes are POST /v1/console/signin and
+// /v1/console/signout, which record who used the console and why it ended. Every value shown is caller- or ledger-supplied, so the
 // DOM is built with textContent only, never an HTML-parsing sink (the tests
 // enforce this).
+//
+// The token, idle sign-out and sending requests come from the shared console
+// kit (kit.js, loaded first): the token lives in one variable in the kit's
+// closure, never in sessionStorage, localStorage or a cookie, so reloading the
+// page signs you out. Sign-in, sign-out and its cause are recorded on the node.
 'use strict';
 
-const KEY = 'agentxdr-token';
+const KIT = window.BulletproofConsoleKit;
+const SESSION = KIT.createSession({ onIdle: idleSignOut });
 const FEED_LIMIT = 500;
 const ALERT_LIMIT = 200;
 const REFRESH_MS = 15000;
@@ -13,7 +20,6 @@ const SEVERITIES = ['high', 'medium', 'low'];
 const RANK = { low: 0, medium: 1, high: 2 };
 
 const state = { sevFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0 };
-let memToken = null;  // fallback when sessionStorage is blocked
 
 const $ = (id) => document.getElementById(id);
 
@@ -36,23 +42,60 @@ function shortTime(ts) {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-function token() {
-  try { return sessionStorage.getItem(KEY) || memToken; } catch { return memToken; }
-}
-
-function setToken(t) {
-  memToken = t;
-  try { if (t) sessionStorage.setItem(KEY, t); else sessionStorage.removeItem(KEY); } catch { /* blocked */ }
-}
-
 class AuthError extends Error {}
 
-async function api(path) {
-  const resp = await fetch(path, { headers: { Authorization: `Bearer ${token()}` }, cache: 'no-store' });
+async function api(path, method = 'GET', body) {
+  let resp;
+  try {
+    resp = await KIT.send(method, path, { token: SESSION.token(), body });
+  } catch (err) {
+    if (err instanceof KIT.NetworkError) throw new Error('the node did not answer');
+    throw err;
+  }
   if (resp.status === 401) throw new AuthError('Token rejected.');
-  if (resp.status === 403) throw new AuthError('This token lacks the auditor or operator role.');
+  if (resp.status === 403) {
+    const detail = await resp.json().then((j) => String(j.detail || ''), () => '');
+    if (detail.startsWith('cross-site request refused')) {
+      throw new AuthError('The node refused this page\'s request as cross-site. If the console is behind a proxy, set AGENTXDR_CONSOLE_ORIGINS to this page\'s origin.');
+    }
+    throw new AuthError('This token lacks the auditor or operator role.');
+  }
   if (!resp.ok) throw new Error(`${path.split('?')[0]} returned HTTP ${resp.status}`);
   return resp.json();
+}
+
+// Record the sign-out on the node (best effort: the page is leaving either way).
+function recordSignout(tok, cause) {
+  if (!tok) return;
+  KIT.send('POST', '/v1/console/signout', { token: tok, body: { cause }, keepalive: true }).catch(() => {});
+}
+
+function signOut(message, cause) {
+  state.gen += 1;
+  if (cause) recordSignout(SESSION.token(), cause);
+  SESSION.end();
+  state.data = null;
+  showSignin(message);
+}
+
+function idleSignOut(tok) {
+  recordSignout(tok, 'idle');
+  state.gen += 1;
+  state.data = null;
+  showSignin('Signed out after a period without activity. Sign in again.');
+}
+
+async function signIn(tok) {
+  SESSION.hold(tok);
+  try {
+    const me = await api('/v1/console/signin', 'POST');
+    SESSION.start(me.idle_timeout_s);
+  } catch (err) {
+    SESSION.end();
+    showSignin(err instanceof AuthError ? err.message : 'Could not reach the node: ' + err.message);
+    return;
+  }
+  load();
 }
 
 function parseBody(rec) {
@@ -280,14 +323,14 @@ function showSignin(message) {
 }
 
 async function load() {
-  if (!token()) { showSignin(''); return; }
+  if (!SESSION.signedIn()) { showSignin(''); return; }
   // Only the newest load may touch state: a slow response for an old token
   // must not sign out (or render over) a token entered after it.
   const gen = ++state.gen;
   let fresh;
   try {
     const [health, stats, alerts, feed, catalog, verify] = await Promise.all([
-      fetch('/health', { cache: 'no-store' }).then((r) => r.json()),
+      KIT.send('GET', '/health').then((r) => r.json()),
       api('/v1/stats'), api(`/v1/alerts?limit=${ALERT_LIMIT}`), api(`/v1/feed?limit=${FEED_LIMIT}`),
       api('/v1/catalog'), api('/v1/ledger/verify'),
     ]);
@@ -296,9 +339,14 @@ async function load() {
                    catalog: cat, catalogVersion: catalog.version };
   } catch (err) {
     if (gen !== state.gen) return;
-    if (err instanceof AuthError) { setToken(null); showSignin(err.message); return; }
+    if (err instanceof AuthError) { SESSION.end(); showSignin(err.message); return; }
     $('updated').textContent = 'refresh failed: ' + err.message;
-    if (!state.data) { showSignin('Could not reach the node: ' + err.message); }
+    if (!state.data) {
+      // Signed in but the first load failed: end the session and record why.
+      recordSignout(SESSION.token(), 'error');
+      SESSION.end();
+      showSignin('Could not reach the node: ' + err.message);
+    }
     return;
   }
   if (gen !== state.gen) return;
@@ -319,12 +367,15 @@ async function load() {
 document.addEventListener('DOMContentLoaded', () => {
   $('auth').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    setToken($('token').value.trim());
+    const tok = $('token').value.trim();
     $('token').value = '';
-    load();
+    if (!tok) { showSignin('Paste a token first.'); return; }
+    signIn(tok);
   });
   $('refresh').addEventListener('click', () => load());
-  $('signout').addEventListener('click', () => { state.gen += 1; setToken(null); state.data = null; showSignin('Signed out.'); });
+  $('signout').addEventListener('click', () => signOut('Signed out.', 'user'));
+  // Closing or reloading the page drops the token; record that as the session's end.
+  window.addEventListener('pagehide', () => { if (SESSION.signedIn()) recordSignout(SESSION.token(), 'unload'); });
   for (const t of ['alerts', 'sessions', 'catalog']) $('tab-' + t).addEventListener('click', () => selectTab(t));
   load();
 });

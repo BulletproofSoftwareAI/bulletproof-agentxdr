@@ -56,6 +56,8 @@ Environment:
 | `AGENTXDR_ALERT_THRESHOLD` | `high` | lowest severity that becomes an alert: `low`, `medium`, `high` |
 | `AGENTXDR_ALERT_WEBHOOK` | — | POST each alert here in the event-router wire shape |
 | `AGENTXDR_ALERT_WEBHOOK_TOKEN` | — | bearer token for that webhook |
+| `AGENTXDR_CONSOLE_IDLE_MINUTES` | `15` | console signs out after this many minutes without a person's input (pointer, key, wheel, touch); background refresh does not count; `0` = off, at most `1440` |
+| `AGENTXDR_CONSOLE_ORIGINS` | — | comma-separated exact origins (`scheme://host[:port]`) allowed to send writes when a proxy in front rewrites `Host`; same-origin use needs nothing |
 
 Until 0.5.0, each `AGENTXDR_*` variable that is unset falls back to its pre-0.4.0 `AGENTDR_*` name, and with `AGENTXDR_DATA_DIR` unset an existing `.agentdr` data dir is used when `.agentxdr` does not exist, so a node from before the rename keeps its keys, tokens and ledger.
 
@@ -114,7 +116,7 @@ compared in constant time. With no tokens file every protected endpoint answers
 | `auditor` | `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` |
 | `operator` | everything `auditor` can (response actions arrive in Phase 2) |
 
-`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/stats` and `GET /v1/catalog`.
+`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/stats`, `GET /v1/catalog` and `GET /v1/ledger/export` (the ledger as JSON lines, each row as stored, so it verifies offline). Any role reads `GET /v1/whoami`.
 
 ```bash
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
@@ -122,7 +124,24 @@ agentxdr token create --name orchestrator-hooks --role ingest   # printed once
 
 Restart `agentxdr serve` after adding a token. `/health`,
 `/.well-known/agentxdr-node.json` and the `/console` page itself stay public; the
-console asks for an auditor or operator token and keeps it only in that tab.
+console asks for an auditor or operator token and keeps it in the page's memory
+only, so reloading the page signs you out (an `ingest` token cannot sign in).
+
+Console sign-in (`POST /v1/console/signin`), sign-out (`POST /v1/console/signout`,
+with its cause: `user`, `idle`, `unload` when the page is closed or reloaded, or
+`error` when the console could not load after signing in) and every ledger export
+are signed `console` records naming the token, so an auditor can see who used the
+console and who took a copy of the ledger. Nothing is enforced from them. Repeated
+sign-ins or sign-outs from one token within 60 seconds are recorded once; one token
+may export once every 10 seconds. `/v1/feed` leaves these records out unless asked
+with `include_console=true`. Idle sign-out drops the token from the page; it does
+not revoke it, so a copied token stays valid until it is removed from the tokens file.
+
+A write that a browser marks as coming from another site (`Sec-Fetch-Site:
+cross-site` or `same-site`), or, from a browser without that header, whose `Origin`
+is not this host (compared case-insensitively, default ports dropped), answers 403
+before the token is checked. Ingest clients, the
+broker and the CLI send neither header and are not affected.
 
 ## Console
 

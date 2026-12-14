@@ -131,6 +131,13 @@ class Ledger:
             rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
         return [dict(r) for r in rows]
 
+    def rows_after(self, after_seq: int, limit: int = 1000) -> list[dict[str, Any]]:
+        """Up to ``limit`` rows with ``seq > after_seq``, in order, as stored (for paging)."""
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM records WHERE seq > ? ORDER BY seq LIMIT ?",
+                                    (after_seq, max(1, min(limit, 5000)))).fetchall()
+        return [dict(r) for r in rows]
+
     def __iter__(self) -> Iterator[sqlite3.Row]:
         with self._lock:
             rows = self._db.execute("SELECT * FROM records ORDER BY seq").fetchall()

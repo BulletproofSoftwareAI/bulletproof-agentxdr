@@ -14,7 +14,10 @@ step. So the hold and its outcome sit in one ledger, in order, and a hold that
 never got a verdict is visible as one with no ``verdict`` record.
 
 No new broker route is needed and AgentXDR never approves anything: the person
-decides at the broker, and AgentXDR only records what the broker signed.
+decides at the broker, and AgentXDR records what the broker's feed returned. It
+keeps the broker record's ``signer`` and ``signature`` on the verdict so it can
+be checked against the broker's ledger later, but does not verify them itself
+(no broker key is configured here).
 """
 
 from __future__ import annotations
@@ -41,12 +44,15 @@ class BrokerVerdict:
     ts: str
     agent_class: Optional[str]
     agent_instance: Optional[str]
+    broker_signer: Optional[str] = None
+    broker_signature: Optional[str] = None
 
     def payload(self) -> dict[str, Any]:
         return {"verdict": self.verdict, "escalation_id": self.escalation_id, "decision_id": self.decision_id,
                 "human_actor": self.human_actor, "note": self.note, "broker_record_id": self.broker_record_id,
                 "broker_seq": self.broker_seq, "broker_ts": self.ts, "agent_class": self.agent_class,
-                "agent_instance": self.agent_instance}
+                "agent_instance": self.agent_instance, "broker_signer": self.broker_signer,
+                "broker_signature": self.broker_signature}
 
 
 def from_broker_control(record: dict[str, Any]) -> Optional[BrokerVerdict]:
@@ -73,4 +79,9 @@ def from_broker_control(record: dict[str, Any]) -> Optional[BrokerVerdict]:
         verdict=_VERDICTS[cap], escalation_id=esc[:100], decision_id=did[:100],
         human_actor=str(actor)[:100] if actor is not None else None, note=str(record.get("reason") or "")[:500],
         broker_record_id=rid[:100], broker_seq=seq, ts=str(record.get("ts") or ""),
-        agent_class=principal.get("agent_class"), agent_instance=principal.get("agent_instance"))
+        agent_class=principal.get("agent_class"), agent_instance=principal.get("agent_instance"),
+        broker_signer=_short(record.get("signer"), 200), broker_signature=_short(record.get("signature"), 400))
+
+
+def _short(value: Any, limit: int) -> Optional[str]:
+    return str(value)[:limit] if value is not None else None

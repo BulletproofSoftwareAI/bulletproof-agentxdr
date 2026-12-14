@@ -311,13 +311,21 @@ The broker writes each verdict as a signed `control` record, and this node
 reads it from the same broker feed (`AGENTXDR_BROKER_URL`, `auditor` token).
 It signs it into its own ledger as a `verdict` record: approved or rejected,
 the escalation and decision ids, the person (the broker token's name), their
-note, and the broker record's id and seq. It is linked to the `check` and
+note, the broker record's id and seq, and the broker's `signer` and `signature`.
+This node does not verify that signature (no broker key is configured here), so
+it records what the feed returned: point `AGENTXDR_BROKER_URL` at the broker
+itself, over TLS or a trusted network. The verdict is linked to the `check` and
 `hold` records this node wrote when it held that decision (`check_record_id`,
 `hold_record_id`; both null for an escalation that was not one of this node's
-holds, such as a policy escalation). `GET /v1/verdicts` (auditor or operator)
+holds, such as a policy escalation). The link is the earliest check for that
+decision id, which is the broker's own: any `ingest` token can post a later
+check naming the same id, so later ones are only counted (`check_candidates`
+above 1 is worth a look), and each `check` record names the token that made it
+(`caller`). `GET /v1/verdicts` (auditor or operator)
 lists them. A hold with no `verdict` record is still waiting, or was never
 decided. Each broker record is recorded once, also after a crash makes the feed
-re-read a page. A malformed one is skipped and counted. `GET /v1/stats` counts
+re-read a page, within one node process (run one process per data directory). A
+malformed one is skipped, counted and logged with its broker seq. `GET /v1/stats` counts
 `verdict_approved` and `verdict_rejected`, and the broker feed's `verdicts`.
 
 ## Rollout

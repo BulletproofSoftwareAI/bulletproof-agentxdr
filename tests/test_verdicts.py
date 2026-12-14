@@ -139,3 +139,57 @@ def test_the_same_broker_record_is_recorded_once(plane, tmp_path):
     # A restarted node remembers it from its ledger.
     plane2 = Plane(Config(data_dir=tmp_path / "data", mode="shadow", broker_url=None, broker_token=None))
     assert plane2.record_verdict(from_broker_control(verdict_record(1))) is None
+
+
+def _held_step(span="dec_held"):
+    return AgentEvent(trace_id="aab:research-1", span_id=span, ts="2026-12-14T00:00:00Z", kind=SpanKind.tool_call,
+                      identity=Identity(agent_id="research-1", token_id=span, scope="get"), tool="get",
+                      emitter="authz-broker")
+
+
+def test_a_later_check_with_the_same_id_is_never_linked(plane, tmp_path, monkeypatch):
+    """Any ingest token can post a check naming a decision id it has seen; the
+    broker's own check came first, and only it is linked."""
+    monkeypatch.setenv("AGENTXDR_MODE", "enforce")
+    first = plane.check(_held_step(), caller="broker")
+    plane.check(_held_step(), caller="someone-else")
+    puller_for(plane, tmp_path, [verdict_record(1)]).run_once()
+    (v,) = plane.records("verdict", 10)
+    assert v["check_record_id"] == first["record_id"] and v["check_candidates"] == 2
+    hold = json.loads(plane.ledger.get(v["hold_record_id"])["body"])["payload"]
+    assert hold["record_id"] == first["record_id"]
+    check = json.loads(plane.ledger.get(first["record_id"])["body"])["payload"]
+    assert check["caller"] == "broker"
+
+
+def test_the_broker_signature_is_kept_on_the_verdict(plane, tmp_path):
+    rec = {**verdict_record(1), "signer": "kid-1", "signature": "sig"}
+    puller_for(plane, tmp_path, [rec]).run_once()
+    (v,) = plane.records("verdict", 10)
+    assert (v["broker_signer"], v["broker_signature"]) == ("kid-1", "sig")
+
+
+def test_find_takes_only_payload_paths_and_uses_the_index(plane):
+    with pytest.raises(ValueError):
+        plane.ledger.find("check", "$.payload.x') OR 1=1 --", "v")
+    plan = plane.ledger._db.execute(
+        "EXPLAIN QUERY PLAN SELECT * FROM records WHERE kind = ? AND json_extract(body, '$.payload.span_id') = ?",
+        ("check", "x")).fetchall()
+    assert "records_check_span" in str([tuple(r) for r in plan])
+
+
+def test_an_instance_owned_denial_keeps_its_class_but_not_the_instance():
+    from agentxdr.normalizer import from_broker_record
+
+    rec = {"kind": "decision", "seq": 1, "decision_id": "d1", "ts": "2026-12-14T00:00:01Z",
+           "principal": {"agent_class": "research", "agent_version": "v1", "agent_instance": "payments-1",
+                         "identity": {"scheme": "did", "subject": "did:key:z", "verified": True}},
+           "delegation_chain": [], "action": {"capability": "db.read", "verb": "get"},
+           "resource": {"id": "r", "classification": "internal"}, "context": {},
+           "decision": "deny", "reason": "identity not bound to agent class",
+           "detail": "agent_instance is bound to another identity"}
+    ev = from_broker_record(rec)
+    assert (ev.identity.agent_id, ev.identity.agent_class, ev.fingerprint) == ("unverified:payments-1", "research", None)
+    other = {**rec, "detail": "agent version is not pinned in policy"}
+    ev2 = from_broker_record(other)
+    assert (ev2.identity.agent_id, ev2.identity.agent_class) == ("payments-1", None)

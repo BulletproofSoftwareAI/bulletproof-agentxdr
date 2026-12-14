@@ -129,8 +129,10 @@ class FeedPuller:
                     feed.counters["pulled"] += 1
                     try:
                         event = feed.mapper(row)
-                    except Exception:
+                    except Exception as exc:
                         event = False
+                        log.warning("feeds: %s skipped record at %s %s (%s)", feed.name, feed.cursor_field, at,
+                                    type(exc).__name__)
                     if event is False:
                         feed.counters["skipped"] += 1
                     elif event is None:

@@ -16,6 +16,7 @@ with Postgres when trace volume demands.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from .crypto import SigningKey, verify
 from .ids import new_id
 
 GENESIS_HASH = "sha256:" + "0" * 64
+_JSON_PATH = re.compile(r"\$\.payload\.[a-z_]{1,40}")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -40,6 +42,9 @@ CREATE TABLE IF NOT EXISTS records (
     hash      TEXT NOT NULL,
     signature TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS records_kind ON records(kind, seq);
+CREATE INDEX IF NOT EXISTS records_check_span ON records(json_extract(body, '$.payload.span_id')) WHERE kind = 'check';
+CREATE INDEX IF NOT EXISTS records_hold_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'hold';
 CREATE TRIGGER IF NOT EXISTS records_no_update
     BEFORE UPDATE ON records BEGIN
     SELECT RAISE(ABORT, 'ledger records are append-only');
@@ -116,8 +121,12 @@ class Ledger:
         into the record, e.g. ``$.payload.span_id``) only those where it equals ``value``."""
         sql, args = "SELECT * FROM records WHERE kind = ?", [kind]
         if path is not None:
-            sql += " AND json_extract(body, ?) = ?"
-            args += [path, value]
+            # Inlined (after this check) rather than bound, so the expression
+            # matches the indexes on check span ids and hold references.
+            if not _JSON_PATH.fullmatch(path):
+                raise ValueError("path must look like $.payload.<field>")
+            sql = f"SELECT * FROM records WHERE kind = ? AND json_extract(body, '{path}') = ?"
+            args += [value]
         with self._lock:
             rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
         return [dict(r) for r in rows]

@@ -192,20 +192,30 @@ class Plane:
         hold of ours (a policy escalation, or the hold check off) is recorded
         too, with no link: the verdict is still a person's decision on an agent
         step. Returns None for a verdict already recorded.
+
+        The verdict is what the broker feed returned: the broker's signature and
+        signer are kept on it, but not verified here (no broker key is pinned),
+        so the feed URL should be the broker's own, over a trusted network or TLS.
+        The dedupe set is per process: run one node process per data directory.
         """
         with self._ingest_lock:
             if v.broker_record_id in self._verdicts_seen:
                 return None
+            # The earliest check for the decision id is the broker's own: it asked
+            # before it decided, and the id is unguessable until the broker answers.
+            # Any ingest token can post a check with that id afterwards, so later
+            # ones are never linked, only counted (check_candidates > 1 is worth a look).
             checks = self.ledger.find("check", "$.payload.span_id", v.decision_id)
-            check_id = checks[-1]["record_id"] if checks else None
+            check_id = checks[0]["record_id"] if checks else None
             holds = self.ledger.find("hold", "$.payload.record_id", check_id) if check_id else []
             record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
-                                                    "hold_record_id": holds[-1]["record_id"] if holds else None})
+                                                    "check_candidates": len(checks),
+                                                    "hold_record_id": holds[0]["record_id"] if holds else None})
             self._verdicts_seen.add(v.broker_record_id)
             self.engine.counters["verdict_" + v.verdict] += 1
             return record
 
-    def check(self, raw) -> dict[str, Any]:
+    def check(self, raw, caller: str | None = None) -> dict[str, Any]:
         """Answer "must this step wait for a verdict?" without recording it as a step.
 
         For a policy enforcement point that asks before it decides (the broker's
@@ -222,7 +232,7 @@ class Plane:
             self.engine.counters["checked"] += 1
             record = self.ledger.append("check", {
                 "span_id": raw.span_id, "trace_id": raw.trace_id, "agent_id": raw.identity.agent_id,
-                "kind": raw.kind.value, "tool": raw.tool, "emitter": raw.emitter,
+                "caller": caller, "kind": raw.kind.value, "tool": raw.tool, "emitter": raw.emitter,
                 "consequence": raw.consequence.value if raw.consequence else None,
                 "sink_trust": raw.sink_trust.value if raw.sink_trust else None,
                 "data_sensitivity": raw.data_sensitivity.value if raw.data_sensitivity else None,
@@ -358,7 +368,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.post("/v1/check")
     def check(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:
         # Router-shaped, like /v1/ingest/router; evaluated, not recorded as a step.
-        return plane.check(normalized(lambda: from_router_event(RouterEvent(**body))))
+        return plane.check(normalized(lambda: from_router_event(RouterEvent(**body))), caller=_c.name)
 
     @app.post("/v1/ingest/otel")
     def ingest_otel(body: dict, _c: TokenEntry = ingester) -> dict[str, Any]:

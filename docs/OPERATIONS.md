@@ -209,6 +209,11 @@ caller held a key bound to that class. It stops every instance of the class.
 The record keeps the instance the caller named (`agent_instance`) for the
 analyst.
 
+This holds when each identity binding (a `did:key`, a SPIFFE ID) is listed
+under one class only in the broker's policy: a key bound to two classes can
+claim either, and so get either frozen. The broker's freeze is a hard deny
+even for a class it only observes (`mode: observe`).
+
 **Only deterministic evidence about a broker-verified step freezes anything.**
 
 - The step must come from the broker's decision feed, with a caller the

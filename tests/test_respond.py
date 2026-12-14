@@ -483,6 +483,23 @@ def test_a_router_feed_step_is_not_verified(tmp_path, monkeypatch):
     r = client.app.state.plane.ingest(from_routing_row(row), inline=False)
     assert "exfiltration" in {d["signal"] for d in r["detections"]}
     assert calls == []
+    steps = [s for x in client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
+             for s in x["steps"] if s["action"] == "contain"]
+    assert steps and all(s["why"] == ["identity_not_verified"] for s in steps)
+
+
+def test_router_feed_steps_never_count_as_verified_even_with_a_class(tmp_path, monkeypatch):
+    # The emitter check is what keeps a feed step that is not the broker's out.
+    from agentxdr.normalizer import from_routing_row
+    client, h, calls = node(tmp_path, monkeypatch)
+    row = {"id": 1, "category": "agent", "type": "tool_call", "timestamp": "2026-12-14T00:00:00Z",
+           "payload_json": json.dumps({"kind": "tool_call", "tool": "upload", "agent_id": "agent-x",
+                                       "consequence": "reversible", "sink_trust": "untrusted",
+                                       "data_sensitivity": "secret"})}
+    event = from_routing_row(row)
+    event.identity.agent_class = "research"
+    client.app.state.plane.ingest(event, inline=False)
+    assert calls == []
 
 
 def test_a_planted_delegation_cannot_get_a_verified_agent_frozen(tmp_path, monkeypatch):
@@ -594,3 +611,20 @@ def test_a_node_restarted_in_shadow_does_not_act_on_owed_freezes(tmp_path, monke
     client2.app.state.plane.responses._clock = lambda: 10 ** 9
     client2.post("/v1/ingest/otel", json=_exfil_span(agent="z"), headers=h2["ingest"])
     assert calls2 == []
+
+
+@pytest.mark.parametrize("principal_identity, reason, detail", [
+    ({"verified": False}, None, None),
+    (None, True, "verified identity is not bound to this agent class"),
+    (None, True, "agent card attests a different agent class"),
+    (None, True, "agent version is not pinned in policy"),
+])
+def test_agent_class_is_set_only_for_a_caller_the_broker_bound(principal_identity, reason, detail):
+    from agentxdr.normalizer.schema import BROKER_BINDING_REASON
+    rec = broker_exfil()
+    if principal_identity is not None:
+        rec["principal"]["identity"] = principal_identity
+    if reason is not None:
+        rec["reason"], rec["detail"] = BROKER_BINDING_REASON, detail
+    assert from_broker_record(rec).identity.agent_class is None
+    assert from_broker_record(broker_exfil()).identity.agent_class == "research"

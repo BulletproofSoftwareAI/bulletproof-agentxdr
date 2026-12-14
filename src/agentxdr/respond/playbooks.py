@@ -239,7 +239,8 @@ class PlaybookRunner:
         if why:
             self._counters["would_contain"] += 1
             return {**step, "outcome": "not_acted", "why": why}
-        reason = f"agentxdr playbook {playbook} on {record_id} (instance {agent_id[:100]})"
+        named = "".join(ch for ch in agent_id[:100] if ch.isprintable())
+        reason = f"agentxdr playbook {playbook} on {record_id} (instance {named})"
         with self._lock:
             outcome = self._freeze(agent_class, playbook, reason)
         return {**step, **outcome}

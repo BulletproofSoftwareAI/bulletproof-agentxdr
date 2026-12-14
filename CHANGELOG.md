@@ -46,7 +46,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - `Responder.contain()` sent `{"principal": ...}`, a body the broker's `/v1/freeze`
   refuses (it takes `agent_instance` or `agent_class`, extra fields forbidden), so the
   Phase 0 containment call could never have succeeded. It now sends
-  `{"agent_instance", "reason"}`. `Responder.step_up()` has no broker route to call
+  `{"agent_class", "reason"}`. `Responder.step_up()` has no broker route to call
   (the broker opens escalations itself), so it now raises `NotImplementedError`
   instead of posting to a route that does not exist; that is C2.5.
 

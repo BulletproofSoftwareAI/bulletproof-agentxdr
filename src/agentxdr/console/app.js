@@ -1,9 +1,16 @@
-// AgentXDR analyst console: read-only, token-gated, built on the node's public
-// read APIs (/health, /v1/stats, /v1/alerts, /v1/feed, /v1/catalog,
-// /v1/ledger/verify). Its only writes are POST /v1/console/signin and
-// /v1/console/signout, which record who used the console and why it ended. Every value shown is caller- or ledger-supplied, so the
-// DOM is built with textContent only, never an HTML-parsing sink (the tests
-// enforce this).
+// AgentXDR console: token-gated, built on the node's APIs (/health, /v1/stats,
+// /v1/alerts, /v1/feed, /v1/catalog, /v1/ledger/verify, /v1/holds, /v1/verdicts,
+// /v1/responses, /v1/playbooks). Its writes are POST /v1/console/signin and
+// /v1/console/signout (who used the console and why it ended), alert triage
+// (POST /v1/alerts/{id}/triage, POST /v1/alerts/triage; analyst or operator) and
+// release (POST /v1/release; operator, with step-up). Controls a role cannot use
+// are hidden or disabled; the node checks every request regardless. Every value
+// shown is caller- or ledger-supplied, so the DOM is built with textContent only,
+// never an HTML-parsing sink (the tests enforce this).
+//
+// Step-up: a release asks for the token again and a typed reason in a dialog; both
+// go in that one request's body (step_up) and the inputs are cleared at once. The
+// re-entered token is never kept.
 //
 // The token, idle sign-out and sending requests come from the shared console
 // kit (kit.js, loaded first): the token lives in one variable in the kit's
@@ -16,10 +23,20 @@ const SESSION = KIT.createSession({ onIdle: idleSignOut });
 const FEED_LIMIT = 500;
 const ALERT_LIMIT = 200;
 const REFRESH_MS = 15000;
+const LIST_LIMIT = 200;
 const SEVERITIES = ['high', 'medium', 'low'];
 const RANK = { low: 0, medium: 1, high: 2 };
+const TRIAGE = ['new', 'acknowledged', 'false_positive', 'escalated'];
+const TRIAGE_LABEL = { new: 'new', acknowledged: 'acknowledged', false_positive: 'false positive', escalated: 'escalated' };
+const TRIAGE_KIND = { new: 'accent', acknowledged: '', false_positive: 'ok', escalated: 'sev-high' };
+const BULK_MAX = 200;
+const NOTE_MAX = 1000;
+const REASON_MIN = 8;
+const REASON_MAX = 500;
+const TABS = ['alerts', 'sessions', 'holds', 'responses', 'playbooks', 'catalog', 'health'];
 
-const state = { sevFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0 };
+const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
+                me: null, selected: new Set(), triageIds: null, releaseClass: null };
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,6 +60,39 @@ function shortTime(ts) {
 }
 
 class AuthError extends Error {}
+// A request the node refused (4xx/5xx) while signed in; its detail is shown, the session stays.
+class ActionError extends Error {}
+
+// What the signed-in token's roles allow in the console. The node is the real check.
+function can(what) {
+  const roles = (state.me && state.me.roles) || [];
+  if (what === 'triage') return roles.includes('analyst') || roles.includes('operator');
+  if (what === 'release') return roles.includes('operator');
+  return false;
+}
+
+function detailText(j) {
+  if (!j || j.detail == null) return '';
+  if (typeof j.detail === 'string') return j.detail;
+  if (Array.isArray(j.detail)) return j.detail.map((e) => `${(e.loc || []).join('.')}: ${e.msg}`).join('; ');
+  return String(j.detail);
+}
+
+// A write the console makes on a person's behalf (triage, release). Only a 401
+// ends the session; any other refusal is shown where the person acted.
+async function act(path, body) {
+  let resp;
+  try {
+    resp = await KIT.send('POST', path, { token: SESSION.token(), body });
+  } catch (err) {
+    if (err instanceof KIT.NetworkError) throw new ActionError('the node did not answer');
+    throw err;
+  }
+  if (resp.status === 401) throw new AuthError('Token rejected.');
+  const j = await resp.json().catch(() => null);
+  if (!resp.ok) throw new ActionError(detailText(j) || `HTTP ${resp.status}`);
+  return j;
+}
 
 async function api(path, method = 'GET', body) {
   let resp;
@@ -58,7 +108,7 @@ async function api(path, method = 'GET', body) {
     if (detail.startsWith('cross-site request refused')) {
       throw new AuthError('The node refused this page\'s request as cross-site. If the console is behind a proxy, set AGENTXDR_CONSOLE_ORIGINS to this page\'s origin.');
     }
-    throw new AuthError('This token lacks the auditor or operator role.');
+    throw new AuthError('This token lacks a console role (auditor, analyst or operator).');
   }
   if (!resp.ok) throw new Error(`${path.split('?')[0]} returned HTTP ${resp.status}`);
   return resp.json();
@@ -74,14 +124,14 @@ function signOut(message, cause) {
   state.gen += 1;
   if (cause) recordSignout(SESSION.token(), cause);
   SESSION.end();
-  state.data = null;
+  resetSession();
   showSignin(message);
 }
 
 function idleSignOut(tok) {
   recordSignout(tok, 'idle');
   state.gen += 1;
-  state.data = null;
+  resetSession();
   showSignin('Signed out after a period without activity. Sign in again.');
 }
 
@@ -90,6 +140,7 @@ async function signIn(tok) {
   try {
     const me = await api('/v1/console/signin', 'POST');
     SESSION.start(me.idle_timeout_s);
+    state.me = { name: String(me.name || ''), roles: Array.isArray(me.roles) ? me.roles.map(String) : [] };
   } catch (err) {
     SESSION.end();
     showSignin(err instanceof AuthError ? err.message : 'Could not reach the node: ' + err.message);
@@ -142,6 +193,7 @@ function tile(title, big, rows, sub) {
 function renderHeader(d) {
   const meta = $('meta');
   meta.replaceChildren(
+    pill(state.me ? `${state.me.name} · ${state.me.roles.join(', ')}` : 'signed in', 'accent'),
     pill(`v${d.health.version}`),
     pill(`mode: ${d.stats.mode}`, 'accent'),
     pill(`catalog v${d.stats.catalog_version}`),
@@ -173,24 +225,45 @@ function renderTiles(d) {
   );
 }
 
-function renderAlerts(d) {
-  const bar = $('sev-filter');
-  bar.replaceChildren(el('span', 'label', 'Severity'));
-  for (const s of ['all', ...SEVERITIES]) {
-    const n = s === 'all' ? d.alerts.length : d.alerts.filter((a) => sev(a.severity) === s).length;
-    const b = el('button', 'chip', `${s} (${n})`);
+function triageOf(a) { return (a.triage && TRIAGE.includes(a.triage.status)) ? a.triage.status : 'new'; }
+
+function chipBar(bar, label, values, current, count, pick, labelOf) {
+  bar.append(el('span', 'label', label));
+  for (const v of values) {
+    const b = el('button', 'chip', `${labelOf ? labelOf(v) : v} (${count(v)})`);
     b.type = 'button';
-    b.setAttribute('aria-pressed', String(state.sevFilter === s));
-    b.addEventListener('click', () => { state.sevFilter = s; renderAlerts(state.data); });
+    b.setAttribute('aria-pressed', String(current === v));
+    b.addEventListener('click', () => pick(v));
     bar.append(b);
   }
+}
+
+function renderAlerts(d) {
+  const bar = $('sev-filter');
+  bar.replaceChildren();
+  chipBar(bar, 'Severity', ['all', ...SEVERITIES], state.sevFilter,
+          (s) => (s === 'all' ? d.alerts.length : d.alerts.filter((a) => sev(a.severity) === s).length),
+          (s) => { state.sevFilter = s; renderAlerts(state.data); });
+  const sbar = $('status-filter');
+  sbar.replaceChildren();
+  chipBar(sbar, 'Triage', ['all', ...TRIAGE], state.statusFilter,
+          (s) => (s === 'all' ? d.alerts.length : d.alerts.filter((a) => triageOf(a) === s).length),
+          (s) => { state.statusFilter = s; renderAlerts(state.data); },
+          (s) => (s === 'all' ? 'all' : TRIAGE_LABEL[s]));
+  const triage = can('triage');
+  $('alert-select-head').hidden = !triage;
+  $('alert-triage-head').hidden = !triage;
   const rows = $('alert-rows');
   rows.replaceChildren();
-  const shown = d.alerts.filter((a) => state.sevFilter === 'all' || sev(a.severity) === state.sevFilter)
+  const known = new Set(d.alerts.map((a) => a.alert_id));
+  for (const id of [...state.selected]) if (!known.has(id)) state.selected.delete(id);
+  const shown = d.alerts.filter((a) => (state.sevFilter === 'all' || sev(a.severity) === state.sevFilter)
+                                      && (state.statusFilter === 'all' || triageOf(a) === state.statusFilter))
     .sort((a, b) => (RANK[b.severity] ?? 0) - (RANK[a.severity] ?? 0) || b.seq - a.seq);
+  renderBulk(shown);
   if (!shown.length) {
-    const td = el('td', 'empty', d.alerts.length ? 'No alerts at this severity.' : 'No alerts yet. Detections at or above the threshold appear here.');
-    td.colSpan = 6;
+    const td = el('td', 'empty', d.alerts.length ? 'No alerts match these filters.' : 'No alerts yet. Detections at or above the threshold appear here.');
+    td.colSpan = triage ? 9 : 7;
     const tr = el('tr');
     tr.append(td);
     rows.append(tr);
@@ -200,15 +273,126 @@ function renderAlerts(d) {
     const tr = el('tr', 'clickable');
     tr.tabIndex = 0;
     tr.title = 'Open this session';
+    if (triage) {
+      const td = el('td', 'pick');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = state.selected.has(a.alert_id);
+      box.setAttribute('aria-label', `Select alert ${a.alert_id}`);
+      box.addEventListener('click', (ev) => ev.stopPropagation());
+      box.addEventListener('change', () => {
+        if (box.checked) state.selected.add(a.alert_id); else state.selected.delete(a.alert_id);
+        renderBulk(shown);
+      });
+      td.append(box);
+      tr.append(td);
+    }
     const sig = el('td');
     for (const s of a.signals || []) sig.append(el('code', null, s), document.createTextNode(' '));
-    tr.append(el('td', null, shortTime(a.ts)), el('td'), sig, el('td', null, a.agent_id || '—'),
-              el('td', 'mono', a.trace_id || '—'), el('td', 'muted', a.mode));
-    tr.children[1].append(sevPill(a.severity));
+    const sevTd = el('td');
+    sevTd.append(sevPill(a.severity));
+    const st = triageOf(a);
+    const stTd = el('td');
+    stTd.append(pill(TRIAGE_LABEL[st], TRIAGE_KIND[st]));
+    if (a.triage && a.triage.actor) stTd.append(el('div', 'muted small', `by ${a.triage.actor}`));
+    if (a.triage && a.triage.note) stTd.append(el('div', 'muted small', a.triage.note));
+    tr.append(el('td', null, shortTime(a.ts)), sevTd, sig, el('td', null, a.agent_id || '—'),
+              el('td', 'mono', a.trace_id || '—'), el('td', 'muted', a.mode), stTd);
+    if (triage) {
+      const td = el('td');
+      const b = el('button', null, 'Triage');
+      b.type = 'button';
+      b.addEventListener('click', (ev) => { ev.stopPropagation(); openTriage([a.alert_id], st); });
+      b.addEventListener('keydown', (ev) => ev.stopPropagation());
+      td.append(b);
+      tr.append(td);
+    }
     const open = () => openSession(a.trace_id);
     tr.addEventListener('click', open);
-    tr.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') open(); });
+    tr.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && ev.target === tr) open(); });
     rows.append(tr);
+  }
+}
+
+function renderBulk(shown) {
+  const bar = $('bulk-bar');
+  bar.replaceChildren();
+  bar.hidden = !can('triage');
+  if (bar.hidden) return;
+  const n = state.selected.size;
+  const all = el('button', null, 'Select shown');
+  all.type = 'button';
+  all.addEventListener('click', () => {
+    for (const a of shown.slice(0, BULK_MAX)) state.selected.add(a.alert_id);
+    renderAlerts(state.data);
+  });
+  const none = el('button', null, 'Clear');
+  none.type = 'button';
+  none.disabled = n === 0;
+  none.addEventListener('click', () => { state.selected.clear(); renderAlerts(state.data); });
+  const ack = el('button', 'primary', `Acknowledge selected (${n})`);
+  ack.type = 'button';
+  ack.disabled = n === 0 || n > BULK_MAX;
+  ack.addEventListener('click', () => bulkAcknowledge());
+  const other = el('button', null, 'Set status…');
+  other.type = 'button';
+  other.disabled = n === 0 || n > BULK_MAX;
+  other.addEventListener('click', () => openTriage([...state.selected], 'acknowledged'));
+  bar.append(el('span', 'label', `${n} selected`), all, none, ack, other);
+  if (n > BULK_MAX) bar.append(el('span', 'err', `At most ${BULK_MAX} at once.`));
+  const msg = el('span', 'muted', '');
+  msg.id = 'bulk-msg';
+  bar.append(msg);
+}
+
+async function bulkAcknowledge() {
+  const ids = [...state.selected];
+  if (!ids.length || ids.length > BULK_MAX) return;
+  try {
+    const r = await act('/v1/alerts/triage', { alert_ids: ids, status: 'acknowledged' });
+    state.selected.clear();
+    const n = (r.triaged || []).filter((x) => x.recorded).length;
+    await load();
+    const m = $('bulk-msg');
+    if (m) m.textContent = `Acknowledged ${ids.length} (${n} recorded).`;
+  } catch (err) {
+    if (err instanceof AuthError) { signOut(err.message); return; }
+    const m = $('bulk-msg');
+    if (m) m.textContent = 'Not recorded: ' + err.message;
+  }
+}
+
+function openTriage(ids, current) {
+  state.triageIds = ids;
+  $('triage-title').textContent = ids.length === 1 ? 'Triage alert' : `Triage ${ids.length} alerts`;
+  $('triage-target').textContent = ids.length === 1 ? ids[0] : `${ids.length} selected alerts`;
+  const sel = $('triage-status');
+  sel.replaceChildren(...TRIAGE.map((s) => { const o = el('option', null, TRIAGE_LABEL[s]); o.value = s; return o; }));
+  sel.value = TRIAGE.includes(current) ? current : 'acknowledged';
+  $('triage-note').value = '';
+  $('triage-err').textContent = '';
+  $('triage-dialog').showModal();
+}
+
+async function submitTriage() {
+  const ids = state.triageIds || [];
+  const status = $('triage-status').value;
+  const note = $('triage-note').value.trim();
+  if (!ids.length || !TRIAGE.includes(status)) return;
+  if (note.length > NOTE_MAX) { $('triage-err').textContent = `The note is at most ${NOTE_MAX} characters.`; return; }
+  const body = { status, ...(note ? { note } : {}) };
+  $('triage-save').disabled = true;
+  try {
+    if (ids.length === 1) await act(`/v1/alerts/${encodeURIComponent(ids[0])}/triage`, body);
+    else await act('/v1/alerts/triage', { alert_ids: ids, ...body });
+    if (ids.length > 1) state.selected.clear();
+    $('triage-dialog').close();
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { $('triage-dialog').close(); signOut(err.message); return; }
+    $('triage-err').textContent = 'Not recorded: ' + err.message;
+  } finally {
+    $('triage-save').disabled = false;
   }
 }
 
@@ -299,9 +483,177 @@ function renderCatalog(d) {
   }
 }
 
+function emptyRow(tbody, cols, text) {
+  const td = el('td', 'empty', text);
+  td.colSpan = cols;
+  const tr = el('tr');
+  tr.append(td);
+  tbody.append(tr);
+}
+
+// The verdict a person gave on a held step: linked by the hold's own id, or by the
+// check record it held (a verdict's check_record_id is a hold's record_id).
+function verdictFor(h, verdicts) {
+  return verdicts.find((v) => v.hold_record_id && v.hold_record_id === h.hold_id)
+      || verdicts.find((v) => v.check_record_id && v.check_record_id === h.record_id) || null;
+}
+
+function renderHolds(d) {
+  const rows = $('hold-rows');
+  rows.replaceChildren();
+  const held = d.holds.filter((h) => h.action === 'hold').length;
+  $('holds-head').textContent = `${d.holds.length} hold${d.holds.length === 1 ? '' : 's'} (${held} held in enforce, ${d.holds.length - held} would hold in shadow) · ${d.verdicts.length} verdict${d.verdicts.length === 1 ? '' : 's'} from the broker`;
+  if (!d.holds.length) { emptyRow(rows, 6, 'No held steps. Unlabeled, irreversible, financial or exfiltration steps appear here.'); return; }
+  for (const h of [...d.holds].sort((a, b) => b.seq - a.seq)) {
+    const tr = el('tr');
+    const what = el('td');
+    what.append(pill(h.action === 'hold' ? 'held' : 'would hold', h.action === 'hold' ? 'sev-high' : 'sev-medium'));
+    const reasons = el('td');
+    for (const r of h.reasons || []) reasons.append(el('code', null, r), document.createTextNode(' '));
+    const vtd = el('td');
+    const v = verdictFor(h, d.verdicts);
+    if (v) {
+      vtd.append(pill(String(v.verdict), String(v.verdict).startsWith('approv') ? 'ok' : 'bad'));
+      vtd.append(el('div', 'muted small', `by ${v.human_actor || 'unknown'} · ${shortTime(v.broker_ts || v.ts)}`));
+      if (v.note) vtd.append(el('div', 'muted small', v.note));
+    } else {
+      vtd.append(el('span', 'muted', 'no verdict'));
+    }
+    tr.append(el('td', null, shortTime(h.ts)), what, el('td', null, h.agent_id || '—'), el('td', 'mono', h.trace_id || '—'),
+              reasons, vtd);
+    rows.append(tr);
+  }
+}
+
+function stepText(s) {
+  const target = s.target && s.target.agent_class ? ` ${s.target.agent_class}` : '';
+  return `${s.action}${target}: ${s.outcome}${Array.isArray(s.why) && s.why.length ? ` (${s.why.join(', ')})` : ''}`;
+}
+
+function renderResponses(d) {
+  const r = d.responses;
+  const box = $('contained');
+  box.replaceChildren();
+  if (!r.containment_link) {
+    box.append(el('p', 'muted', 'No containment link (AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN): playbooks are alert-only and nothing is contained.'));
+  }
+  const classes = [...r.contained.map((c) => ({ c, owed: false })), ...r.owed.filter((c) => !r.contained.includes(c)).map((c) => ({ c, owed: true }))];
+  if (r.containment_link && !classes.length) box.append(el('p', 'muted', 'No agent class is contained by this node.'));
+  for (const { c, owed } of classes) {
+    const row = el('div', 'crow');
+    row.append(el('code', null, c), pill(owed ? 'freeze owed' : 'contained', owed ? 'sev-medium' : 'sev-high'));
+    const b = el('button', 'danger', owed ? 'Cancel freeze…' : 'Release…');
+    b.type = 'button';
+    if (can('release')) {
+      b.addEventListener('click', () => openRelease(c, owed));
+    } else {
+      b.disabled = true;
+      b.title = 'Release needs the operator role';
+    }
+    row.append(b);
+    box.append(row);
+  }
+  if (classes.length && !can('release')) box.append(el('p', 'muted small', 'Release needs an operator token, with step-up.'));
+  const rows = $('response-rows');
+  rows.replaceChildren();
+  if (!r.responses.length) { emptyRow(rows, 5, 'No responses yet. A detection a playbook covers, or a release, appears here.'); return; }
+  for (const x of [...r.responses].sort((a, b) => b.seq - a.seq)) {
+    const tr = el('tr');
+    const steps = el('td');
+    for (const s of x.steps || []) steps.append(el('div', null, stepText(s)));
+    const who = el('td');
+    if (x.playbook) who.append(el('code', null, x.playbook));
+    else who.append(el('span', null, `by ${x.actor || 'unknown'}`));
+    if (x.retry) who.append(el('div', 'muted small', 'retry of an owed freeze'));
+    const why = el('td', 'muted', x.reason || (x.signals ? x.signals.join(', ') : ''));
+    if (x.step_up) why.append(el('div', 'small', 'step-up'));
+    tr.append(el('td', null, shortTime(x.ts)), who, el('td', null, x.agent_id || '—'), steps, why);
+    rows.append(tr);
+  }
+}
+
+function renderPlaybooks(d) {
+  const p = d.playbooks;
+  $('playbooks-head').textContent = `Playbooks version ${p.version} · containment link ${p.containment_link ? 'configured' : 'not configured (alert-only)'} · read-only`;
+  const rows = $('playbook-rows');
+  rows.replaceChildren();
+  if (!p.playbooks.length) { emptyRow(rows, 4, 'No playbooks loaded.'); return; }
+  for (const pb of p.playbooks) {
+    const sig = el('td');
+    for (const s of pb.signals || []) sig.append(el('code', null, s), document.createTextNode(' '));
+    const acts = el('td');
+    for (const a of pb.actions || []) acts.append(pill(a, a === 'contain' ? 'sev-high' : ''), document.createTextNode(' '));
+    const tr = el('tr');
+    tr.append(el('td', 'mono', pb.id), sig, acts, el('td', 'muted', pb.description || ''));
+    rows.append(tr);
+  }
+}
+
+const HEALTH_KIND = { ok: 'ok', off: '', degraded: 'sev-medium', down: 'bad' };
+const HEALTH_LABEL = { ledger: 'Ledger', judge: 'Judge (tier 3)', broker_feed: 'Broker feed', router_feed: 'Event-router feed',
+                       containment: 'Containment link', alert_webhook: 'Alert webhook' };
+
+function renderHealth(d) {
+  const h = d.health;
+  $('health-head').replaceChildren(el('span', 'label', 'Node health'), pill(String(h.status), HEALTH_KIND[h.status] ?? ''),
+                                   pill(`mode: ${h.mode}`, 'accent'), pill(`${h.name} v${h.version}`), el('span', 'muted', h.contract));
+  const rows = $('health-rows');
+  rows.replaceChildren();
+  for (const c of h.checks || []) {
+    const st = el('td');
+    st.append(pill(String(c.status), HEALTH_KIND[c.status] ?? ''));
+    const tr = el('tr');
+    tr.append(el('td', null, HEALTH_LABEL[c.name] || c.name), st, el('td', 'muted', c.detail));
+    rows.append(tr);
+  }
+}
+
+function openRelease(agentClass, owed) {
+  state.releaseClass = agentClass;
+  $('release-target').textContent = agentClass;
+  $('release-what').textContent = owed ? 'Cancel the freeze this node still owes for' : 'Unfreeze, at the broker,';
+  $('release-token').value = '';
+  $('release-reason').value = '';
+  $('release-err').textContent = '';
+  $('release-dialog').showModal();
+  $('release-token').focus();
+}
+
+function clearStepUp() {
+  $('release-token').value = '';
+  $('release-reason').value = '';
+}
+
+async function submitRelease() {
+  const agentClass = state.releaseClass;
+  // Read the step-up and clear the inputs at once: the token is never kept.
+  const stepUp = { token: $('release-token').value, reason: $('release-reason').value.trim() };
+  $('release-token').value = '';
+  if (!agentClass) return;
+  if (!stepUp.token) { $('release-err').textContent = 'Re-enter your token.'; return; }
+  if (stepUp.reason.length < REASON_MIN || stepUp.reason.length > REASON_MAX) {
+    $('release-err').textContent = `Type a reason of ${REASON_MIN} to ${REASON_MAX} characters, and re-enter your token.`;
+    return;
+  }
+  $('release-go').disabled = true;
+  try {
+    const r = await act('/v1/release', { agent_class: agentClass, step_up: stepUp });
+    clearStepUp();
+    $('release-dialog').close();
+    $('responses-msg').textContent = `${r.agent_class}: ${r.outcome}.`;
+    load();
+  } catch (err) {
+    if (err instanceof AuthError) { clearStepUp(); $('release-dialog').close(); signOut(err.message); return; }
+    $('release-err').textContent = 'Not released: ' + err.message;
+  } finally {
+    stepUp.token = '';
+    $('release-go').disabled = false;
+  }
+}
+
 function selectTab(name) {
   state.tab = name;
-  for (const t of ['alerts', 'sessions', 'catalog']) {
+  for (const t of TABS) {
     $('tab-' + t).setAttribute('aria-selected', String(t === name));
     $('view-' + t).hidden = t !== name;
   }
@@ -312,6 +664,16 @@ function openSession(trace) {
   state.trace = trace;
   renderSessions(state.data);
   selectTab('sessions');
+}
+
+function resetSession() {
+  state.data = null;
+  state.me = null;
+  state.selected.clear();
+  state.triageIds = null;
+  state.releaseClass = null;
+  clearStepUp();
+  for (const id of ['triage-dialog', 'release-dialog']) if ($(id).open) $(id).close();
 }
 
 function showSignin(message) {
@@ -329,14 +691,19 @@ async function load() {
   const gen = ++state.gen;
   let fresh;
   try {
-    const [health, stats, alerts, feed, catalog, verify] = await Promise.all([
+    const [health, stats, alerts, feed, catalog, verify, holds, verdicts, responses, playbooks] = await Promise.all([
       KIT.send('GET', '/health').then((r) => r.json()),
       api('/v1/stats'), api(`/v1/alerts?limit=${ALERT_LIMIT}`), api(`/v1/feed?limit=${FEED_LIMIT}`),
-      api('/v1/catalog'), api('/v1/ledger/verify'),
+      api('/v1/catalog'), api('/v1/ledger/verify'), api(`/v1/holds?limit=${LIST_LIMIT}`),
+      api(`/v1/verdicts?limit=${LIST_LIMIT}`), api(`/v1/responses?limit=${LIST_LIMIT}`), api('/v1/playbooks'),
     ]);
     const cat = new Map((catalog.detections || []).map((e) => [e.id, e]));
     fresh = { health, stats, verify, alerts: alerts.alerts || [], sessions: buildSessions(feed.events || []),
-                   catalog: cat, catalogVersion: catalog.version };
+              catalog: cat, catalogVersion: catalog.version, holds: holds.holds || [], verdicts: verdicts.verdicts || [],
+              responses: { responses: responses.responses || [], contained: responses.contained || [],
+                           owed: responses.owed || [], containment_link: Boolean(responses.containment_link) },
+              playbooks: { version: playbooks.version, containment_link: Boolean(playbooks.containment_link),
+                           playbooks: playbooks.playbooks || [] } };
   } catch (err) {
     if (gen !== state.gen) return;
     if (err instanceof AuthError) { SESSION.end(); showSignin(err.message); return; }
@@ -359,8 +726,16 @@ async function load() {
   renderTiles(d);
   renderAlerts(d);
   renderSessions(d);
+  renderHolds(d);
+  renderResponses(d);
+  renderPlaybooks(d);
   renderCatalog(d);
-  $('foot').textContent = 'Read-only view. Detections are recorded in shadow mode; nothing here acts on an agent.';
+  renderHealth(d);
+  $('foot').textContent = can('release')
+    ? 'Operator: you can triage alerts and release classes this node contained (release asks for your token again and a reason). Every action is a signed ledger record.'
+    : can('triage')
+      ? 'Analyst: you can triage alerts; each change is a signed ledger record. Release needs an operator.'
+      : 'Auditor: read-only view.';
   if (!state.timer) state.timer = setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
 }
 
@@ -376,6 +751,12 @@ document.addEventListener('DOMContentLoaded', () => {
   $('signout').addEventListener('click', () => signOut('Signed out.', 'user'));
   // Closing or reloading the page drops the token; record that as the session's end.
   window.addEventListener('pagehide', () => { if (SESSION.signedIn()) recordSignout(SESSION.token(), 'unload'); });
-  for (const t of ['alerts', 'sessions', 'catalog']) $('tab-' + t).addEventListener('click', () => selectTab(t));
+  for (const t of TABS) $('tab-' + t).addEventListener('click', () => selectTab(t));
+  $('triage-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitTriage(); });
+  $('triage-cancel').addEventListener('click', () => $('triage-dialog').close());
+  $('release-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitRelease(); });
+  $('release-cancel').addEventListener('click', () => { clearStepUp(); $('release-dialog').close(); });
+  // Escape closes a dialog without its Cancel button: clear the step-up either way.
+  $('release-dialog').addEventListener('close', clearStepUp);
   load();
 });

@@ -9,17 +9,24 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   POST /v1/ingest/router   ingest              ingest one bulletproof-event-router event
   POST /v1/ingest/otel     ingest              ingest one OTel GenAI span
   POST /v1/check           ingest              hold check before a decision (router shape; not recorded as a step)
-  GET  /v1/records/{id}    auditor | operator  read one signed ledger record
-  GET  /v1/ledger/verify   auditor | operator  verify the hash chain
-  GET  /v1/feed            auditor | operator  recent agent-events
-  GET  /v1/alerts          auditor | operator  recent alerts
-  GET  /v1/holds           auditor | operator  steps held (enforce) or that would be held (shadow)
-  GET  /v1/verdicts        auditor | operator  people's approve/reject of held steps, read from the broker feed
-  GET  /v1/responses       auditor | operator  playbook responses (alert, contain, release)
-  GET  /v1/playbooks       auditor | operator  the loaded response playbooks
-  POST /v1/release         operator            unfreeze an agent class this node froze, or cancel an owed freeze
-  GET  /v1/stats           auditor | operator  engine, judge and alert counters
-  GET  /v1/catalog         auditor | operator  the loaded detection catalog
+  "reader" below is auditor | analyst | operator.
+  GET  /v1/records/{id}    reader              read one signed ledger record
+  GET  /v1/ledger/verify   reader              verify the hash chain
+  GET  /v1/ledger/export   reader              the ledger as JSON lines (recorded)
+  GET  /v1/feed            reader              recent agent-events
+  GET  /v1/alerts          reader              recent alerts with their triage status (?status= filters)
+  POST /v1/alerts/{id}/triage  analyst | operator  set one alert's triage status (signed triage record)
+  POST /v1/alerts/triage   analyst | operator  one status on up to 200 alerts (a record per alert)
+                           (both triage routes: at most Config.triage_per_minute alerts per token, else 429)
+  GET  /v1/holds           reader              steps held (enforce) or that would be held (shadow)
+  GET  /v1/verdicts        reader              people's approve/reject of held steps, read from the broker feed
+  GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
+  GET  /v1/playbooks       reader              the loaded response playbooks
+  POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
+  GET  /v1/stats           reader              engine, judge and alert counters
+  GET  /v1/catalog         reader              the loaded detection catalog
+  GET  /v1/whoami          any role            who this token is
+  POST /v1/console/signin|signout  reader      console sessions (signed console records)
 
 With AGENTXDR_BROKER_URL or AGENTXDR_ROUTER_URL set, a background puller also
 ingests the broker's decision feed and event-router's routing log
@@ -31,21 +38,23 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
 from .alerts import Alerter
-from .auth import ROLES, TokenEntry, TokenStore
+from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .collector import Collector
 from .collector.feeds import FeedPuller
 from .respond.verdicts import BrokerVerdict
@@ -55,7 +64,7 @@ from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
-from .respond.actions import Responder
+from .respond.actions import Responder, broker_refusal
 from .respond.hold import decide
 from .respond.playbooks import Link, PlaybookRunner, Playbooks
 
@@ -66,7 +75,11 @@ CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect
                "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CONSOLE_ASSETS = {"kit.js": "text/javascript", "app.js": "text/javascript", "console.css": "text/css"}
 #: Roles that may sign in to the console (ingest is a machine role).
-CONSOLE_ROLES = ("auditor", "operator")
+CONSOLE_ROLES = ("auditor", "analyst", "operator")
+#: Roles that read everything the node shows (feed, records, alerts, holds, responses, export...).
+READER_ROLES = ("auditor", "analyst", "operator")
+#: Roles that may triage alerts.
+TRIAGE_ROLES = ("analyst", "operator")
 #: Ledger kind for console activity: sign-in, sign-out, export. Nothing is enforced from it.
 CONSOLE_KIND = "console"
 CROSS_SITE_REFUSED = "cross-site request refused"
@@ -76,6 +89,8 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CONSOLE_RECORD_COALESCE_S = 60.0
 #: One ledger export per token per this many seconds (each export is recorded).
 EXPORT_MIN_INTERVAL_S = 10.0
+#: The window of the per-token triage limit (Config.triage_per_minute).
+TRIAGE_WINDOW_S = 60.0
 EXPORT_PAGE = 1000
 
 
@@ -121,10 +136,48 @@ class SignoutBody(BaseModel):
     cause: Literal["user", "idle", "unload", "error"] = "user"
 
 
+class StepUpBody(BaseModel):
+    """The re-entered token and typed reason; checked by :func:`agentxdr.auth.check_step_up`.
+    No length rules here: every refusal is that helper's 403, never a 422 that echoes input."""
+    model_config = ConfigDict(extra="forbid")
+    token: Any = None
+    reason: Any = None
+
+
 class ReleaseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_class: str = Field(..., min_length=1, max_length=128)
-    reason: str = Field("", max_length=500)
+    # Missing step_up is a 403 ("step-up required"), not a 422.
+    step_up: Optional[StepUpBody] = None
+
+
+TriageStatus = Literal["new", "acknowledged", "false_positive", "escalated"]
+#: Alerts one bulk triage request may name.
+TRIAGE_BULK_MAX = 200
+TRIAGE_NOTE_MAX = 1000
+
+
+class TriageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: TriageStatus
+    note: Optional[str] = Field(None, max_length=TRIAGE_NOTE_MAX)
+
+
+class BulkTriageBody(TriageBody):
+    alert_ids: list[str] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
+
+
+def parse_body(model: type[BaseModel], raw: Any) -> Any:
+    """Validate a JSON body, answering 422 with each error's location and message only.
+
+    FastAPI's default 422 echoes the offending input back; for a body that may carry a
+    re-entered token (step_up), nothing the caller sent is repeated.
+    """
+    try:
+        return model.model_validate(raw)
+    except ValidationError as err:
+        raise HTTPException(422, [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+                                  for e in err.errors(include_input=False, include_url=False)]) from None
 
 
 class Plane:
@@ -162,6 +215,12 @@ class Plane:
         # so a page re-read after a crash never records one twice.
         self._verdicts_seen = {json.loads(r["body"])["payload"]["broker_record_id"]
                                for r in self.ledger.find("verdict")}
+        # Latest triage per alert id, rebuilt from the signed ``triage`` records.
+        self._triage_lock = threading.Lock()
+        self._triage: dict[str, dict[str, Any]] = {}
+        for r in self.ledger.find("triage"):
+            self._triage[json.loads(r["body"])["payload"]["alert_id"]] = {
+                **json.loads(r["body"])["payload"], "record_id": r["record_id"], "ts": r["ts"]}
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s,
                                 verdict=self.record_verdict)
         if config.broker_url:
@@ -305,7 +364,8 @@ class Plane:
         The ledger is required (down if it cannot be read). The judge, each
         feed and the alert webhook are optional: "off" when not configured,
         "degraded" with the reason when configured and failing, never "down".
-        Details carry counts and error class names only, never URLs or content.
+        Details carry counts, error class names and fixed messages
+        (a broker refusal) only, never URLs or content.
         """
         checks: list[dict[str, str]] = []
         try:
@@ -336,7 +396,8 @@ class Plane:
             checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
         elif link.last_ok is False:
             checks.append({"name": "containment", "status": "degraded",
-                           "detail": "last broker freeze or unfreeze failed"})
+                           "detail": "last broker freeze or unfreeze failed"
+                                     + (f": {link.last_refusal}" if link.last_refusal else "")})
         else:
             checks.append({"name": "containment", "status": "ok",
                            "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
@@ -352,10 +413,58 @@ class Plane:
         return {"contract": "health/v1", "name": "agentxdr", "version": __version__, "status": status,
                 "checks": checks, "ok": status != "down", "mode": self.engine.mode()}
 
-    def records(self, kind: str, limit: int) -> list[dict[str, Any]]:
+    def records(self, kind: str, limit: int, id_key: str | None = None) -> list[dict[str, Any]]:
+        """The newest ``limit`` records of a kind, payload flattened. A payload's own
+        ``record_id`` (the step it is about) wins over the record's; ``id_key`` adds the
+        record's own id under that name."""
         rows = [r for r in self.ledger if r["kind"] == kind][-limit:]
         return [{"seq": r["seq"], "record_id": r["record_id"], "ts": r["ts"],
-                 **json.loads(r["body"])["payload"]} for r in rows]
+                 **json.loads(r["body"])["payload"], **({id_key: r["record_id"]} if id_key else {})}
+                for r in rows]
+
+    def alerts(self, limit: int, status: str | None = None) -> list[dict[str, Any]]:
+        """Alerts with their latest triage (``new`` when never triaged), newest last.
+
+        ``alert_id`` is the alert record's own id (``record_id`` is the step it is
+        about). With ``status``, only alerts whose latest triage is that status, and
+        ``limit`` applies after the filter.
+        """
+        rows = self.records("alert", 10**9, id_key="alert_id")
+        with self._triage_lock:
+            for a in rows:
+                t = self._triage.get(a["alert_id"])
+                a["triage"] = ({"status": t["status"], "note": t["note"], "actor": t["actor"], "ts": t["ts"],
+                                "record_id": t["record_id"]} if t else {"status": "new"})
+        if status is not None:
+            rows = [a for a in rows if a["triage"]["status"] == status]
+        return rows[-limit:]
+
+    def triage(self, alert_ids: list[str], status: str, note: str | None, caller: TokenEntry) -> list[dict[str, Any]]:
+        """Record a triage status on each alert: one signed ``triage`` record per alert.
+
+        Every id must be an alert record, or nothing is written (KeyError names the
+        first unknown). An alert whose latest triage already has this status and note
+        is not recorded again; its earlier record is returned with ``recorded: false``.
+        """
+        ids = list(dict.fromkeys(alert_ids))  # duplicates are triaged once
+        with self._triage_lock:
+            for aid in ids:
+                rec = self.ledger.get(aid)
+                if rec is None or rec["kind"] != "alert":
+                    raise KeyError(aid)
+            out = []
+            for aid in ids:
+                prev = self._triage.get(aid)
+                if prev and prev["status"] == status and prev["note"] == note:
+                    out.append({"alert_id": aid, "status": status, "record_id": prev["record_id"], "recorded": False})
+                    continue
+                payload = {"alert_id": aid, "status": status, "note": note, "actor": caller.name,
+                           "roles": sorted(caller.roles), "previous_status": prev["status"] if prev else "new"}
+                rec = self.ledger.append("triage", payload)
+                self._triage[aid] = {**payload, "record_id": rec["record_id"], "ts": rec["ts"]}
+                self.engine.counters["triaged_" + status] += 1
+                out.append({"alert_id": aid, "status": status, "record_id": rec["record_id"], "recorded": True})
+            return out
 
 
 def role(*allowed: str):
@@ -394,6 +503,36 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     console_last: dict[tuple[str, str], tuple[float, str]] = {}
     console_last_lock = threading.Lock()
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default 422 echoes the offending input (and ctx) back; a body may carry a
+        # token, so only each error's location, type and message are answered. Same as the broker's.
+        errors = [{"loc": [str(p) for p in e.get("loc", ())][:8], "type": e.get("type"),
+                   "msg": str(e.get("msg", ""))[:200]}
+                  for e in exc.errors()[:20]]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    # Triage records charged to each token in the last TRIAGE_WINDOW_S: (monotonic time, alerts).
+    triage_spent: dict[str, deque[tuple[float, int]]] = {}
+    triage_spent_lock = threading.Lock()
+
+    def charge_triage(name: str, n: int) -> None:
+        """Charge ``n`` alerts to a token's triage budget, or 429 (nothing charged, nothing written)."""
+        limit = config.triage_per_minute
+        if limit <= 0:
+            return
+        now = time.monotonic()
+        with triage_spent_lock:
+            spent = triage_spent.setdefault(name, deque())
+            while spent and now - spent[0][0] >= TRIAGE_WINDOW_S:
+                spent.popleft()
+            used = sum(k for _, k in spent)
+            if used + n > limit:
+                raise HTTPException(429, f"at most {limit} alerts triaged per token per minute "
+                                         f"({used} in the last minute); nothing was recorded",
+                                    headers={"Retry-After": str(int(TRIAGE_WINDOW_S))})
+            spent.append((now, n))
+
     @app.middleware("http")
     async def refuse_cross_site_writes(request: Request, call_next):
         why = cross_site_refusal(request.method, request.headers, config.console_origins)
@@ -402,7 +541,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         return await call_next(request)
 
     ingester = Depends(role("ingest"))
-    reader = Depends(role("auditor", "operator"))
+    reader = Depends(role(*READER_ROLES))
+    triager = Depends(role(*TRIAGE_ROLES))
     operator = Depends(role("operator"))
 
     @app.get("/health")
@@ -456,12 +596,33 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         return {"events": rows}
 
     @app.get("/v1/alerts")
-    def alerts(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
-        return {"alerts": plane.records("alert", max(1, min(limit, 1000)))}
+    def alerts(limit: int = 100, status: Optional[TriageStatus] = None, _c: TokenEntry = reader) -> dict[str, Any]:
+        return {"alerts": plane.alerts(max(1, min(limit, 1000)), status)}
+
+    def triage_answer(ids: list[str], b: TriageBody, caller: TokenEntry) -> dict[str, Any]:
+        note = b.note.strip() if b.note else None
+        # Each distinct alert named counts against the token's budget, recorded or not.
+        charge_triage(caller.name, len(set(ids)))
+        try:
+            return {"triaged": plane.triage(ids, b.status, note or None, caller)}
+        except KeyError as err:
+            raise HTTPException(404, f"no alert {str(err.args[0])[:80]!r}; nothing was recorded") from None
+
+    @app.post("/v1/alerts/triage")
+    def triage_bulk(body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        """One status (and note) on up to 200 alerts; one signed ``triage`` record each."""
+        b = parse_body(BulkTriageBody, body)
+        return triage_answer(b.alert_ids, b, caller)
+
+    @app.post("/v1/alerts/{alert_id}/triage")
+    def triage_one(alert_id: str, body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        b = parse_body(TriageBody, body)
+        return triage_answer([alert_id], b, caller)
 
     @app.get("/v1/holds")
     def holds(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
-        return {"holds": plane.records("hold", max(1, min(limit, 1000)))}
+        # hold_id: the hold record's own id (a verdict's hold_record_id); record_id is the step held.
+        return {"holds": plane.records("hold", max(1, min(limit, 1000)), id_key="hold_id")}
 
     @app.get("/v1/verdicts")
     def verdicts(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
@@ -470,7 +631,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.get("/v1/responses")
     def responses(limit: int = 100, _c: TokenEntry = reader) -> dict[str, Any]:
-        return {"responses": plane.records("response", max(1, min(limit, 1000)))}
+        link = plane.responses.link
+        # contained: classes this node froze and has not released (what POST /v1/release can lift);
+        # owed: freezes still to be made after a broker failure (release cancels them).
+        return {"responses": plane.records("response", max(1, min(limit, 1000))),
+                "containment_link": link.configured,
+                "contained": sorted(link.contained), "owed": sorted(link.pending)}
 
     @app.get("/v1/playbooks")
     def playbooks(_c: TokenEntry = reader) -> dict[str, Any]:
@@ -479,18 +645,35 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                 "playbooks": [{"id": pb.id, "signals": list(pb.signals), "actions": list(pb.actions),
                                "description": pb.description} for pb in p.playbooks]}
 
-    @app.post("/v1/release")
-    def release(body: ReleaseBody, caller: TokenEntry = operator) -> dict[str, Any]:
-        # A human's call: unfreeze at the broker, recorded as a signed response.
+    def stepped_up(caller: TokenEntry, step_up: Optional[StepUpBody]) -> str:
+        """The step-up reason for a destructive request, or 403. The one place it is checked."""
         try:
-            return plane.responses.release(body.agent_class, actor=caller.name, reason=body.reason)
+            return check_step_up(caller, step_up.model_dump() if step_up is not None else None)
+        except StepUpError as err:
+            raise HTTPException(403, str(err)) from None
+
+    @app.post("/v1/release")
+    def release(body: dict, caller: TokenEntry = operator) -> dict[str, Any]:
+        # A human's call, with step-up: unfreeze at the broker, recorded as a signed response
+        # naming the caller and the step-up reason.
+        if "reason" in body:
+            # Through 0.4.5 the reason was a top-level field; it is now the step-up's.
+            if body.get("step_up") is None:
+                stepped_up(caller, None)  # 403 step-up required
+            raise HTTPException(422, "the reason is step_up.reason; drop the top-level reason field")
+        b = parse_body(ReleaseBody, body)
+        reason = stepped_up(caller, b.step_up)
+        try:
+            return plane.responses.release(b.agent_class, actor=caller.name, reason=reason, step_up=True)
         except KeyError:
             raise HTTPException(409, "not contained by this node; lift a broker-side freeze at the broker") from None
         except LookupError:
             raise HTTPException(409, "containment link not configured "
                                      "(AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN)") from None
         except httpx.HTTPStatusError as err:
-            raise HTTPException(502, f"broker refused the unfreeze ({err.response.status_code})") from None
+            refusal = broker_refusal(err)
+            raise HTTPException(502, f"unfreeze failed: {refusal}" if refusal
+                                else f"broker refused the unfreeze ({err.response.status_code})") from None
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
 

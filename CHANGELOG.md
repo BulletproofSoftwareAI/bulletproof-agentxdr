@@ -35,10 +35,64 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   broker's `src/aab/console/kit.js` (token, idle sign-out, request sending, escaping), pinned
   by hash in `tests/test_console_kit.py`.
 
+### Added (admin consoles plan, Phase 1: C2.8)
+
+- **`analyst` role.** Reads everything an `auditor` reads, may sign in to the console, and
+  triages alerts. It cannot release a contained class. `agentxdr token create --role analyst`.
+- **Alert triage.** `POST /v1/alerts/{alert_id}/triage` (analyst or operator) sets an alert's
+  status (`new`, `acknowledged`, `false_positive`, `escalated`) with an optional note of up to
+  1000 characters, and writes a signed `triage` record (alert id, status, note, actor, roles,
+  previous status). An unknown alert is 404; extra fields are 422. `POST /v1/alerts/triage`
+  sets one status on 1 to 200 alerts, one record per alert, and records nothing if any id is
+  unknown. Repeating an alert's current status and note is answered and not recorded again.
+  `escalated` is a status only until cases arrive (Phase 2).
+- **`GET /v1/alerts`** returns each alert's own record id as `alert_id` and its latest triage
+  (`triage.status`, `new` by default), and filters with `?status=`.
+- **`GET /v1/responses`** also returns `contained`, `owed` and `containment_link`;
+  **`GET /v1/holds`** returns each hold's own record id as `hold_id`.
+- **Console.** Role-aware (auditor read-only; analyst triage; operator triage and release).
+  New tabs: Holds (with the linked broker verdict), Responses (contained classes, Release with
+  step-up, the response log), Playbooks (read-only) and Health (the `/health` checks). The
+  Alerts tab shows triage status, filters by it, and has per-alert triage and bulk acknowledge.
+  Still textContent only, under the same CSP; the token is still in page memory only.
+
+### Security (admin consoles plan, Phase 1)
+
+- **Step-up on release.** `POST /v1/release` needs
+  `"step_up": {"token": "<the caller's own token re-entered>", "reason": "<8 to 500 characters>"}`,
+  checked on that request: the re-entered token must be the same token entry as the bearer
+  (compared by stored hash, in constant time; another valid token is refused). Missing: 403
+  `step-up required`; wrong token or bad reason: 403 `step-up refused`. The reason and actor go
+  on the signed `response` record (with `step_up: true`); the re-entered token is never stored,
+  logged or echoed. The same contract as the authz broker's.
+- **422 answers never echo the request.** An app-wide handler answers every request-validation
+  error with each error's `loc`, `type` and `msg` only, dropping FastAPI's `input` and `ctx`, so a
+  body that is not a JSON object (for example `["<token>"]` sent to `/v1/release` or a triage
+  route) is no longer repeated back. Same as the authz broker's handler.
+- **Triage is rate-limited per token.** Each token may triage at most 400 alerts per minute
+  (sliding 60-second window; each distinct alert a bulk request names counts, recorded or not).
+  A request that would go over answers 429 with `Retry-After: 60`, records nothing and is not
+  counted. 400 is two full 200-alert bulk actions, so normal console use fits. Set by
+  `Config.triage_per_minute` (`0` = off); no environment variable.
+- **A broker 403 on freeze or unfreeze is named.** The `POST /v1/release` 502, the failed
+  freeze's `response` record (new `refused` field) and the `containment` health detail say the
+  broker refused; when the broker's detail starts with `step-up required`, they say the contain
+  token must be a responder-only token and to re-mint it at the broker with role `responder`.
+  The broker's own text is not copied.
+
 ### Changed
 
 - The ledger gains one `console` record per console sign-in, sign-out and export; a tool that
   counts records should expect them.
+- **Breaking for `POST /v1/release` callers:** the top-level `reason` field is replaced by
+  `step_up.reason`, and a step-up is required (see Security). A body that still sends `reason`
+  answers 403 `step-up required` without `step_up`, and 422 with it.
+- The ledger gains `triage` records; `GET /v1/stats` counts `triaged_<status>`.
+- **Contain token: responder-only is required with brokers after 0.4.0.** Those brokers require
+  step-up on `/v1/unfreeze` from any token holding `operator`, which AgentXDR cannot send. An
+  `operator` contain token there still freezes, but release fails (502, the class stays frozen).
+  Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
+  contain token works for both freeze and release only with brokers 0.4.0 and older.
 
 ## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
 

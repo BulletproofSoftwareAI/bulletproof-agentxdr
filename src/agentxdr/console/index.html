@@ -12,7 +12,7 @@
 <body>
   <section class="signin" id="signin" hidden>
     <h1>AgentXDR console</h1>
-    <p>Read-only. Sign in with an auditor or operator token. It is kept in this page's memory only: reloading the page signs you out.</p>
+    <p>Sign in with an auditor (read), analyst (read and triage) or operator (read, triage and release) token. It is kept in this page's memory only: reloading the page signs you out.</p>
     <form id="auth">
       <label for="token">Token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" required />
@@ -36,15 +36,21 @@
     <nav class="tabs" role="tablist">
       <button type="button" role="tab" id="tab-alerts" aria-controls="view-alerts" aria-selected="true">Alerts</button>
       <button type="button" role="tab" id="tab-sessions" aria-controls="view-sessions" aria-selected="false">Sessions</button>
+      <button type="button" role="tab" id="tab-holds" aria-controls="view-holds" aria-selected="false">Holds</button>
+      <button type="button" role="tab" id="tab-responses" aria-controls="view-responses" aria-selected="false">Responses</button>
+      <button type="button" role="tab" id="tab-playbooks" aria-controls="view-playbooks" aria-selected="false">Playbooks</button>
       <button type="button" role="tab" id="tab-catalog" aria-controls="view-catalog" aria-selected="false">Catalog</button>
+      <button type="button" role="tab" id="tab-health" aria-controls="view-health" aria-selected="false">Health</button>
     </nav>
 
     <section id="view-alerts" role="tabpanel" aria-labelledby="tab-alerts">
       <div class="panel">
         <div class="toolbar" id="sev-filter"><span class="label">Severity</span></div>
+        <div class="toolbar" id="status-filter"><span class="label">Triage</span></div>
+        <div class="toolbar" id="bulk-bar" hidden></div>
         <div class="scroll">
           <table>
-            <thead><tr><th>Time</th><th>Severity</th><th>Signals</th><th>Agent</th><th>Session</th><th>Mode</th></tr></thead>
+            <thead><tr><th id="alert-select-head" hidden><span class="sr">Select</span></th><th>Time</th><th>Severity</th><th>Signals</th><th>Agent</th><th>Session</th><th>Mode</th><th>Triage</th><th id="alert-triage-head" hidden><span class="sr">Action</span></th></tr></thead>
             <tbody id="alert-rows"></tbody>
           </table>
         </div>
@@ -76,7 +82,93 @@
       </div>
     </section>
 
+    <section id="view-holds" role="tabpanel" aria-labelledby="tab-holds" hidden>
+      <div class="panel">
+        <div class="toolbar"><span class="label" id="holds-head"></span></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Hold</th><th>Agent</th><th>Session</th><th>Reasons</th><th>Verdict (broker)</th></tr></thead>
+            <tbody id="hold-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-responses" role="tabpanel" aria-labelledby="tab-responses" hidden>
+      <div class="panel">
+        <div class="toolbar"><span class="label">Contained by this node now</span><span class="muted" id="responses-msg" role="status"></span></div>
+        <div class="contained" id="contained"></div>
+      </div>
+      <div class="panel gap">
+        <div class="toolbar"><span class="label">Responses</span></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Playbook / by</th><th>Agent</th><th>Steps</th><th>Reason</th></tr></thead>
+            <tbody id="response-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-playbooks" role="tabpanel" aria-labelledby="tab-playbooks" hidden>
+      <div class="panel">
+        <div class="toolbar"><span class="label" id="playbooks-head"></span></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Playbook</th><th>Signals</th><th>Actions</th><th>Description</th></tr></thead>
+            <tbody id="playbook-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-health" role="tabpanel" aria-labelledby="tab-health" hidden>
+      <div class="panel">
+        <div class="toolbar" id="health-head"></div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
+            <tbody id="health-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <p class="foot" id="foot"></p>
   </div>
+
+  <dialog id="triage-dialog" aria-labelledby="triage-title">
+    <form id="triage-form">
+      <h2 id="triage-title">Triage alert</h2>
+      <p class="muted mono" id="triage-target"></p>
+      <label for="triage-status">Status</label>
+      <select id="triage-status"></select>
+      <label for="triage-note">Note (optional, up to 1000 characters)</label>
+      <textarea id="triage-note" rows="3" maxlength="1000"></textarea>
+      <p class="muted small">Escalated is a status only for now: cases arrive in a later phase.</p>
+      <p class="err" id="triage-err" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="triage-cancel">Cancel</button>
+        <button type="submit" class="primary" id="triage-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="release-dialog" aria-labelledby="release-title">
+    <form id="release-form" autocomplete="off">
+      <h2 id="release-title">Release, with step-up</h2>
+      <p><span id="release-what"></span> <code id="release-target"></code>.</p>
+      <label for="release-token">Re-enter your token</label>
+      <input id="release-token" type="password" autocomplete="off" spellcheck="false" required />
+      <label for="release-reason">Reason (8 to 500 characters, recorded on the ledger)</label>
+      <textarea id="release-reason" rows="3" minlength="8" maxlength="500" required></textarea>
+      <p class="muted small">The token is checked on this request only and is not kept.</p>
+      <p class="err" id="release-err" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="release-cancel">Cancel</button>
+        <button type="submit" class="danger" id="release-go">Release</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

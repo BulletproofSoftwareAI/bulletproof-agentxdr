@@ -55,6 +55,8 @@ NEW_BROKER = "responder" in BROKER_ROLES
 BROKER_TOKENS = {"pep-secret": ("gateway", {"pep"}),
                  "op-secret": ("agentxdr-responder", {"responder"} if NEW_BROKER else {"operator"}),
                  "oncall-secret": ("oncall", {"operator"}),
+                 # An operator token used as AgentXDR's contain token: what brokers after 0.4.0 refuse to release with.
+                 "opcontain-secret": ("agentxdr-operator", {"operator"}),
                  "appr-secret": ("alice", {"approver"}),
                  "aud-secret": ("agentxdr-feed", {"auditor"})}
 VERSION = "sha256:" + hashlib.sha256(b"agent definition v1").hexdigest()
@@ -107,12 +109,12 @@ def decide(broker_client, agent, **kw) -> dict:
     return r.json()
 
 
-def agentxdr_node(tmp_path, monkeypatch, broker, *, link: bool, tag: str = ""):
+def agentxdr_node(tmp_path, monkeypatch, broker, *, link: bool, tag: str = "", contain_token: str = "op-secret"):
     """An AgentXDR node in enforce mode that reads the broker's feed, wired as the broker's hold check."""
     broker_client, broker_plane, _ = broker
     monkeypatch.setenv("AGENTXDR_MODE", "enforce")
     cfg = Config(data_dir=tmp_path / "agentxdr", mode="enforce", broker_url=str(broker_client.base_url),
-                 broker_token="aud-secret", broker_contain_token="op-secret" if link else None)
+                 broker_token="aud-secret", broker_contain_token=contain_token if link else None)
     hdr = {r: add_token(cfg.tokens_path, r + tag, [r]) for r in ("ingest", "operator")}
     node = TestClient(build_app(cfg, broker_client=broker_client))
     broker_plane.hold_advisor = HoldAdvisor(str(node.base_url), hdr["ingest"], client=node)
@@ -144,10 +146,47 @@ def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_pa
     freezes = broker_client.get("/v1/freezes", headers={"Authorization": "Bearer oncall-secret"}).json()
     assert agent.agent_class in str(freezes)
 
-    r = node.post("/v1/release", json={"agent_class": agent.agent_class, "reason": "cleared"},
+    op_token = h["operator"]["Authorization"][len("Bearer "):]
+    r = node.post("/v1/release", json={"agent_class": agent.agent_class,
+                                       "step_up": {"token": op_token, "reason": "cleared after review"}},
                   headers=h["operator"])
     assert r.status_code == 200, r.text
     assert decide(broker_client, agent)["decision"] == "allow"
+
+
+def broker_requires_step_up_to_unfreeze(broker_client) -> bool:
+    """Whether this broker refuses an operator token's unfreeze without a step-up (brokers after 0.4.0).
+
+    Probed on a class nobody froze: the broker checks the step-up before anything else.
+    """
+    r = broker_client.post("/v1/unfreeze", json={"agent_class": "step-up-probe", "reason": "feature probe"},
+                           headers={"Authorization": "Bearer oncall-secret"})
+    return r.status_code == 403 and str(r.json().get("detail", "")).startswith("step-up required")
+
+
+def test_an_operator_contain_token_cannot_release_on_a_broker_that_requires_step_up(tmp_path, monkeypatch, broker):
+    # Brokers after 0.4.0 need step-up to unfreeze from any token holding operator; AgentXDR
+    # cannot send one, so its contain token must be responder-only. With an operator token the
+    # freeze still works, release fails with a message that says so, and the class stays frozen.
+    broker_client, _, agent = broker
+    if not broker_requires_step_up_to_unfreeze(broker_client):
+        pytest.skip("this broker does not require step-up to unfreeze (0.4.0 and older)")
+    node, h = agentxdr_node(tmp_path, monkeypatch, broker, link=True, contain_token="opcontain-secret")
+    exfiltrate(broker_client, node, agent)
+    assert node.app.state.plane.responses.link.contained == {agent.agent_class}
+    assert decide(broker_client, agent)["reason"] == "frozen"
+
+    op_token = h["operator"]["Authorization"][len("Bearer "):]
+    r = node.post("/v1/release", json={"agent_class": agent.agent_class,
+                                       "step_up": {"token": op_token, "reason": "cleared after review"}},
+                  headers=h["operator"])
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "step-up required" in detail and "responder-only" in detail and "role responder" in detail
+    assert decide(broker_client, agent)["reason"] == "frozen"  # the broker kept it frozen...
+    assert node.app.state.plane.responses.link.contained == {agent.agent_class}  # ...and AgentXDR knows it
+    health = {c["name"]: c for c in node.get("/health").json()["checks"]}
+    assert health["containment"]["status"] == "degraded" and "responder-only" in health["containment"]["detail"]
 
 
 def test_negative_control_without_the_link_the_agent_is_not_refused(tmp_path, monkeypatch, broker):
@@ -202,7 +241,9 @@ def test_the_responder_token_cannot_lift_an_operators_freeze(tmp_path, monkeypat
                            headers={"Authorization": "Bearer oncall-secret"})
     assert r.status_code == 200
     # AgentXDR did not freeze it, so its release refuses before calling the broker...
-    assert node.post("/v1/release", json={"agent_class": agent.agent_class}, headers=h["operator"]).status_code == 409
+    op_token = h["operator"]["Authorization"][len("Bearer "):]
+    body = {"agent_class": agent.agent_class, "step_up": {"token": op_token, "reason": "lift the on-call freeze"}}
+    assert node.post("/v1/release", json=body, headers=h["operator"]).status_code == 409
     # ...and the broker would refuse the responder token anyway.
     r = broker_client.post("/v1/unfreeze", json={"agent_class": agent.agent_class},
                            headers={"Authorization": "Bearer op-secret"})

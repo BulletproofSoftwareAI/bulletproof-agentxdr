@@ -4,7 +4,10 @@ Contain-by-identity is the broker's ``POST /v1/freeze``, undone by
 ``POST /v1/unfreeze``; both take exactly one of ``agent_instance`` or
 ``agent_class`` and need a broker token with the ``responder`` role (broker
 releases after 0.3.1; it may freeze, and lift only its own freezes) or, on
-older brokers, the whole ``operator`` role. AgentXDR
+older brokers, the whole ``operator`` role. Brokers after 0.4.0 require step-up
+on ``/v1/unfreeze`` from any token that holds ``operator``, which AgentXDR cannot
+send: there the contain token must be responder-only, or release is refused
+(:func:`broker_refusal` names the cause). AgentXDR
 freezes the class: the broker binds keys to classes, while an instance is a
 name the agent chooses (see :mod:`agentxdr.respond.playbooks`). AgentXDR
 does not re-implement enforcement: it decides, and calls these.
@@ -21,6 +24,28 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import httpx
+
+#: The broker's 403 detail when a call needs a step-up (an operator token lifting a freeze).
+BROKER_STEP_UP_REQUIRED = "step-up required"
+
+
+def broker_refusal(exc: BaseException) -> Optional[str]:
+    """A fixed, plain message for a broker 403 on freeze or unfreeze, or None for any other error.
+
+    Never echoes the broker's text: only whether its detail starts with
+    ``step-up required`` (a broker after 0.4.0 refusing an operator contain token's
+    unfreeze) picks the message. Safe for health, records and HTTP errors.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 403:
+        return None
+    try:
+        detail = exc.response.json().get("detail")
+    except Exception:  # noqa: BLE001 - a body that is not JSON is just "refused"
+        detail = None
+    if isinstance(detail, str) and detail.startswith(BROKER_STEP_UP_REQUIRED):
+        return ("broker refused (403 step-up required): the contain token must be a responder-only token; "
+                "re-mint it at the broker with role responder")
+    return "broker refused (403): the contain token lacks the role for this call"
 
 
 class Responder:

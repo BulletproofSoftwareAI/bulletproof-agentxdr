@@ -20,7 +20,7 @@ from agentxdr.server import build_app
 
 CATALOG = Catalog.load()
 PLAYBOOKS = Playbooks.load(CATALOG)
-CONTAINING = {"contain-exfiltration": "exfiltration", "contain-cascade": "multi_agent_cascade"}
+CONTAINING = {"contain-exfiltration": "exfiltration"}
 
 
 class FakeResponder:
@@ -31,13 +31,13 @@ class FakeResponder:
         self.calls.append(("freeze", agent_instance, reason))
         if self.fail:
             raise httpx.ConnectError("down")
-        return {"shadow": False, "broker": {"record_id": f"rec_freeze_{len(self.calls)}"}}
+        return {"shadow": False, "broker": {"decision_id": f"rec_freeze_{len(self.calls)}"}}
 
     def release(self, agent_instance, reason):
         self.calls.append(("unfreeze", agent_instance, reason))
         if self.fail:
             raise httpx.ConnectError("down")
-        return {"broker": {"record_id": f"rec_unfreeze_{len(self.calls)}"}}
+        return {"broker": {"decision_id": f"rec_unfreeze_{len(self.calls)}"}}
 
 
 class Clock:
@@ -60,13 +60,14 @@ def runner(responder=None, clock=None):
             records, counters)
 
 
-def det(signal):
-    return {"signal": signal, "severity": CATALOG[signal].severity}
+def det(signal, tiers=None):
+    tier = CATALOG[signal].tier
+    return {"signal": signal, "severity": CATALOG[signal].severity, "tier": tier, "tiers": tiers or [tier]}
 
 
-def run(r, signals, *, mode="enforce", agent="agent-1", alerted=True, verified=True):
+def run(r, signals, *, mode="enforce", agent="agent-1", alerted=True, verified=True, tiers=None):
     return r.run(record_id="rec_step", trace_id="trc_1", agent_id=agent, identity_verified=verified, mode=mode,
-                 detections=[det(s) for s in signals], alerted=alerted)
+                 detections=[det(s, tiers) for s in signals], alerted=alerted)
 
 
 # -- the content ----------------------------------------------------------
@@ -76,7 +77,7 @@ def test_every_catalog_detection_is_answered_by_a_playbook():
     assert covered == set(CATALOG.entries)
 
 
-def test_only_exfiltration_and_cascade_contain_by_default():
+def test_only_exfiltration_contains_by_default():
     assert {pb.id for pb in PLAYBOOKS.playbooks if "contain" in pb.actions} == set(CONTAINING)
     assert all(pb.actions[0] == "alert" for pb in PLAYBOOKS.playbooks)
 
@@ -207,8 +208,18 @@ def test_a_repeat_offender_is_frozen_again():
     responder = FakeResponder()
     r, _, _ = runner(responder)
     run(r, ["exfiltration"])
-    assert contain_step(run(r, ["multi_agent_cascade"]), "contain-cascade")["outcome"] == "contained"
+    assert contain_step(run(r, ["exfiltration"]))["outcome"] == "contained"
     assert [c[0] for c in responder.calls] == ["freeze", "freeze"]
+
+
+@pytest.mark.parametrize("tiers", [[2], [3]])
+def test_only_a_tier_1_detection_on_the_step_contains(tiers):
+    # Tier 2/3 rest on session state and judge input any ingest caller can feed.
+    responder = FakeResponder()
+    r, _, _ = runner(responder)
+    step = contain_step(run(r, ["exfiltration"], tiers=tiers))
+    assert step["outcome"] == "skipped" and step["why"] == ["evidence_not_deterministic"] and responder.calls == []
+    assert contain_step(run(r, ["exfiltration"], tiers=[1, 3]))["outcome"] == "contained"
 
 
 def test_a_failed_freeze_is_recorded_not_raised_and_backs_off():
@@ -220,12 +231,19 @@ def test_a_failed_freeze_is_recorded_not_raised_and_backs_off():
     assert r.link.last_ok is False and counters["contain_failed"] == 1
     assert "agent-1" not in r.link.contained
     assert records[-1][0] == "response"
-    # Within the back-off window the broker is not called again.
+    assert step["pending"] is True and "agent-1" in r.link.pending
+    # Within the back-off window the broker is not called again; the freeze stays owed.
     clock.t += BACKOFF_S - 1
-    assert contain_step(run(r, ["exfiltration"]))["error"] == "broker_backoff" and len(responder.calls) == 1
+    step = contain_step(run(r, ["exfiltration"], agent="agent-2"))
+    assert step["error"] == "broker_backoff" and len(responder.calls) == 1
+    assert set(r.link.pending) == {"agent-1", "agent-2"} and r.retry_pending() == []
+    # After the window, the owed freezes are retried, each as its own record.
     clock.t += 2
     responder.fail = False
-    assert contain_step(run(r, ["exfiltration"]))["outcome"] == "contained" and r.link.failed_at is None
+    retried = r.retry_pending()
+    assert [x["steps"][0]["outcome"] for x in retried] == ["contained", "contained"]
+    assert r.link.pending == {} and r.link.contained == {"agent-1", "agent-2"} and r.link.failed_at is None
+    assert records[-1][1]["retry"] is True
 
 
 def test_a_responder_that_did_not_call_the_broker_is_a_failure():
@@ -286,6 +304,15 @@ def test_the_contained_set_is_rebuilt_from_response_records():
     assert fresh.link.contained == {"b"}
 
 
+def test_a_pending_freeze_survives_a_restart():
+    r, records, _ = runner(FakeResponder(fail=True))
+    run(r, ["exfiltration"], agent="a")
+    fresh, _, _ = runner(FakeResponder())
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert set(fresh.link.pending) == {"a"}
+    assert fresh.retry_pending()[0]["steps"][0]["outcome"] == "contained"
+
+
 # -- the Responder speaks the broker's freeze shape -----------------------
 
 def test_responder_sends_the_brokers_freeze_and_unfreeze_bodies():
@@ -334,12 +361,15 @@ def broker_exfil(instance="agent-x", seq=1):
 def node(tmp_path, monkeypatch, *, mode="enforce", contain_token="op", broker=True, status=200, tag=""):
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     calls = []
+    answer = [status]  # tests may change the broker's answer mid-test
 
     def handler(request):
         if request.url.path == "/v1/feed":
             return httpx.Response(200, json={"records": []})
         calls.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(status, json={"record_id": f"rec_broker_{len(calls)}"})
+        return httpx.Response(answer[0], json={"decision_id": f"rec_broker_{len(calls)}"})
+
+    node.answer = answer
 
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url="http://broker" if broker else None,
                  broker_token=None, broker_contain_token=contain_token)
@@ -362,6 +392,7 @@ def test_node_contains_on_exfiltration_from_the_broker_feed(tmp_path, monkeypatc
     resp = client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
     pb = next(x for x in resp if x["playbook"] == "contain-exfiltration")
     assert pb["record_id"] == r["record_id"] and pb["steps"][1]["outcome"] == "contained"
+    assert pb["steps"][1]["broker_record_id"] == "rec_broker_1"
     assert client.get("/v1/ledger/verify", headers=h["auditor"]).json()["intact"] is True
     health = {c["name"]: c for c in client.get("/health").json()["checks"]}
     assert health["containment"]["status"] == "ok" and health["containment"]["detail"].startswith("1 contained")
@@ -380,6 +411,37 @@ def test_an_ingest_token_cannot_freeze_anyone(tmp_path, monkeypatch):
     steps = [s for x in client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
              for s in x["steps"] if s["action"] == "contain"]
     assert steps and all(s["outcome"] == "skipped" and s["why"] == ["identity_not_verified"] for s in steps)
+
+
+def test_a_router_feed_step_is_not_verified(tmp_path, monkeypatch):
+    # The routing log's payload is whatever the event's sender wrote.
+    from agentxdr.normalizer import from_routing_row
+    client, h, calls = node(tmp_path, monkeypatch)
+    row = {"id": 1, "category": "agent", "type": "tool_call", "timestamp": "2026-12-14T00:00:00Z",
+           "payload_json": json.dumps({"kind": "tool_call", "tool": "upload", "agent_id": "agent-x",
+                                       "consequence": "reversible", "sink_trust": "untrusted",
+                                       "data_sensitivity": "secret"})}
+    r = client.app.state.plane.ingest(from_routing_row(row), inline=False)
+    assert "exfiltration" in {d["signal"] for d in r["detections"]}
+    assert calls == []
+
+
+def test_a_planted_delegation_cannot_get_a_verified_agent_frozen(tmp_path, monkeypatch):
+    # An ingest caller flags "evil" high, asserts that evil delegated to agent-x,
+    # then agent-x takes a consequential step through the broker.
+    client, h, calls = node(tmp_path, monkeypatch)
+    client.post("/v1/ingest/otel", json=_exfil_span(agent="evil"), headers=h["ingest"])
+    span = _exfil_span(agent="agent-x")
+    span["context"]["span_id"] = "spn_2"
+    span["attributes"].update({"bulletproof.delegated_by": "evil", "bulletproof.sink_trust": "trusted",
+                               "bulletproof.data_sensitivity": "public"})
+    client.post("/v1/ingest/otel", json=span, headers=h["ingest"])
+    rec = broker_exfil()
+    rec.pop("hold")
+    rec["context"] = {"consequence": "irreversible"}
+    r = feed_step(client, rec)
+    assert "multi_agent_cascade" in {d["signal"] for d in r["detections"]}  # the attack does raise the signal
+    assert calls == []  # but it freezes no one
 
 
 def test_an_unverified_broker_caller_is_not_frozen(tmp_path, monkeypatch):
@@ -449,3 +511,17 @@ def test_playbooks_endpoint_lists_the_content(tmp_path, monkeypatch):
     doc = client.get("/v1/playbooks", headers=h["auditor"]).json()
     assert doc["version"] == PLAYBOOKS.version and doc["containment_link"] is True
     assert {p["id"] for p in doc["playbooks"]} == {pb.id for pb in PLAYBOOKS.playbooks}
+
+
+def test_an_owed_freeze_is_retried_on_a_later_ingest(tmp_path, monkeypatch):
+    client, h, calls = node(tmp_path, monkeypatch, status=503)
+    plane = client.app.state.plane
+    clock = Clock()
+    plane.responses._clock = clock
+    feed_step(client, broker_exfil())
+    assert len(calls) == 1 and set(plane.responses.link.pending) == {"agent-x"}
+    node.answer[0] = 200
+    clock.t += BACKOFF_S + 1
+    client.post("/v1/ingest/otel", json=_exfil_span(agent="someone-else"), headers=h["ingest"])
+    assert calls[-1][0] == "/v1/freeze" and calls[-1][1]["agent_instance"] == "agent-x"
+    assert plane.responses.link.pending == {} and plane.responses.link.contained == {"agent-x"}

@@ -127,6 +127,9 @@ class Plane:
         # The raw event (with plaintext) is only ever held here, in memory: the
         # collector signs the minimized copy, the engine reads plaintext for
         # credential patterns and the judge, and emits enum/id-only detections.
+        # A freeze an earlier broker outage left owed (no-op unless one is
+        # pending and the back-off window has passed).
+        self.responses.retry_pending()
         stored, record = self.collector.ingest_event(raw)
         self.graph.add_event(stored)
         evaluation = self.engine.evaluate(raw, stored)

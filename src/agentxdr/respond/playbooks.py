@@ -12,6 +12,12 @@ role at the broker; the feed token stays auditor-only). Without them the step
 records ``not_acted`` with the reason, so a standalone node is alert-only and
 its record shows what enforce mode with a broker would have done.
 
+Only deterministic evidence about the step itself contains: the playbook's
+signal must have been raised by tier 1 on this step (``tiers`` includes 1).
+Tier 2 and 3 rest on session state and judge input that any ingest caller can
+feed (asserted delegations, other agents' flags), so a detection from them
+records ``skipped`` with ``evidence_not_deterministic``.
+
 Only an identity the broker itself verified is ever contained: a step this
 node pulled from the broker's decision feed whose principal the broker bound
 (not ``unverified:``, not ``unknown``). The caller of ``run`` says which steps
@@ -22,8 +28,11 @@ the broker's freeze over any name. Those record ``skipped`` with
 ``identity_not_verified``.
 
 The broker call is bounded: a short timeout, and after a failed call the link
-backs off for ``BACKOFF_S`` (each step in that window records ``failed`` with
-``broker_backoff``), so a down broker cannot stall ingest step after step.
+backs off for ``BACKOFF_S``, so a down broker stalls ingest for at most one
+timeout per window. A freeze that failed or fell in the window is kept as
+pending (``failed`` with ``broker_backoff`` or the error) and retried by
+:meth:`PlaybookRunner.retry_pending` once the window passes, so an outage
+delays containment but never drops it.
 """
 
 from __future__ import annotations
@@ -115,6 +124,12 @@ def attributable(agent_id: str) -> bool:
     return bool(agent_id) and agent_id != UNATTRIBUTABLE and not agent_id.startswith(UNVERIFIED_PREFIX)
 
 
+def broker_record_id(result: dict[str, Any]) -> Optional[str]:
+    """The id of the broker's signed control record (its ledger keys every record ``decision_id``)."""
+    broker = result.get("broker") or {}
+    return broker.get("decision_id") or broker.get("record_id")
+
+
 def containable(agent_id: str, identity_verified: bool) -> list[str]:
     """Why this identity may not be frozen by name; empty when it may."""
     if not identity_verified:
@@ -137,6 +152,7 @@ class Link:
     # broker's freeze is idempotent, and someone may have unfrozen it there).
     contained: set[str] = field(default_factory=set)
     failed_at: Optional[float] = None  # monotonic time of the last failed broker call
+    pending: dict[str, str] = field(default_factory=dict)  # instance -> reason, freezes still owed
 
     @property
     def configured(self) -> bool:
@@ -160,14 +176,21 @@ class PlaybookRunner:
         for body in responses:
             for step in body.get("steps") or []:
                 agent = (step.get("target") or {}).get("agent_instance")
-                if step.get("outcome") == "contained" and agent:
+                if not agent or step.get("action") not in ("contain", "release"):
+                    continue
+                if step.get("outcome") == "contained":
                     self.link.contained.add(agent)
-                elif step.get("outcome") == "released" and agent:
+                    self.link.pending.pop(agent, None)
+                elif step.get("outcome") == "released":
                     self.link.contained.discard(agent)
+                elif step.get("outcome") == "failed" and step.get("pending"):
+                    self.link.pending[agent] = "retry after restart"
 
     def run(self, *, record_id: str, trace_id: str, agent_id: str, identity_verified: bool, mode: str,
             detections: list[dict[str, Any]], alerted: bool) -> list[dict[str, Any]]:
         signals = {d["signal"] for d in detections}
+        # Signals raised by tier 1 on this step: deterministic, from the step alone.
+        deterministic = {d["signal"] for d in detections if 1 in (d.get("tiers") or [d.get("tier")])}
         responses = []
         for pb in self.playbooks.fired(signals):
             steps = []
@@ -175,7 +198,12 @@ class PlaybookRunner:
                 if action == "alert":
                     steps.append({"action": "alert", "outcome": "alerted" if alerted else "below_threshold"})
                 elif action == "contain":
-                    steps.append(self._contain(agent_id, identity_verified, mode, pb.id, record_id))
+                    if deterministic.intersection(pb.signals):
+                        steps.append(self._contain(agent_id, identity_verified, mode, pb.id, record_id))
+                    else:
+                        self._counters["contain_skipped"] += 1
+                        steps.append({"action": "contain", "target": {"agent_instance": agent_id[:MAX_INSTANCE_LEN]},
+                                      "outcome": "skipped", "why": ["evidence_not_deterministic"]})
             body = {"record_id": record_id, "trace_id": trace_id, "agent_id": agent_id, "mode": mode,
                     "playbook": pb.id, "playbooks_version": self.playbooks.version,
                     "signals": sorted(signals.intersection(pb.signals)), "steps": steps}
@@ -194,25 +222,61 @@ class PlaybookRunner:
         if why:
             self._counters["would_contain"] += 1
             return {**step, "outcome": "not_acted", "why": why}
+        reason = f"agentxdr playbook {playbook} on {record_id}"
         with self._lock:
-            if self.link.failed_at is not None and self._clock() - self.link.failed_at < BACKOFF_S:
-                self._counters["contain_failed"] += 1
-                return {**step, "outcome": "failed", "error": "broker_backoff"}
-            try:
-                result = self.link.responder.contain(agent_id, f"agentxdr playbook {playbook} on {record_id}")
-                if result.get("shadow") is not False:
-                    raise RuntimeError("responder did not call the broker")
-            except Exception as exc:  # noqa: BLE001 - a failed freeze is recorded, never raised into ingest
-                self.link.last_ok = False
-                self.link.failed_at = self._clock()
-                self._counters["contain_failed"] += 1
-                return {**step, "outcome": "failed", "error": type(exc).__name__}
-            self.link.last_ok = True
-            self.link.failed_at = None
-            self.link.contained.add(agent_id)
+            outcome = self._freeze(agent_id, reason)
+        return {**step, **outcome}
+
+    def _freeze(self, agent_id: str, reason: str) -> dict[str, Any]:
+        """One broker freeze, under the runner lock. A failure or back-off leaves it pending."""
+        if self._backing_off():
+            self.link.pending[agent_id] = reason
+            self._counters["contain_failed"] += 1
+            return {"outcome": "failed", "error": "broker_backoff", "pending": True}
+        try:
+            result = self.link.responder.contain(agent_id, reason)
+            if result.get("shadow") is not False:
+                raise RuntimeError("responder did not call the broker")
+        except Exception as exc:  # noqa: BLE001 - a failed freeze is recorded, never raised into ingest
+            self.link.last_ok = False
+            self.link.failed_at = self._clock()
+            self.link.pending[agent_id] = reason
+            self._counters["contain_failed"] += 1
+            return {"outcome": "failed", "error": type(exc).__name__, "pending": True}
+        self.link.last_ok = True
+        self.link.failed_at = None
+        self.link.pending.pop(agent_id, None)
+        self.link.contained.add(agent_id)
         self._counters["contained"] += 1
-        broker = result.get("broker") or {}
-        return {**step, "outcome": "contained", "broker_record_id": broker.get("record_id")}
+        return {"outcome": "contained", "broker_record_id": broker_record_id(result)}
+
+    def _backing_off(self) -> bool:
+        return self.link.failed_at is not None and self._clock() - self.link.failed_at < BACKOFF_S
+
+    def retry_pending(self) -> list[dict[str, Any]]:
+        """Retry freezes an outage left owed, once the back-off window has passed.
+
+        Cheap when nothing is pending or the window is open. Each retry is its
+        own signed ``response`` record. Stops at the first failure (the window
+        reopens).
+        """
+        if not self.link.pending or not self.link.configured:
+            return []
+        out = []
+        with self._lock:
+            if self._backing_off():
+                return []
+            for agent_id, reason in list(self.link.pending.items()):
+                outcome = self._freeze(agent_id, reason)
+                body = {"agent_id": agent_id, "playbook": None, "retry": True,
+                        "playbooks_version": self.playbooks.version,
+                        "steps": [{"action": "contain", "target": {"agent_instance": agent_id}, **outcome}]}
+                rec = self._append("response", body)
+                self._counters["responses"] += 1
+                out.append({"response_id": rec["record_id"], **body})
+                if outcome["outcome"] != "contained":
+                    break
+        return out
 
     def release(self, agent_id: str, *, actor: str, reason: str) -> dict[str, Any]:
         """Unfreeze at the broker on a human's call, and record it. Raises when it cannot."""
@@ -231,12 +295,13 @@ class PlaybookRunner:
                 raise
             self.link.last_ok = True
             self.link.contained.discard(agent_id)
-        self._counters["released"] += 1
-        broker = result.get("broker") or {}
+            self.link.pending.pop(agent_id, None)
+            self._counters["released"] += 1
+        rid = broker_record_id(result)
         rec = self._append("response", {"agent_id": agent_id, "playbook": None, "actor": actor,
                                         "reason": reason[:500], "playbooks_version": self.playbooks.version,
                                         "steps": [{"action": "release", "target": {"agent_instance": agent_id},
                                                    "outcome": "released",
-                                                   "broker_record_id": broker.get("record_id")}]})
+                                                   "broker_record_id": rid}]})
         return {"response_id": rec["record_id"], "agent_id": agent_id, "outcome": "released",
-                "broker_record_id": broker.get("record_id")}
+                "broker_record_id": rid}

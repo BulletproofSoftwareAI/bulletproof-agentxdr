@@ -199,7 +199,14 @@ feed runs them too: containment after the fact is still containment.
 | `alert` | outcome `alerted`, or `below_threshold` when the step's detections were under `AGENTXDR_ALERT_THRESHOLD` |
 | `contain` | freezes the acting agent's instance at the broker (`POST /v1/freeze`) |
 
-**Only an identity the broker verified is frozen**: a step this node pulled
+**Only deterministic evidence about a broker-verified step freezes anyone.**
+The playbook's signal must have been raised by tier 1 on the step itself
+(sink trust × sensitivity, scope, provenance; the detection's `tiers` include
+1). Tier 2 and 3 rest on session state and judge input that any ingest caller
+can feed (an asserted delegation, another agent's flag), so they record
+`skipped` with `evidence_not_deterministic`.
+
+The identity must be one the broker verified: a step this node pulled
 from the broker's decision feed, whose principal the broker bound. A step
 posted to `/v1/ingest/otel` or `/v1/ingest/router` names its agent in the
 request body, and nothing checks that name, so it is never contained (outcome
@@ -218,20 +225,25 @@ node is alert-only and its records show what enforce mode with a broker would
 have done. Other outcomes: `contained` (with the broker's record id; every
 offence calls the broker again, since its freeze is idempotent and someone may
 have unfrozen the agent there) and `failed` (broker error or error status;
-recorded, ingest goes on, health check `containment` turns `degraded`). After a
-failed call the link backs off for 30 s: steps in that window record `failed`
-with `broker_backoff` instead of calling a broker that is down, so a broker
-outage does not stall ingest step after step. Each call times out after 3 s.
+recorded, ingest goes on, health check `containment` turns `degraded`). The
+freeze call runs inside ingest, so a broker that does not answer stalls ingest
+for up to its 3 s timeout; after a failure the link backs off for 30 s, so that
+stall happens at most once per window. A freeze that failed or fell in the
+window is kept as owed (`failed` with `pending: true`; `broker_backoff` inside
+the window) and retried on the first ingest after the window, as its own
+`response` record with `retry: true`. Owed freezes are rebuilt from the ledger
+at start, so an outage or restart delays containment but never drops it.
 
 The containment token is separate from the feed token on purpose: the feed
 needs only `auditor`, and the broker's freeze needs `operator`, a role that can
 also reload policy. Mint a token for AgentXDR alone, and know that it carries
 the whole operator role at the broker.
 
-Defaults in version 1: `exfiltration` and `multi_agent_cascade` alert and
-contain; every other detection alerts only. `runaway_loop` and `goal_drift`
-(PRD: "freeze session") stay alert-only until a loop threshold or a judge
-verdict is trusted to freeze an identity on its own.
+Defaults in version 1: `exfiltration` alerts and contains; every other
+detection alerts only. `multi_agent_cascade` (PRD: "contain identity") stays
+alert-only until the delegation graph keeps verified edges apart from asserted
+ones; `runaway_loop` and `goal_drift` (PRD: "freeze session") until a loop
+threshold or a judge verdict is trusted to freeze an identity on its own.
 
 Release is a human's call: `POST /v1/release` (role `operator`)
 `{"agent_instance": "...", "reason": "..."}` unfreezes at the broker
@@ -239,7 +251,9 @@ Release is a human's call: `POST /v1/release` (role `operator`)
 only releases an agent this node froze (rebuilt from the ledger at start); a
 freeze someone placed at the broker is lifted there. It answers 409 for an
 agent this node did not contain or with no containment link, and 502 when the
-broker refuses or cannot be reached.
+broker refuses or cannot be reached. The broker keeps one frozen flag per
+instance, not a count: if someone also froze the agent at the broker after this
+node did, this release lifts that freeze too.
 
 ### The broker's check (`POST /v1/check`)
 

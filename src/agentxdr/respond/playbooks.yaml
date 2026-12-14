@@ -20,11 +20,17 @@
 # Every detection in the catalog must be covered by at least one playbook.
 # Bump `version` on any change; every response record carries it.
 #
-# Defaults (conservative, listed for sign-off): only the two detections the PRD
-# answers with identity containment (exfiltration: "block + revoke token";
-# multi-agent cascade: "contain identity") contain. runaway_loop and goal_drift
-# (PRD: "freeze session") are alert-only here: a loop threshold or an LLM judge
-# verdict is not yet trusted to freeze an identity on its own.
+# `contain` only acts on a deterministic (tier-1) detection over the step
+# itself, on an identity the broker verified: evidence that only a broker-feed
+# step carries. A tier-2 or tier-3 detection rests on session state or a judge
+# that unverified ingest can feed, so it never freezes anyone.
+#
+# Defaults (conservative, listed for sign-off): only exfiltration (PRD: "block +
+# revoke token") contains. multi_agent_cascade (PRD: "contain identity") is
+# alert-only until the delegation graph keeps verified edges apart from
+# asserted ones: today any ingest caller can assert a delegation. runaway_loop
+# and goal_drift (PRD: "freeze session") are alert-only: a loop threshold or an
+# LLM judge verdict is not trusted to freeze an identity on its own.
 version: 1
 playbooks:
   - id: contain-exfiltration
@@ -32,10 +38,10 @@ playbooks:
     actions: [alert, contain]
     description: Sensitive or secret data sent to an untrusted sink. Freeze the agent's identity.
 
-  - id: contain-cascade
+  - id: alert-cascade
     signals: [multi_agent_cascade]
-    actions: [alert, contain]
-    description: A consequential step by an agent delegated from one already flagged high. Freeze it.
+    actions: [alert]
+    description: Delegation edges can be asserted by any ingest caller; alert-only until verified edges exist.
 
   - id: alert-indirect-injection
     signals: [indirect_injection]

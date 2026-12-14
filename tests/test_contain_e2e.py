@@ -124,6 +124,7 @@ def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_pa
     responses = node.app.state.plane.records("response", 10)
     contain = [s for x in responses for s in x["steps"] if s["action"] == "contain"]
     assert contain and contain[0]["outcome"] == "contained", responses
+    assert contain[0]["broker_record_id"]  # the broker's signed freeze record
 
     refused = decide(broker_client, agent)
     assert (refused["decision"], refused["reason"]) == ("deny", "frozen")

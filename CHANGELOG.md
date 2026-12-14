@@ -17,10 +17,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   instance at the broker (`POST /v1/freeze`) in enforce mode when
   `AGENTXDR_BROKER_URL` and the new `AGENTXDR_BROKER_CONTAIN_TOKEN` (operator role at
   the broker) are set; otherwise it records `not_acted` with the reason, so a node with
-  no broker is alert-only. Only identities the broker verified are frozen: steps
-  pulled from its decision feed whose principal it bound. A step posted to
-  `/v1/ingest/*` names its agent unchecked and is never contained
-  (`identity_not_verified`). A failed broker call backs off for 30 s.
+  no broker is alert-only. Only deterministic (tier-1) evidence about a step the
+  broker verified freezes anyone: a step pulled from its decision feed whose principal
+  it bound. A step posted to `/v1/ingest/*` names its agent unchecked and is never
+  contained (`identity_not_verified`); a tier-2/3 detection never contains
+  (`evidence_not_deterministic`). Version 1 contains on `exfiltration` only. A failed
+  broker call backs off for 30 s and the freeze is retried after, never dropped.
 - `POST /v1/release` (operator): unfreeze, at the broker (`POST /v1/unfreeze`), an
   agent this node contained; recorded with the caller's name.
 - Health check `containment` (off, ok, or degraded after a failed broker call).

@@ -17,21 +17,28 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   instance at the broker (`POST /v1/freeze`) in enforce mode when
   `AGENTXDR_BROKER_URL` and the new `AGENTXDR_BROKER_CONTAIN_TOKEN` (operator role at
   the broker) are set; otherwise it records `not_acted` with the reason, so a node with
-  no broker is alert-only. Unverified or unknown identities are never frozen.
-- `POST /v1/release` (operator): unfreeze an agent at the broker (`POST
-  /v1/unfreeze`), recorded with the caller's name.
+  no broker is alert-only. Only identities the broker verified are frozen: steps
+  pulled from its decision feed whose principal it bound. A step posted to
+  `/v1/ingest/*` names its agent unchecked and is never contained
+  (`identity_not_verified`). A failed broker call backs off for 30 s.
+- `POST /v1/release` (operator): unfreeze, at the broker (`POST /v1/unfreeze`), an
+  agent this node contained; recorded with the caller's name.
 - Health check `containment` (off, ok, or degraded after a failed broker call).
-- End-to-end test against the released broker (v0.3.1): after containment the agent's
-  next `/v1/decide` is refused as `frozen`, release restores it, and with the link
-  removed the same call is allowed. CI runs it in its own job (`contain-e2e`).
+- End-to-end test against the released broker (v0.3.1), the whole loop: the broker's
+  hold check asks this node, which holds an exfiltration; this node reads the decision
+  from the broker's feed and freezes the agent; the agent's next `/v1/decide` is refused
+  as `frozen`, release restores it, and with the link removed the same call is allowed.
+  CI runs it in its own job (`contain-e2e`), and checks that the wheel ships the
+  catalog and playbook files.
 
 ### Fixed
 
 - `Responder.contain()` sent `{"principal": ...}`, a body the broker's `/v1/freeze`
   refuses (it takes `agent_instance` or `agent_class`, extra fields forbidden), so the
   Phase 0 containment call could never have succeeded. It now sends
-  `{"agent_instance", "reason"}`. `Responder.step_up()` still has no broker route to
-  call (the broker opens escalations itself); that is C2.5.
+  `{"agent_instance", "reason"}`. `Responder.step_up()` has no broker route to call
+  (the broker opens escalations itself), so it now raises `NotImplementedError`
+  instead of posting to a route that does not exist; that is C2.5.
 
 ## 0.4.4 — 2026-12-13 — enforce mode holds unlabeled tool calls; the broker's hold check
 

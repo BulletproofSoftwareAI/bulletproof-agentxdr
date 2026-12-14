@@ -21,7 +21,7 @@ class Responder:
     """Calls the broker. ``client`` is injectable so tests can point it at a broker app."""
 
     def __init__(self, broker_url: str, token: Optional[str] = None, enforce: bool = False,
-                 client: Optional[httpx.Client] = None, timeout_s: float = 5.0):
+                 client: Optional[httpx.Client] = None, timeout_s: float = 3.0):
         self._url = broker_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._enforce = enforce
@@ -50,8 +50,4 @@ class Responder:
 
     def step_up(self, principal: str, request: dict[str, Any]) -> dict[str, Any]:
         """Not wired (C2.5): the broker has no route to open an escalation from outside."""
-        action = {"action": "escalate", "principal": principal, "request": request}
-        if not self._enforce:
-            return {"shadow": True, **action}
-        return {"shadow": False, **action, "broker": self._post("/v1/escalations",
-                                                                 {"principal": principal, "request": request})}
+        raise NotImplementedError("step-up is C2.5: the broker offers no route to open an escalation")

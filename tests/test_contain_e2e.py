@@ -1,11 +1,19 @@
 """C2.2: containment end to end against a real authz-broker node.
 
-The broker here is the released broker's own app (its control plane, ledger,
-policy and HTTP routes), run in process; AgentXDR reaches it over HTTP through
-the broker's ASGI app. After AgentXDR contains an agent, the agent's next
-``/v1/decide`` is refused (``frozen``); after release it is allowed again. The
-negative control runs the same steps with the containment link removed and
-the same call is allowed, so the refusal is the link's doing.
+The broker here is the released broker's own app (control plane, ledger,
+policy, HTTP routes and its AgentXDR hold check), run in process, and the two
+nodes talk over HTTP through each other's ASGI apps. The loop is the real one:
+
+1. the agent asks the broker to send restricted data to an untrusted sink; the
+   broker's hold check asks AgentXDR (``POST /v1/check``), which holds it, so
+   the broker escalates and records what it sent about the data flow;
+2. AgentXDR pulls the broker's decision feed, detects the exfiltration on that
+   broker-verified identity, and its playbook freezes the agent at the broker;
+3. the agent's next, harmless ``/v1/decide`` is refused (``frozen``); release
+   through AgentXDR restores it.
+
+The negative control runs the same steps with the containment link removed,
+and the same harmless call is allowed, so the refusal is the link's doing.
 
 Needs the broker package (``pip install bulletproof-authz-broker``; CI installs
 a pinned release). Without it the module is skipped, unless
@@ -24,6 +32,7 @@ try:
     from aab.auth import TokenEntry, TokenStore
     from aab.broker import CredentialBroker
     from aab.crypto import SigningKey, jws_sign_eddsa
+    from aab.detection import HoldAdvisor
     from aab.engine import ControlPlane
     from aab.ledger import Ledger
     from aab.server import create_app
@@ -37,7 +46,8 @@ from agentxdr.auth import add_token
 from agentxdr.config import Config
 from agentxdr.server import build_app
 
-BROKER_TOKENS = {"pep-secret": ("gateway", {"pep"}), "op-secret": ("agentxdr-responder", {"operator"})}
+BROKER_TOKENS = {"pep-secret": ("gateway", {"pep"}), "op-secret": ("agentxdr-responder", {"operator"}),
+                 "aud-secret": ("agentxdr-feed", {"auditor"})}
 VERSION = "sha256:" + hashlib.sha256(b"agent definition v1").hexdigest()
 
 
@@ -47,7 +57,7 @@ class Agent:
         self.agent_class = "research"
         self.instance = "research-1"
 
-    def decide_body(self) -> dict:
+    def decide_body(self, *, classification="internal", reach="internal", consequence="read_only") -> dict:
         now = int(time.time())
         proof = jws_sign_eddsa(self.key, {"iss": self.key.did, "sub": self.key.did, "aud": "aab", "iat": now,
                                           "exp": now + 120, "agent_instance": self.instance})
@@ -55,16 +65,18 @@ class Agent:
                               "agent_instance": self.instance,
                               "identity": {"scheme": "did", "subject": self.key.did, "proof": proof}},
                 "delegation_chain": [], "action": {"capability": "db.read", "verb": "get"},
-                "resource": {"id": "orders/1", "classification": "internal"},
-                "context": {"reach": "internal"}, "surface": "a2a"}
+                "resource": {"id": "orders/1", "classification": classification},
+                "context": {"reach": reach, "consequence": consequence}, "surface": "a2a"}
 
 
 @pytest.fixture
 def broker(tmp_path):
     agent = Agent()
-    policy = {"policy_version": "e2e.1", "agents": {"research": {
-        "mode": "enforce", "identities": [agent.key.did],
-        "grant": {"capabilities": {"db.read": ["get"]}, "ceiling": "internal", "reach": ["internal"]}}}}
+    policy = {"policy_version": "e2e.1", "classification_levels": ["public", "internal", "confidential", "restricted"],
+              "agents": {"research": {
+                  "mode": "enforce", "identities": [agent.key.did],
+                  "grant": {"capabilities": {"db.read": ["get"]}, "ceiling": "restricted",
+                            "reach": ["internal", "web:*.example.com"]}}}}
     d = tmp_path / "broker"
     d.mkdir()
     (d / "policy.yaml").write_text(yaml.safe_dump(policy))
@@ -73,38 +85,45 @@ def broker(tmp_path):
                          CredentialBroker(allow_dev=True))
     tokens = TokenStore([TokenEntry(name, hashlib.sha256(tok.encode()).digest(), frozenset(roles))
                          for tok, (name, roles) in BROKER_TOKENS.items()])
-    client = TestClient(create_app(plane, tokens))
-    return client, agent
+    return TestClient(create_app(plane, tokens)), plane, agent
 
 
-def decide(broker_client, agent) -> dict:
-    r = broker_client.post("/v1/decide", json=agent.decide_body(), headers={"Authorization": "Bearer pep-secret"})
+def decide(broker_client, agent, **kw) -> dict:
+    r = broker_client.post("/v1/decide", json=agent.decide_body(**kw), headers={"Authorization": "Bearer pep-secret"})
     assert r.status_code == 200, r.text
     return r.json()
 
 
-def agentxdr_node(tmp_path, monkeypatch, broker_client, *, link: bool):
+def agentxdr_node(tmp_path, monkeypatch, broker, *, link: bool):
+    """An AgentXDR node in enforce mode that reads the broker's feed, wired as the broker's hold check."""
+    broker_client, broker_plane, _ = broker
     monkeypatch.setenv("AGENTXDR_MODE", "enforce")
     cfg = Config(data_dir=tmp_path / "agentxdr", mode="enforce", broker_url=str(broker_client.base_url),
-                 broker_token=None, broker_contain_token="op-secret" if link else None)
-    hdr = {r: {"Authorization": f"Bearer {add_token(cfg.tokens_path, r, [r])}"} for r in ("ingest", "operator")}
-    return TestClient(build_app(cfg, broker_client=broker_client)), hdr
+                 broker_token="aud-secret", broker_contain_token="op-secret" if link else None)
+    hdr = {r: add_token(cfg.tokens_path, r, [r]) for r in ("ingest", "operator")}
+    node = TestClient(build_app(cfg, broker_client=broker_client))
+    broker_plane.hold_advisor = HoldAdvisor(str(node.base_url), hdr["ingest"], client=node)
+    return node, {r: {"Authorization": f"Bearer {t}"} for r, t in hdr.items()}
 
 
-def exfiltration_by(agent) -> dict:
-    return {"context": {"trace_id": "trc_e2e", "span_id": "spn_e2e"}, "start_time": "2026-12-14T00:00:00Z",
-            "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "upload",
-                           "gen_ai.agent.id": agent.instance, "bulletproof.token_id": "tok_1",
-                           "bulletproof.consequence": "reversible", "bulletproof.sink_trust": "untrusted",
-                           "bulletproof.data_sensitivity": "secret"}}
+def exfiltrate(broker_client, node, agent) -> dict:
+    """The agent tries to send restricted data to an untrusted sink; AgentXDR then reads the feed."""
+    held = decide(broker_client, agent, classification="restricted", reach="web:upload.example.com",
+                  consequence="reversible")
+    node.app.state.plane.feeds.run_once()
+    return held
 
 
 def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_path, monkeypatch, broker):
-    broker_client, agent = broker
-    assert decide(broker_client, agent)["decision"] == "allow"
+    broker_client, _, agent = broker
+    node, h = agentxdr_node(tmp_path, monkeypatch, broker, link=True)
+    assert decide(broker_client, agent)["decision"] == "allow"  # harmless, and the hold check lets it through
 
-    node, h = agentxdr_node(tmp_path, monkeypatch, broker_client, link=True)
-    node.post("/v1/ingest/otel", json=exfiltration_by(agent), headers=h["ingest"]).raise_for_status()
+    held = exfiltrate(broker_client, node, agent)
+    assert (held["decision"], held["failed_axis"]) == ("escalate", "detection")
+    responses = node.app.state.plane.records("response", 10)
+    contain = [s for x in responses for s in x["steps"] if s["action"] == "contain"]
+    assert contain and contain[0]["outcome"] == "contained", responses
 
     refused = decide(broker_client, agent)
     assert (refused["decision"], refused["reason"]) == ("deny", "frozen")
@@ -118,8 +137,10 @@ def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_pa
 
 
 def test_negative_control_without_the_link_the_agent_is_not_refused(tmp_path, monkeypatch, broker):
-    broker_client, agent = broker
-    node, h = agentxdr_node(tmp_path, monkeypatch, broker_client, link=False)
-    r = node.post("/v1/ingest/otel", json=exfiltration_by(agent), headers=h["ingest"]).json()
-    assert "exfiltration" in {d["signal"] for d in r["detections"]}  # detected, but nothing to contain with
-    assert decide(broker_client, agent)["decision"] == "allow"
+    broker_client, _, agent = broker
+    node, _ = agentxdr_node(tmp_path, monkeypatch, broker, link=False)
+    held = exfiltrate(broker_client, node, agent)
+    assert held["decision"] == "escalate"
+    detections = [r for r in node.app.state.plane.records("detections", 10)]
+    assert any(d["signal"] == "exfiltration" for r in detections for d in r["detections"])  # detected
+    assert decide(broker_client, agent)["decision"] == "allow"  # but nothing contained it

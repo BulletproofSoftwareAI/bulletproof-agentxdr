@@ -13,7 +13,9 @@ from agentxdr.auth import add_token
 from agentxdr.config import Config
 from agentxdr.detect import Catalog
 from agentxdr.respond.actions import Responder
-from agentxdr.respond.playbooks import ACTIONS, Link, PlaybookError, PlaybookRunner, Playbooks, attributable
+from agentxdr.normalizer import from_broker_record
+from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, PlaybookError, PlaybookRunner, Playbooks,
+                                        attributable)
 from agentxdr.server import build_app
 
 CATALOG = Catalog.load()
@@ -38,7 +40,15 @@ class FakeResponder:
         return {"broker": {"record_id": f"rec_unfreeze_{len(self.calls)}"}}
 
 
-def runner(responder=None):
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def runner(responder=None, clock=None):
     records = []
 
     def append(kind, payload):
@@ -46,15 +56,16 @@ def runner(responder=None):
         return {"record_id": f"rec_{len(records)}"}
 
     counters = defaultdict(int)
-    return PlaybookRunner(PLAYBOOKS, Link(responder=responder), append, counters), records, counters
+    return (PlaybookRunner(PLAYBOOKS, Link(responder=responder), append, counters, clock=clock or Clock()),
+            records, counters)
 
 
 def det(signal):
     return {"signal": signal, "severity": CATALOG[signal].severity}
 
 
-def run(r, signals, *, mode="enforce", agent="agent-1", alerted=True):
-    return r.run(record_id="rec_step", trace_id="trc_1", agent_id=agent, mode=mode,
+def run(r, signals, *, mode="enforce", agent="agent-1", alerted=True, verified=True):
+    return r.run(record_id="rec_step", trace_id="trc_1", agent_id=agent, identity_verified=verified, mode=mode,
                  detections=[det(s) for s in signals], alerted=alerted)
 
 
@@ -174,21 +185,65 @@ def test_an_unattributable_identity_is_never_frozen(agent):
     assert not attributable(agent)
 
 
-def test_a_contained_agent_is_frozen_once():
+def test_an_identity_the_broker_did_not_verify_is_never_frozen():
+    # A step posted to /v1/ingest/* names its agent in the body, unchecked.
+    responder = FakeResponder()
+    r, _, counters = runner(responder)
+    step = contain_step(run(r, ["exfiltration"], verified=False))
+    assert step["outcome"] == "skipped" and step["why"] == ["identity_not_verified"]
+    assert responder.calls == [] and counters["contain_skipped"] == 1
+
+
+def test_an_identity_longer_than_the_broker_accepts_is_skipped():
+    responder = FakeResponder()
+    r, _, _ = runner(responder)
+    step = contain_step(run(r, ["exfiltration"], agent="a" * 201))
+    assert step["outcome"] == "skipped" and step["why"] == ["identity_too_long"] and responder.calls == []
+    assert len(step["target"]["agent_instance"]) == 200
+
+
+def test_a_repeat_offender_is_frozen_again():
+    # The broker's freeze is idempotent, and someone may have unfrozen it there.
     responder = FakeResponder()
     r, _, _ = runner(responder)
     run(r, ["exfiltration"])
-    assert contain_step(run(r, ["multi_agent_cascade"]), "contain-cascade")["outcome"] == "already_contained"
-    assert len(responder.calls) == 1
+    assert contain_step(run(r, ["multi_agent_cascade"]), "contain-cascade")["outcome"] == "contained"
+    assert [c[0] for c in responder.calls] == ["freeze", "freeze"]
 
 
-def test_a_failed_freeze_is_recorded_not_raised():
-    r, records, counters = runner(FakeResponder(fail=True))
+def test_a_failed_freeze_is_recorded_not_raised_and_backs_off():
+    clock = Clock()
+    responder = FakeResponder(fail=True)
+    r, records, counters = runner(responder, clock)
     step = contain_step(run(r, ["exfiltration"]))
     assert step["outcome"] == "failed" and step["error"] == "ConnectError"
     assert r.link.last_ok is False and counters["contain_failed"] == 1
     assert "agent-1" not in r.link.contained
     assert records[-1][0] == "response"
+    # Within the back-off window the broker is not called again.
+    clock.t += BACKOFF_S - 1
+    assert contain_step(run(r, ["exfiltration"]))["error"] == "broker_backoff" and len(responder.calls) == 1
+    clock.t += 2
+    responder.fail = False
+    assert contain_step(run(r, ["exfiltration"]))["outcome"] == "contained" and r.link.failed_at is None
+
+
+def test_a_responder_that_did_not_call_the_broker_is_a_failure():
+    class Shadow(FakeResponder):
+        def contain(self, agent_instance, reason):
+            return {"shadow": True}
+
+    r, _, _ = runner(Shadow())
+    step = contain_step(run(r, ["exfiltration"]))
+    assert step["outcome"] == "failed" and "agent-1" not in r.link.contained
+
+
+def test_containment_does_not_depend_on_the_alert_threshold():
+    responder = FakeResponder()
+    r, _, _ = runner(responder)
+    out = run(r, ["exfiltration"], alerted=False)
+    assert out[0]["steps"][0] == {"action": "alert", "outcome": "below_threshold"}
+    assert contain_step(out)["outcome"] == "contained"
 
 
 def test_alert_step_says_whether_the_node_alerted():
@@ -213,6 +268,24 @@ def test_release_without_a_link_is_refused():
         r.release("agent-1", actor="oncall", reason="")
 
 
+def test_release_of_an_agent_this_node_did_not_contain_is_refused():
+    responder = FakeResponder()
+    r, _, _ = runner(responder)
+    with pytest.raises(KeyError):
+        r.release("frozen-by-someone-else", actor="oncall", reason="")
+    assert responder.calls == []
+
+
+def test_the_contained_set_is_rebuilt_from_response_records():
+    r, records, _ = runner(FakeResponder())
+    run(r, ["exfiltration"], agent="a")
+    run(r, ["exfiltration"], agent="b")
+    r.release("a", actor="oncall", reason="")
+    fresh, _, _ = runner(FakeResponder())
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.link.contained == {"b"}
+
+
 # -- the Responder speaks the broker's freeze shape -----------------------
 
 def test_responder_sends_the_brokers_freeze_and_unfreeze_bodies():
@@ -228,6 +301,16 @@ def test_responder_sends_the_brokers_freeze_and_unfreeze_bodies():
     resp.release("agent-1", "x" * 600)
     assert seen[0] == ("/v1/freeze", {"agent_instance": "agent-1", "reason": "r"}, "Bearer op-token")
     assert seen[1][0] == "/v1/unfreeze" and len(seen[1][1]["reason"]) == 500
+    with pytest.raises(NotImplementedError):
+        resp.step_up("agent-1", {})
+
+
+@pytest.mark.parametrize("status", [401, 403, 422, 500])
+def test_a_broker_error_status_is_a_failed_freeze_not_a_containment(status):
+    client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(status, json={})))
+    r, _, _ = runner(Responder("http://broker", "bad", enforce=True, client=client))
+    step = contain_step(run(r, ["exfiltration"]))
+    assert step["outcome"] == "failed" and step["error"] == "HTTPStatusError" and r.link.contained == set()
 
 
 # -- through the node -----------------------------------------------------
@@ -240,24 +323,39 @@ def _exfil_span(agent="agent-x"):
                            "bulletproof.data_sensitivity": "secret"}}
 
 
-def node(tmp_path, monkeypatch, *, mode="enforce", contain_token="op", broker=True):
+def broker_exfil(instance="agent-x", seq=1):
+    """A broker decision record whose hold check sent secret data to an untrusted sink."""
+    return {"kind": "decision", "seq": seq, "decision_id": f"dec_{seq}", "ts": "2026-12-14T00:00:00Z",
+            "principal": {"agent_class": "research", "agent_version": "v1", "agent_instance": instance},
+            "action": {"verb": "upload"}, "context": {"consequence": "reversible"},
+            "hold": {"sink_trust": "untrusted", "data_sensitivity": "secret"}}
+
+
+def node(tmp_path, monkeypatch, *, mode="enforce", contain_token="op", broker=True, status=200, tag=""):
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     calls = []
 
     def handler(request):
+        if request.url.path == "/v1/feed":
+            return httpx.Response(200, json={"records": []})
         calls.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(200, json={"record_id": f"rec_broker_{len(calls)}"})
+        return httpx.Response(status, json={"record_id": f"rec_broker_{len(calls)}"})
 
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url="http://broker" if broker else None,
                  broker_token=None, broker_contain_token=contain_token)
-    tokens = {r: add_token(cfg.tokens_path, r, [r]) for r in ("ingest", "auditor", "operator")}
+    tokens = {r: add_token(cfg.tokens_path, r + tag, [r]) for r in ("ingest", "auditor", "operator")}
     app = build_app(cfg, broker_client=httpx.Client(transport=httpx.MockTransport(handler)))
     return TestClient(app), {r: {"Authorization": f"Bearer {t}"} for r, t in tokens.items()}, calls
 
 
-def test_node_contains_on_exfiltration_in_enforce_mode(tmp_path, monkeypatch):
+def feed_step(client, record):
+    """What the broker feed puller does with one record."""
+    return client.app.state.plane.ingest(from_broker_record(record), inline=False)
+
+
+def test_node_contains_on_exfiltration_from_the_broker_feed(tmp_path, monkeypatch):
     client, h, calls = node(tmp_path, monkeypatch)
-    r = client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"]).json()
+    r = feed_step(client, broker_exfil())
     assert "exfiltration" in {d["signal"] for d in r["detections"]}
     assert calls == [("/v1/freeze", {"agent_instance": "agent-x",
                                      "reason": f"agentxdr playbook contain-exfiltration on {r['record_id']}"})]
@@ -269,10 +367,41 @@ def test_node_contains_on_exfiltration_in_enforce_mode(tmp_path, monkeypatch):
     assert health["containment"]["status"] == "ok" and health["containment"]["detail"].startswith("1 contained")
 
 
+def test_an_ingest_token_cannot_freeze_anyone(tmp_path, monkeypatch):
+    # An ingest client names agent-x in the body; it gets an alert, never a freeze.
+    client, h, calls = node(tmp_path, monkeypatch)
+    r = client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"]).json()
+    assert "exfiltration" in {d["signal"] for d in r["detections"]}
+    router = {"category": "agent", "type": "tool_call", "source": "authz-broker", "timestamp": "2026-12-14T00:00:00Z",
+              "payload": {"kind": "tool_call", "tool": "upload", "agent_id": "agent-x", "consequence": "reversible",
+                          "sink_trust": "untrusted", "data_sensitivity": "secret"}}
+    client.post("/v1/ingest/router", json=router, headers=h["ingest"])  # a spoofed broker source
+    assert calls == []
+    steps = [s for x in client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
+             for s in x["steps"] if s["action"] == "contain"]
+    assert steps and all(s["outcome"] == "skipped" and s["why"] == ["identity_not_verified"] for s in steps)
+
+
+def test_an_unverified_broker_caller_is_not_frozen(tmp_path, monkeypatch):
+    client, _, calls = node(tmp_path, monkeypatch)
+    rec = broker_exfil()
+    rec["principal"]["identity"] = {"verified": False}
+    feed_step(client, rec)
+    assert calls == []
+
+
+def test_a_broker_refusing_the_freeze_degrades_health(tmp_path, monkeypatch):
+    client, _, calls = node(tmp_path, monkeypatch, status=401)
+    feed_step(client, broker_exfil())
+    assert len(calls) == 1
+    health = {c["name"]: c for c in client.get("/health").json()["checks"]}
+    assert health["containment"]["status"] == "degraded"
+
+
 def test_node_without_a_containment_token_is_alert_only(tmp_path, monkeypatch):
     # The feed token (auditor) is never used to freeze: no contain token, no link.
     client, h, calls = node(tmp_path, monkeypatch, contain_token=None)
-    client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"])
+    feed_step(client, broker_exfil())
     assert calls == []
     resp = client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
     step = next(x for x in resp if x["playbook"] == "contain-exfiltration")["steps"][1]
@@ -283,19 +412,30 @@ def test_node_without_a_containment_token_is_alert_only(tmp_path, monkeypatch):
 
 def test_node_in_shadow_does_not_freeze(tmp_path, monkeypatch):
     client, h, calls = node(tmp_path, monkeypatch, mode="shadow")
-    client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"])
+    feed_step(client, broker_exfil())
     assert calls == []
 
 
 def test_release_endpoint_is_operator_only_and_calls_unfreeze(tmp_path, monkeypatch):
     client, h, calls = node(tmp_path, monkeypatch)
     body = {"agent_instance": "agent-x", "reason": "cleared"}
+    assert client.post("/v1/release", json=body, headers=h["operator"]).status_code == 409  # not contained here
+    feed_step(client, broker_exfil())
     assert client.post("/v1/release", json=body, headers=h["auditor"]).status_code == 403
     assert client.post("/v1/release", json=body).status_code == 401
     assert client.post("/v1/release", json={**body, "extra": 1}, headers=h["operator"]).status_code == 422
     r = client.post("/v1/release", json=body, headers=h["operator"])
     assert r.status_code == 200 and r.json()["outcome"] == "released"
     assert calls[-1] == ("/v1/unfreeze", {"agent_instance": "agent-x", "reason": "released by operator: cleared"})
+
+
+def test_a_restarted_node_still_knows_what_it_contained(tmp_path, monkeypatch):
+    client, h, _ = node(tmp_path, monkeypatch)
+    feed_step(client, broker_exfil())
+    client2, h2, calls2 = node(tmp_path, monkeypatch, tag="-2")  # same data dir
+    assert client2.app.state.plane.responses.link.contained == {"agent-x"}
+    r = client2.post("/v1/release", json={"agent_instance": "agent-x"}, headers=h2["operator"])
+    assert r.status_code == 200 and calls2[-1][0] == "/v1/unfreeze"
 
 
 def test_release_without_a_link_is_409(tmp_path, monkeypatch):

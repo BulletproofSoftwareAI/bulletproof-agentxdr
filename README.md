@@ -20,7 +20,7 @@ One repo, five components, each a standalone package over a shared core:
 - **graph** — session, provenance and delegation correlation (in-memory, or shared Memgraph). *(Phase 1)*
 - **detect** — tiered engine: deterministic policy → session/behavioral → local LLM judge, over a versioned catalog. *(Phase 1)*
 - **respond** — graduated, identity-bound response via the broker: playbooks alert
-  everywhere and, in enforce mode with a broker link, freeze the agent's identity. *(Phase 2, in progress)*
+  everywhere and, in enforce mode with a broker link, freeze an agent the broker verified. *(Phase 2, in progress)*
 
 `src/agentxdr/_core/` is the proto-`bulletproof-core`: `canonical`, `ids`,
 `crypto`, `ledger`, `wire` — vendored from the broker, destined for a shared

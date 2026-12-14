@@ -10,6 +10,12 @@ jobs:
           python-version: "3.12"
       - run: pip install -e . pytest
       - run: python -m pytest -q
+      # The tests run from the source tree; the image installs the wheel. Content
+      # files missing from it would load in tests and fail in the image.
+      - name: wheel ships the detection catalog and the playbooks
+        run: |
+          pip wheel --no-deps -w dist .
+          python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); missing = [f for f in ('agentxdr/detect/catalog.yaml', 'agentxdr/respond/playbooks.yaml') if f not in names]; sys.exit(f'missing from wheel: {missing}' if missing else 0)"
   # C2.2: containment end to end against the released broker (v0.3.1, pinned by
   # commit). The test job above has no broker and skips that module, which is
   # how standalone (alert-only) is proved; here a missing broker is a failure.

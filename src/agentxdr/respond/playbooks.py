@@ -12,14 +12,24 @@ role at the broker; the feed token stays auditor-only). Without them the step
 records ``not_acted`` with the reason, so a standalone node is alert-only and
 its record shows what enforce mode with a broker would have done.
 
-Never contained, whatever the mode: an identity the broker recorded as
-unverified (``unverified:`` prefix) or no identity at all (``unknown``).
-Freezing a name anyone could claim would let a caller freeze someone else.
+Only an identity the broker itself verified is ever contained: a step this
+node pulled from the broker's decision feed whose principal the broker bound
+(not ``unverified:``, not ``unknown``). The caller of ``run`` says which steps
+those are (``identity_verified``); a step posted to ``/v1/ingest/*`` never is,
+whatever its ``source`` or emitter says, because it names its agent in the
+request body, unchecked, and containing it would hand every ``ingest`` token
+the broker's freeze over any name. Those record ``skipped`` with
+``identity_not_verified``.
+
+The broker call is bounded: a short timeout, and after a failed call the link
+backs off for ``BACKOFF_S`` (each step in that window records ``failed`` with
+``broker_backoff``), so a down broker cannot stall ingest step after step.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -35,6 +45,8 @@ DEFAULT_PATH = Path(__file__).with_name("playbooks.yaml")
 # is refused at load (fail closed on content), never skipped.
 ACTIONS = ("alert", "contain")
 UNATTRIBUTABLE = "unknown"
+MAX_INSTANCE_LEN = 200  # the broker refuses a longer agent_instance
+BACKOFF_S = 30.0
 
 
 class PlaybookError(ValueError):
@@ -99,8 +111,19 @@ class Playbooks:
 
 
 def attributable(agent_id: str) -> bool:
-    """An identity it is safe to freeze by name: not unknown, not one the broker found unverified."""
+    """Not unknown, and not one the broker recorded as unverified."""
     return bool(agent_id) and agent_id != UNATTRIBUTABLE and not agent_id.startswith(UNVERIFIED_PREFIX)
+
+
+def containable(agent_id: str, identity_verified: bool) -> list[str]:
+    """Why this identity may not be frozen by name; empty when it may."""
+    if not identity_verified:
+        return ["identity_not_verified"]
+    if not attributable(agent_id):
+        return ["unattributable_identity"]
+    if len(agent_id) > MAX_INSTANCE_LEN:
+        return ["identity_too_long"]
+    return []
 
 
 @dataclass
@@ -109,7 +132,11 @@ class Link:
 
     responder: Optional[Responder] = None
     last_ok: Optional[bool] = None  # outcome of the last broker call (None: none yet)
-    contained: set[str] = field(default_factory=set)  # instances this node froze and has not released
+    # Instances this node froze and has not released, rebuilt from the ledger at
+    # start. Only these can be released here; it never short-cuts a freeze (the
+    # broker's freeze is idempotent, and someone may have unfrozen it there).
+    contained: set[str] = field(default_factory=set)
+    failed_at: Optional[float] = None  # monotonic time of the last failed broker call
 
     @property
     def configured(self) -> bool:
@@ -120,14 +147,25 @@ class PlaybookRunner:
     """Runs fired playbooks for one step and records each as a signed ``response``."""
 
     def __init__(self, playbooks: Playbooks, link: Link, append: Callable[[str, dict], dict],
-                 counters: dict[str, int]):
+                 counters: dict[str, int], clock: Callable[[], float] = time.monotonic):
         self.playbooks = playbooks
         self.link = link
         self._append = append
         self._counters = counters
+        self._clock = clock
         self._lock = threading.Lock()  # contained-set and broker calls, one at a time
 
-    def run(self, *, record_id: str, trace_id: str, agent_id: str, mode: str,
+    def restore(self, responses) -> None:
+        """Rebuild the contained set from this node's ``response`` records, oldest first."""
+        for body in responses:
+            for step in body.get("steps") or []:
+                agent = (step.get("target") or {}).get("agent_instance")
+                if step.get("outcome") == "contained" and agent:
+                    self.link.contained.add(agent)
+                elif step.get("outcome") == "released" and agent:
+                    self.link.contained.discard(agent)
+
+    def run(self, *, record_id: str, trace_id: str, agent_id: str, identity_verified: bool, mode: str,
             detections: list[dict[str, Any]], alerted: bool) -> list[dict[str, Any]]:
         signals = {d["signal"] for d in detections}
         responses = []
@@ -137,7 +175,7 @@ class PlaybookRunner:
                 if action == "alert":
                     steps.append({"action": "alert", "outcome": "alerted" if alerted else "below_threshold"})
                 elif action == "contain":
-                    steps.append(self._contain(agent_id, mode, pb.id, record_id))
+                    steps.append(self._contain(agent_id, identity_verified, mode, pb.id, record_id))
             body = {"record_id": record_id, "trace_id": trace_id, "agent_id": agent_id, "mode": mode,
                     "playbook": pb.id, "playbooks_version": self.playbooks.version,
                     "signals": sorted(signals.intersection(pb.signals)), "steps": steps}
@@ -146,26 +184,31 @@ class PlaybookRunner:
             responses.append({"response_id": rec["record_id"], **body})
         return responses
 
-    def _contain(self, agent_id: str, mode: str, playbook: str, record_id: str) -> dict[str, Any]:
-        step: dict[str, Any] = {"action": "contain", "target": {"agent_instance": agent_id}}
-        if not attributable(agent_id):
+    def _contain(self, agent_id: str, identity_verified: bool, mode: str, playbook: str, record_id: str) -> dict[str, Any]:
+        step: dict[str, Any] = {"action": "contain", "target": {"agent_instance": agent_id[:MAX_INSTANCE_LEN]}}
+        skip = containable(agent_id, identity_verified)
+        if skip:
             self._counters["contain_skipped"] += 1
-            return {**step, "outcome": "skipped", "why": ["unattributable_identity"]}
+            return {**step, "outcome": "skipped", "why": skip}
         why = ([] if mode == "enforce" else ["shadow"]) + ([] if self.link.configured else ["no_broker_link"])
         if why:
             self._counters["would_contain"] += 1
             return {**step, "outcome": "not_acted", "why": why}
         with self._lock:
-            if agent_id in self.link.contained:
-                self._counters["already_contained"] += 1
-                return {**step, "outcome": "already_contained"}
+            if self.link.failed_at is not None and self._clock() - self.link.failed_at < BACKOFF_S:
+                self._counters["contain_failed"] += 1
+                return {**step, "outcome": "failed", "error": "broker_backoff"}
             try:
                 result = self.link.responder.contain(agent_id, f"agentxdr playbook {playbook} on {record_id}")
+                if result.get("shadow") is not False:
+                    raise RuntimeError("responder did not call the broker")
             except Exception as exc:  # noqa: BLE001 - a failed freeze is recorded, never raised into ingest
                 self.link.last_ok = False
+                self.link.failed_at = self._clock()
                 self._counters["contain_failed"] += 1
                 return {**step, "outcome": "failed", "error": type(exc).__name__}
             self.link.last_ok = True
+            self.link.failed_at = None
             self.link.contained.add(agent_id)
         self._counters["contained"] += 1
         broker = result.get("broker") or {}
@@ -176,6 +219,10 @@ class PlaybookRunner:
         if not self.link.configured:
             raise LookupError("containment link not configured")
         with self._lock:
+            if agent_id not in self.link.contained:
+                # Only a freeze this node made: a freeze placed at the broker by
+                # someone else is lifted at the broker, not through AgentXDR.
+                raise KeyError("not contained by this node")
             try:
                 result = self.link.responder.release(agent_id, f"released by {actor}: {reason}")
             except Exception:

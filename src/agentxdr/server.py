@@ -54,6 +54,8 @@ from .privacy import ContentHasher
 from .respond.actions import Responder
 from .respond.hold import decide
 from .respond.playbooks import Link, PlaybookRunner, Playbooks
+
+BROKER_EMITTER = "authz-broker"  # from_broker_record's emitter; only the broker feed maps to it
 from ._core.wire import RouterEvent
 
 CONSOLE_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -95,13 +97,14 @@ class Plane:
                                        client=broker_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
                                         self.engine.counters)
+        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger if r["kind"] == "response")
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s)
         if config.broker_url:
-            self.feeds.add_broker(httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
+            self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if config.router_url:
             self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token)
 
@@ -146,7 +149,12 @@ class Plane:
             # C2.1: each playbook a detection fires runs and is recorded,
             # including a step taken from a feed (containment after the fact).
             self.responses.run(record_id=record["record_id"], trace_id=stored.trace_id,
-                               agent_id=stored.identity.agent_id, mode=self.engine.mode(),
+                               agent_id=stored.identity.agent_id,
+                               # Only a step pulled from the broker's feed carries an
+                               # identity the broker verified; HTTP ingest is inline and
+                               # its source/emitter is whatever the caller wrote.
+                               identity_verified=(not inline and stored.emitter == BROKER_EMITTER),
+                               mode=self.engine.mode(),
                                detections=detections, alerted=alerted)
         # DEC-07: irreversible, financial, exfiltration and unlabeled tool calls
         # wait for a verdict in enforce mode. Shadow records what it would hold.
@@ -363,6 +371,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # A human's call: unfreeze at the broker, recorded as a signed response.
         try:
             return plane.responses.release(body.agent_instance, actor=caller.name, reason=body.reason)
+        except KeyError:
+            raise HTTPException(409, "not contained by this node; lift a broker-side freeze at the broker") from None
         except LookupError:
             raise HTTPException(409, "containment link not configured "
                                      "(AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN)") from None

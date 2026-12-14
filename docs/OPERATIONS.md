@@ -199,16 +199,29 @@ feed runs them too: containment after the fact is still containment.
 | `alert` | outcome `alerted`, or `below_threshold` when the step's detections were under `AGENTXDR_ALERT_THRESHOLD` |
 | `contain` | freezes the acting agent's instance at the broker (`POST /v1/freeze`) |
 
+**Only an identity the broker verified is frozen**: a step this node pulled
+from the broker's decision feed, whose principal the broker bound. A step
+posted to `/v1/ingest/otel` or `/v1/ingest/router` names its agent in the
+request body, and nothing checks that name, so it is never contained (outcome
+`skipped`, `why: identity_not_verified`), whatever its `source` says; otherwise
+every `ingest` token would carry the broker's freeze over any name. Also
+skipped: a broker caller the broker recorded as unverified (`unverified:`
+prefix) or `unknown` (`unattributable_identity`), and an instance longer than
+the broker accepts (`identity_too_long`). In practice containment covers agents
+whose calls go through the broker, which are the only ones a broker freeze
+stops anyway.
+
 `contain` acts only when all three hold: `AGENTXDR_MODE=enforce`,
 `AGENTXDR_BROKER_URL`, and `AGENTXDR_BROKER_CONTAIN_TOKEN`. Otherwise its
 outcome is `not_acted` with `why` (`shadow`, `no_broker_link`), so a standalone
 node is alert-only and its records show what enforce mode with a broker would
-have done. Other outcomes: `contained` (with the broker's record id),
-`already_contained` (this node froze it and has not released it), `failed`
-(broker error; recorded, ingest goes on, health check `containment` turns
-`degraded`) and `skipped`: an identity the broker recorded as unverified
-(`unverified:` prefix) or `unknown` is never frozen, since anyone could claim
-that name.
+have done. Other outcomes: `contained` (with the broker's record id; every
+offence calls the broker again, since its freeze is idempotent and someone may
+have unfrozen the agent there) and `failed` (broker error or error status;
+recorded, ingest goes on, health check `containment` turns `degraded`). After a
+failed call the link backs off for 30 s: steps in that window record `failed`
+with `broker_backoff` instead of calling a broker that is down, so a broker
+outage does not stall ingest step after step. Each call times out after 3 s.
 
 The containment token is separate from the feed token on purpose: the feed
 needs only `auditor`, and the broker's freeze needs `operator`, a role that can
@@ -223,8 +236,10 @@ verdict is trusted to freeze an identity on its own.
 Release is a human's call: `POST /v1/release` (role `operator`)
 `{"agent_instance": "...", "reason": "..."}` unfreezes at the broker
 (`POST /v1/unfreeze`) and writes a `response` record naming the caller. It
-answers 409 with no containment link and 502 when the broker refuses or cannot
-be reached.
+only releases an agent this node froze (rebuilt from the ledger at start); a
+freeze someone placed at the broker is lifted there. It answers 409 for an
+agent this node did not contain or with no containment link, and 502 when the
+broker refuses or cannot be reached.
 
 ### The broker's check (`POST /v1/check`)
 

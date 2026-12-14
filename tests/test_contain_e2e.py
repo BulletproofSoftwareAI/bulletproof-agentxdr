@@ -144,7 +144,9 @@ def test_contained_agent_is_refused_at_the_broker_and_release_restores_it(tmp_pa
     freezes = broker_client.get("/v1/freezes", headers={"Authorization": "Bearer oncall-secret"}).json()
     assert agent.agent_class in str(freezes)
 
-    r = node.post("/v1/release", json={"agent_class": agent.agent_class, "reason": "cleared"},
+    op_token = h["operator"]["Authorization"][len("Bearer "):]
+    r = node.post("/v1/release", json={"agent_class": agent.agent_class,
+                                       "step_up": {"token": op_token, "reason": "cleared after review"}},
                   headers=h["operator"])
     assert r.status_code == 200, r.text
     assert decide(broker_client, agent)["decision"] == "allow"
@@ -202,7 +204,9 @@ def test_the_responder_token_cannot_lift_an_operators_freeze(tmp_path, monkeypat
                            headers={"Authorization": "Bearer oncall-secret"})
     assert r.status_code == 200
     # AgentXDR did not freeze it, so its release refuses before calling the broker...
-    assert node.post("/v1/release", json={"agent_class": agent.agent_class}, headers=h["operator"]).status_code == 409
+    op_token = h["operator"]["Authorization"][len("Bearer "):]
+    body = {"agent_class": agent.agent_class, "step_up": {"token": op_token, "reason": "lift the on-call freeze"}}
+    assert node.post("/v1/release", json=body, headers=h["operator"]).status_code == 409
     # ...and the broker would refuse the responder token anyway.
     r = broker_client.post("/v1/unfreeze", json={"agent_class": agent.agent_class},
                            headers={"Authorization": "Bearer op-secret"})

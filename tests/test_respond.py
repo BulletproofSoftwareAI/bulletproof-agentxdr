@@ -436,6 +436,11 @@ def node(tmp_path, monkeypatch, *, mode="enforce", contain_token="op", broker=Tr
     return TestClient(app), {r: {"Authorization": f"Bearer {t}"} for r, t in tokens.items()}, calls
 
 
+def step_up(headers, reason="cleared after review"):
+    """The release's step-up: the caller's own token re-entered, and a typed reason."""
+    return {"token": headers["Authorization"][len("Bearer "):], "reason": reason}
+
+
 def feed_step(client, record):
     """What the broker feed puller does with one record."""
     return client.app.state.plane.ingest(from_broker_record(record), inline=False)
@@ -555,7 +560,7 @@ def test_node_in_shadow_does_not_freeze(tmp_path, monkeypatch):
 
 def test_release_endpoint_is_operator_only_and_calls_unfreeze(tmp_path, monkeypatch):
     client, h, calls = node(tmp_path, monkeypatch)
-    body = {"agent_class": "research", "reason": "cleared"}
+    body = {"agent_class": "research", "step_up": step_up(h["operator"], "cleared it")}
     assert client.post("/v1/release", json=body, headers=h["operator"]).status_code == 409  # not contained here
     feed_step(client, broker_exfil())
     assert client.post("/v1/release", json=body, headers=h["auditor"]).status_code == 403
@@ -563,7 +568,7 @@ def test_release_endpoint_is_operator_only_and_calls_unfreeze(tmp_path, monkeypa
     assert client.post("/v1/release", json={**body, "extra": 1}, headers=h["operator"]).status_code == 422
     r = client.post("/v1/release", json=body, headers=h["operator"])
     assert r.status_code == 200 and r.json()["outcome"] == "released"
-    assert calls[-1] == ("/v1/unfreeze", {"agent_class": "research", "reason": "released by operator: cleared"})
+    assert calls[-1] == ("/v1/unfreeze", {"agent_class": "research", "reason": "released by operator: cleared it"})
 
 
 def test_a_restarted_node_still_knows_what_it_contained(tmp_path, monkeypatch):
@@ -571,13 +576,14 @@ def test_a_restarted_node_still_knows_what_it_contained(tmp_path, monkeypatch):
     feed_step(client, broker_exfil())
     client2, h2, calls2 = node(tmp_path, monkeypatch, tag="-2")  # same data dir
     assert client2.app.state.plane.responses.link.contained == {"research"}
-    r = client2.post("/v1/release", json={"agent_class": "research"}, headers=h2["operator"])
+    r = client2.post("/v1/release", json={"agent_class": "research", "step_up": step_up(h2["operator"])},
+                     headers=h2["operator"])
     assert r.status_code == 200 and calls2[-1][0] == "/v1/unfreeze"
 
 
 def test_release_without_a_link_is_409(tmp_path, monkeypatch):
     client, h, _ = node(tmp_path, monkeypatch, broker=False)
-    r = client.post("/v1/release", json={"agent_class": "a"}, headers=h["operator"])
+    r = client.post("/v1/release", json={"agent_class": "a", "step_up": step_up(h["operator"])}, headers=h["operator"])
     assert r.status_code == 409
 
 

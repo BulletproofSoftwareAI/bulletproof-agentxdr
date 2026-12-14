@@ -43,12 +43,36 @@ def test_console_never_uses_html_sinks():
         assert sink not in js, sink
 
 
-def test_console_calls_only_existing_read_endpoints(tmp_path):
+def _route_matches(called, route):
+    # A template literal is captured up to its first ${...}: "/v1/alerts/" for "/v1/alerts/{alert_id}/triage".
+    return called == route or ("{" in route and called.endswith("/") and route.startswith(called))
+
+
+def test_console_calls_only_existing_endpoints(tmp_path):
     js = (CONSOLE / "app.js").read_text()
     called = {p.split("?")[0] for p in re.findall(r"['`](/(?:v1|health)[^'`$]*)", js)}
     routes = {r.path for r in _client(tmp_path).app.routes}
-    assert called and called <= routes, called - routes
-    assert not any("ingest" in p for p in called)
+    assert called and all(any(_route_matches(c, r) for r in routes) for c in called), called - routes
+    assert not any("ingest" in p or "check" in p for p in called)
+
+
+def test_console_writes_only_session_triage_and_release():
+    js = _strip_comments((CONSOLE / "app.js").read_text())
+    posts = set(re.findall(r"api\('(/v1/[^']+)', 'POST'", js)) | set(re.findall(r"act\(['`](/v1/[^'`$]*)", js))
+    posts |= set(re.findall(r"KIT\.send\('POST', '(/v1/[^']+)'", js))
+    assert posts == {"/v1/console/signin", "/v1/console/signout", "/v1/alerts/", "/v1/alerts/triage", "/v1/release"}, posts
+
+
+def test_release_sends_step_up_and_never_keeps_the_token():
+    js = _strip_comments((CONSOLE / "app.js").read_text())
+    assert "act('/v1/release', { agent_class: agentClass, step_up: stepUp })" in js
+    # The re-entered token is read and cleared in the same breath, and on every way out of the dialog.
+    read = js.index("token: $('release-token').value")
+    assert js.index("$('release-token').value = '';", read) - read < 200
+    assert "$('release-dialog').addEventListener('close', clearStepUp)" in js
+    html = (CONSOLE / "index.html").read_text()
+    assert re.search(r'<input id="release-token" type="password" autocomplete="off"', html)
+    assert "<dialog id=\"release-dialog\"" in html and "<dialog id=\"triage-dialog\"" in html
 
 
 def _strip_comments(js):

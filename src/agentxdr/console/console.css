@@ -16,6 +16,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 .wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
 header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 18px; }
@@ -56,7 +57,7 @@ nav.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: 
 .toolbar .label { color: var(--muted); margin-right: 4px; }
 .chip { border-radius: 999px; padding: 3px 10px; font-size: 12px; }
 .chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); }
-.scroll { overflow-x: auto; }
+.scroll { overflow-x: auto; position: relative; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; font-variant-numeric: tabular-nums; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
@@ -93,3 +94,29 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .conf .bar { width: 60px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .conf .bar i { display: block; height: 100%; background: var(--accent); }
 .foot { color: var(--muted); font-size: 12px; margin-top: 14px; }
+
+/* Phase 1: triage, holds, responses, step-up */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.small { font-size: 12px; }
+.err { color: var(--high); }
+.gap { margin-top: 14px; }
+td.pick { width: 1%; }
+button.danger { background: var(--high); border-color: var(--high); color: #fff; }
+button.danger:disabled, button.primary:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
+#bulk-bar .err { margin-left: 6px; }
+.contained { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.contained p { margin: 0; }
+.crow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--ink); padding: 20px; width: min(480px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgba(15, 23, 42, 0.45); }
+dialog h2 { font-size: 1.05rem; margin: 0 0 6px; }
+dialog p { margin: 0 0 10px; }
+dialog label { display: block; color: var(--muted); margin: 8px 0 4px; }
+dialog input, dialog select, dialog textarea { width: 100%; font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+dialog textarea { resize: vertical; }
+dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+dialog .err { min-height: 1.2em; }
+@media (max-width: 520px) {
+  th, td { padding: 6px 8px; }
+  .wrap { padding: 14px 10px 40px; }
+}

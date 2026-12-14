@@ -113,18 +113,72 @@ compared in constant time. With no tokens file every protected endpoint answers
 | Role | Can |
 | --- | --- |
 | `ingest` | `POST /v1/ingest/router`, `POST /v1/ingest/otel` |
-| `auditor` | `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` |
-| `operator` | everything `auditor` can (response actions arrive in Phase 2) |
+| `auditor` | read: `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` and the reads below |
+| `analyst` | everything `auditor` can, plus alert triage (`POST /v1/alerts/{id}/triage`, `POST /v1/alerts/triage`) |
+| `operator` | everything `analyst` can, plus `POST /v1/release` (with step-up) |
 
-`auditor` and `operator` also read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/stats`, `GET /v1/catalog` and `GET /v1/ledger/export` (the ledger as JSON lines, each row as stored, so it verifies offline). Any role reads `GET /v1/whoami`.
+`auditor`, `analyst` and `operator` all read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/responses`, `GET /v1/playbooks`, `GET /v1/stats`, `GET /v1/catalog` and `GET /v1/ledger/export` (the ledger as JSON lines, each row as stored, so it verifies offline), and may sign in to the console. Any role reads `GET /v1/whoami`. `analyst` cannot release, change the mode, change playbooks or manage tokens (the node has no API for the last three: the mode and playbooks are configuration, tokens the CLI).
 
 ```bash
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
+agentxdr token create --name alice --role analyst                # a person who triages alerts
 ```
+
+### Step-up on destructive requests
+
+`POST /v1/release` needs a step-up in its body, checked on that request (the same
+contract as the authz broker's):
+
+```json
+{"agent_class": "research",
+ "step_up": {"token": "<your own token, re-entered>", "reason": "<why, 8 to 500 characters>"}}
+```
+
+The re-entered token must be the same token as the `Authorization` bearer (compared
+by its stored hash, in constant time): another valid token, even another operator's,
+is refused. The reason is stripped and must be 8 to 500 characters. Without
+`step_up` the answer is 403 `step-up required…`; a wrong token or a bad reason is
+403 `step-up refused…`. The reason and the caller's token name go on the signed
+`response` record (`actor`, `reason`, `step_up: true`) and into the broker unfreeze
+reason; the re-entered token is only hashed for the comparison, never stored,
+logged or echoed (a malformed body answers 422 naming only the field and the
+error, not the input). The top-level `reason` field of 0.4.5 is gone: a body that
+still sends it answers 403 `step-up required` without `step_up`, and 422 with it.
+
+A script or other non-console caller sends the same body, re-entering the token it
+already holds:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8701/v1/release \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"agent_class\": \"research\", \"step_up\": {\"token\": \"$OPERATOR_TOKEN\", \"reason\": \"cleared after review\"}}"
+```
+
+### Alert triage
+
+`POST /v1/alerts/{alert_id}/triage` (`analyst` or `operator`) takes
+`{"status": "new" | "acknowledged" | "false_positive" | "escalated", "note": "…"}`
+(note optional, at most 1000 characters; no other fields). It writes one signed
+`triage` record: `alert_id`, `status`, `note`, `actor` (the token's name), `roles`,
+`previous_status`. `alert_id` is the alert record's own id, which `GET /v1/alerts`
+now returns as `alert_id` (its `record_id` stays the step the alert is about). An id
+that is not an alert answers 404. Setting the status and note an alert already has
+is answered (`recorded: false`) and not recorded again.
+
+`POST /v1/alerts/triage` takes `{"alert_ids": [...], "status": …, "note": …}` with 1
+to 200 ids and writes one record per alert (a repeated id is triaged once). If any id
+is not an alert the answer is 404 and nothing is recorded.
+
+`GET /v1/alerts` gives each alert a `triage` object with its latest status (`new`
+when never triaged, plus `note`, `actor`, `ts` and `record_id` once triaged), and
+`?status=` returns only alerts in that status (the limit applies after the filter).
+The latest status is rebuilt from the ledger at start. `escalated` is a status only:
+there are no cases to link it to yet (Phase 2). Triage changes nothing an agent
+does. `GET /v1/stats` counts `triaged_<status>`.
 
 Restart `agentxdr serve` after adding a token. `/health`,
 `/.well-known/agentxdr-node.json` and the `/console` page itself stay public; the
-console asks for an auditor or operator token and keeps it in the page's memory
+console asks for an auditor, analyst or operator token and keeps it in the page's memory
 only, so reloading the page signs you out (an `ingest` token cannot sign in).
 
 Console sign-in (`POST /v1/console/signin`), sign-out (`POST /v1/console/signout`,
@@ -145,20 +199,43 @@ broker and the CLI send neither header and are not affected.
 
 ## Console
 
-`/console` is the read-only analyst view, built only on the read APIs above
-(`/v1/stats`, `/v1/alerts`, `/v1/feed`, `/v1/catalog`, `/v1/ledger/verify`):
+`/console` is built on the APIs above (`/health`, `/v1/stats`, `/v1/alerts`,
+`/v1/feed`, `/v1/catalog`, `/v1/ledger/verify`, `/v1/holds`, `/v1/verdicts`,
+`/v1/responses`, `/v1/playbooks`). What it shows follows the roles the node
+returns at sign-in: an auditor sees a read-only view, an analyst also gets the
+triage controls, an operator also gets Release. Controls a role cannot use are
+hidden or disabled; the node checks every request regardless.
 
 - **Status tiles**: alerts by severity, sessions with detections, judge health
   (judged / unavailable / unparseable, model), webhook delivery, graph backend,
   and whether the ledger chain verifies.
-- **Alerts**: filter by severity; select one to open its session.
+- **Alerts**: each alert's triage status; filter by severity and by triage
+  status (on the alerts loaded, the newest 200); select a row to open its session.
+  Analysts and operators get a Triage button per alert (status and an optional
+  note) and checkboxes with "Acknowledge selected" (and "Set status…") for up to
+  200 alerts at once.
 - **Sessions**: agent-events grouped by trace, each step with origin,
   consequence, sink and data sensitivity, and its detections (signal, tier,
   severity, judge confidence, framework mapping). Sessions come from the last
   500 ledger records.
+- **Holds**: each held (enforce) or would-hold (shadow) step with its reasons,
+  and the broker verdict linked to it, if a person has given one (`GET /v1/holds`
+  now returns each hold's own record id as `hold_id`, the `hold_record_id` a
+  verdict names).
+- **Responses**: the classes this node has contained or still owes a freeze for,
+  then every response record (playbook steps and outcomes, releases with who and
+  why). An operator's Release opens a step-up dialog that asks for the token again
+  and a reason, sends them in that one request, and clears the token field at once,
+  also when the node refuses or the dialog is cancelled; the token is never kept.
+- **Playbooks**: the loaded playbooks (read-only), their version and whether the
+  containment link is configured.
 - **Catalog**: the loaded detection catalog and its version.
+- **Health**: the `/health` document: overall status, mode, version and each
+  check (ledger, judge, broker feed, event-router feed, containment link, alert
+  webhook) with its detail.
 
-It refreshes every 15 seconds while visible and never writes. The page is
+It refreshes every 15 seconds while visible. Its only writes are sign-in,
+sign-out, triage and release, each a signed record. The page is
 served with a strict Content-Security-Policy (`script-src 'self'`, no inline
 script or style, `connect-src 'self'`, `frame-ancestors 'none'`), and renders
 every ledger value as text, never as HTML.
@@ -210,7 +287,9 @@ Each inline step with a reason gets a signed `hold` ledger record
 Each detection runs the playbooks that answer it
 (`src/agentxdr/respond/playbooks.yaml`, versioned content; `GET /v1/playbooks`).
 Every fired playbook writes one signed `response` record (`GET /v1/responses`),
-including one that did not act, with each step's outcome. A step pulled from a
+including one that did not act, with each step's outcome. `GET /v1/responses`
+also answers `contained` (the classes this node froze and has not released),
+`owed` (freezes still to be made after a broker failure) and `containment_link`. A step pulled from a
 feed runs them too: containment after the fact is still containment.
 
 | Action | What it does |
@@ -285,10 +364,11 @@ alert-only until the delegation graph keeps verified edges apart from asserted
 ones; `runaway_loop` and `goal_drift` (PRD: "freeze session") until a loop
 threshold or a judge verdict is trusted to freeze an identity on its own.
 
-Release is a human's call: `POST /v1/release` (role `operator`)
-`{"agent_class": "...", "reason": "..."}` unfreezes at the broker
+Release is a human's call: `POST /v1/release` (role `operator`, with step-up:
+see [Step-up on destructive requests](#step-up-on-destructive-requests))
+`{"agent_class": "...", "step_up": {"token": "...", "reason": "..."}}` unfreezes at the broker
 (`POST /v1/unfreeze`), or cancels a freeze still owed, and writes a `response`
-record naming the caller (outcome `released` or `cancelled`). It only acts on
+record naming the caller and the step-up reason (outcome `released` or `cancelled`). It only acts on
 a class this node froze or owes (rebuilt from the ledger at start); a freeze
 someone placed at the broker is lifted there. It answers 409 for a class this
 node did not freeze or with no containment link, and 502 when the broker
@@ -340,7 +420,7 @@ holds, such as a policy escalation). The link is the earliest check for that
 decision id, which is the broker's own: any `ingest` token can post a later
 check naming the same id, so later ones are only counted (`check_candidates`
 above 1 is worth a look), and each `check` record names the token that made it
-(`caller`). `GET /v1/verdicts` (auditor or operator)
+(`caller`). `GET /v1/verdicts` (auditor, analyst or operator)
 lists them. A hold with no `verdict` record is still waiting, or was never
 decided. Each broker record is recorded once, also after a crash makes the feed
 re-read a page, within one node process (run one process per data directory). A

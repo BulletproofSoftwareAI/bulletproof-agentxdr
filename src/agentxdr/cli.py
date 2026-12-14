@@ -91,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     p_create = token_sub.add_parser("create", help="mint a token")
     p_create.add_argument("--name", required=True)
     p_create.add_argument("--role", action="append", required=True, choices=sorted(ROLES),
-                          help="repeat for several roles")
+                          help="repeat for several roles: ingest (collectors), auditor (read), "
+                               "analyst (read + alert triage), operator (read, triage, release)")
 
     p_serve = sub.add_parser("serve", help="run the HTTP node")
     p_serve.add_argument("--host", default="127.0.0.1")

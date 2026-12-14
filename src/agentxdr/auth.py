@@ -12,7 +12,8 @@ Roles
 -----
 ``ingest``    POST /v1/ingest/* (the runtime wrapper / collector feed)
 ``auditor``   read the feed and records, verify the ledger
-``operator``  everything ``auditor`` can do (response actions land in Phase 2)
+``analyst``   everything ``auditor`` can do, plus alert triage (no release, mode, playbooks or tokens)
+``operator``  everything ``analyst`` can do, plus release (with step-up)
 
 Fail-closed: with no tokens file, no token authenticates, so every protected
 endpoint answers 401. ``agentxdr init node`` writes the file; ``agentxdr token
@@ -31,7 +32,7 @@ from typing import Optional
 
 import yaml
 
-ROLES = frozenset({"ingest", "auditor", "operator"})
+ROLES = frozenset({"ingest", "auditor", "analyst", "operator"})
 
 
 class AuthConfigError(ValueError):
@@ -115,3 +116,45 @@ def add_token(path: str | os.PathLike, name: str, roles: list[str]) -> str:
     tmp.chmod(0o600)
     tmp.replace(p)
     return token
+
+
+#: A step-up reason, after stripping, is this many characters (inclusive).
+STEP_UP_REASON_MIN = 8
+STEP_UP_REASON_MAX = 500
+STEP_UP_REQUIRED = "step-up required"
+STEP_UP_REFUSED = "step-up refused"
+
+
+class StepUpError(Exception):
+    """A destructive request without a valid step-up. ``str()`` starts with
+    ``step-up required`` (none sent) or ``step-up refused`` (wrong token, bad reason)."""
+
+
+def check_step_up(caller: TokenEntry, step_up: object) -> str:
+    """Check a destructive request's ``step_up`` and return its stripped reason.
+
+    The shared contract with the authz broker: the body carries
+    ``"step_up": {"token": "<the caller's own token, re-entered>", "reason": "<typed reason>"}``.
+    The re-entered token must hash to the SAME token entry the Authorization bearer
+    authenticated as (compared by stored hash, in constant time): another valid token
+    is refused. The reason, stripped, is 8 to 500 characters. The token is only hashed
+    here; it is never stored, logged or returned. Raises :class:`StepUpError`.
+    """
+    if step_up is None:
+        raise StepUpError(f"{STEP_UP_REQUIRED}: re-enter your token and a reason (step_up.token, step_up.reason)")
+    if not isinstance(step_up, dict) or set(step_up) != {"token", "reason"}:
+        raise StepUpError(f"{STEP_UP_REFUSED}: step_up is {{token, reason}}")
+    token, reason = step_up["token"], step_up["reason"]
+    if not isinstance(token, str) or not isinstance(reason, str):
+        raise StepUpError(f"{STEP_UP_REFUSED}: step_up.token and step_up.reason are strings")
+    ok = bool(token) and len(token) <= 512
+    digest = hashlib.sha256(token.encode("utf-8", "surrogatepass")).digest() if ok else b"\0" * 32
+    # Always compared, so a malformed token takes the same path as a wrong one.
+    same = hmac.compare_digest(digest, caller.sha256)
+    if not (ok and same):
+        raise StepUpError(f"{STEP_UP_REFUSED}: the re-entered token is not the one this request is signed in with")
+    reason = reason.strip()
+    if not STEP_UP_REASON_MIN <= len(reason) <= STEP_UP_REASON_MAX:
+        raise StepUpError(f"{STEP_UP_REFUSED}: the reason must be {STEP_UP_REASON_MIN} to "
+                          f"{STEP_UP_REASON_MAX} characters")
+    return reason

@@ -303,8 +303,11 @@ class PlaybookRunner:
                     break
         return out
 
-    def release(self, agent_class: str, *, actor: str, reason: str) -> dict[str, Any]:
-        """Unfreeze at the broker, or cancel an owed freeze, on a human's call; recorded. Raises when it cannot."""
+    def release(self, agent_class: str, *, actor: str, reason: str, step_up: bool = False) -> dict[str, Any]:
+        """Unfreeze at the broker, or cancel an owed freeze, on a human's call; recorded. Raises when it cannot.
+
+        ``step_up`` marks, on the record, that the caller re-entered their token and typed
+        ``reason`` for this request (the HTTP route always checks it first)."""
         if not self.link.configured:
             raise LookupError("containment link not configured")
         with self._lock:
@@ -330,7 +333,8 @@ class PlaybookRunner:
                 self._counters["released"] += 1
                 outcome, rid = "released", broker_record_id(result)
             rec = self._append("response", {"agent_id": None, "playbook": None, "actor": actor,
-                                            "reason": reason[:500], "playbooks_version": self.playbooks.version,
+                                            "reason": reason[:500], **({"step_up": True} if step_up else {}),
+                                            "playbooks_version": self.playbooks.version,
                                             "steps": [{"action": "release", "target": {"agent_class": agent_class},
                                                        "outcome": outcome, "broker_record_id": rid}]})
         return {"response_id": rec["record_id"], "agent_class": agent_class, "outcome": outcome,

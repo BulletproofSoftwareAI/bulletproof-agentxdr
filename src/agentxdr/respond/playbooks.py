@@ -48,7 +48,7 @@ import yaml
 
 from ..detect.catalog import Catalog
 from ..normalizer.schema import UNVERIFIED_PREFIX
-from .actions import Responder
+from .actions import Responder, broker_refusal
 
 DEFAULT_PATH = Path(__file__).with_name("playbooks.yaml")
 # Actions this version can run, in order of force. An action outside this set
@@ -151,6 +151,9 @@ class Link:
 
     responder: Optional[Responder] = None
     last_ok: Optional[bool] = None  # outcome of the last broker call (None: none yet)
+    # A fixed message when the last broker call failed because the broker refused it
+    # (403, see actions.broker_refusal); None otherwise. Shown in health.
+    last_refusal: Optional[str] = None
     # Classes this node froze and has not released, rebuilt from the ledger at
     # start. Only these can be released here; it never short-cuts a freeze (the
     # broker's freeze is idempotent, and someone may have unfrozen it there).
@@ -257,11 +260,14 @@ class PlaybookRunner:
                 raise RuntimeError("responder did not call the broker")
         except Exception as exc:  # noqa: BLE001 - a failed freeze is recorded, never raised into ingest
             self.link.last_ok = False
+            self.link.last_refusal = broker_refusal(exc)
             self.link.failed_at = self._clock()
             self._owe(agent_class, playbook, reason)
             self._counters["contain_failed"] += 1
-            return {"outcome": "failed", "error": type(exc).__name__, "pending": agent_class in self.link.pending}
+            return {"outcome": "failed", "error": type(exc).__name__, "pending": agent_class in self.link.pending,
+                    **({"refused": self.link.last_refusal} if self.link.last_refusal else {})}
         self.link.last_ok = True
+        self.link.last_refusal = None
         self.link.failed_at = None
         self.link.pending.pop(agent_class, None)
         self.link.contained.add(agent_class)
@@ -323,11 +329,13 @@ class PlaybookRunner:
             else:
                 try:
                     result = self.link.responder.release(agent_class, f"released by {actor}: {reason}")
-                except Exception:
+                except Exception as exc:
                     self.link.last_ok = False
+                    self.link.last_refusal = broker_refusal(exc)
                     self._counters["release_failed"] += 1
                     raise
                 self.link.last_ok = True
+                self.link.last_refusal = None
                 self.link.contained.discard(agent_class)
                 self.link.pending.pop(agent_class, None)
                 self._counters["released"] += 1

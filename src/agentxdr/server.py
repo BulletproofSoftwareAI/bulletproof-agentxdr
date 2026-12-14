@@ -17,6 +17,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/alerts          reader              recent alerts with their triage status (?status= filters)
   POST /v1/alerts/{id}/triage  analyst | operator  set one alert's triage status (signed triage record)
   POST /v1/alerts/triage   analyst | operator  one status on up to 200 alerts (a record per alert)
+                           (both triage routes: at most Config.triage_per_minute alerts per token, else 429)
   GET  /v1/holds           reader              steps held (enforce) or that would be held (shadow)
   GET  /v1/verdicts        reader              people's approve/reject of held steps, read from the broker feed
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
@@ -37,6 +38,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -44,6 +46,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -61,7 +64,7 @@ from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
-from .respond.actions import Responder
+from .respond.actions import Responder, broker_refusal
 from .respond.hold import decide
 from .respond.playbooks import Link, PlaybookRunner, Playbooks
 
@@ -86,6 +89,8 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CONSOLE_RECORD_COALESCE_S = 60.0
 #: One ledger export per token per this many seconds (each export is recorded).
 EXPORT_MIN_INTERVAL_S = 10.0
+#: The window of the per-token triage limit (Config.triage_per_minute).
+TRIAGE_WINDOW_S = 60.0
 EXPORT_PAGE = 1000
 
 
@@ -359,7 +364,8 @@ class Plane:
         The ledger is required (down if it cannot be read). The judge, each
         feed and the alert webhook are optional: "off" when not configured,
         "degraded" with the reason when configured and failing, never "down".
-        Details carry counts and error class names only, never URLs or content.
+        Details carry counts, error class names and fixed messages
+        (a broker refusal) only, never URLs or content.
         """
         checks: list[dict[str, str]] = []
         try:
@@ -390,7 +396,8 @@ class Plane:
             checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
         elif link.last_ok is False:
             checks.append({"name": "containment", "status": "degraded",
-                           "detail": "last broker freeze or unfreeze failed"})
+                           "detail": "last broker freeze or unfreeze failed"
+                                     + (f": {link.last_refusal}" if link.last_refusal else "")})
         else:
             checks.append({"name": "containment", "status": "ok",
                            "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
@@ -496,6 +503,36 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     console_last: dict[tuple[str, str], tuple[float, str]] = {}
     console_last_lock = threading.Lock()
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default 422 echoes the offending input (and ctx) back; a body may carry a
+        # token, so only each error's location, type and message are answered. Same as the broker's.
+        errors = [{"loc": [str(p) for p in e.get("loc", ())][:8], "type": e.get("type"),
+                   "msg": str(e.get("msg", ""))[:200]}
+                  for e in exc.errors()[:20]]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    # Triage records charged to each token in the last TRIAGE_WINDOW_S: (monotonic time, alerts).
+    triage_spent: dict[str, deque[tuple[float, int]]] = {}
+    triage_spent_lock = threading.Lock()
+
+    def charge_triage(name: str, n: int) -> None:
+        """Charge ``n`` alerts to a token's triage budget, or 429 (nothing charged, nothing written)."""
+        limit = config.triage_per_minute
+        if limit <= 0:
+            return
+        now = time.monotonic()
+        with triage_spent_lock:
+            spent = triage_spent.setdefault(name, deque())
+            while spent and now - spent[0][0] >= TRIAGE_WINDOW_S:
+                spent.popleft()
+            used = sum(k for _, k in spent)
+            if used + n > limit:
+                raise HTTPException(429, f"at most {limit} alerts triaged per token per minute "
+                                         f"({used} in the last minute); nothing was recorded",
+                                    headers={"Retry-After": str(int(TRIAGE_WINDOW_S))})
+            spent.append((now, n))
+
     @app.middleware("http")
     async def refuse_cross_site_writes(request: Request, call_next):
         why = cross_site_refusal(request.method, request.headers, config.console_origins)
@@ -564,6 +601,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     def triage_answer(ids: list[str], b: TriageBody, caller: TokenEntry) -> dict[str, Any]:
         note = b.note.strip() if b.note else None
+        # Each distinct alert named counts against the token's budget, recorded or not.
+        charge_triage(caller.name, len(set(ids)))
         try:
             return {"triaged": plane.triage(ids, b.status, note or None, caller)}
         except KeyError as err:
@@ -632,7 +671,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             raise HTTPException(409, "containment link not configured "
                                      "(AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN)") from None
         except httpx.HTTPStatusError as err:
-            raise HTTPException(502, f"broker refused the unfreeze ({err.response.status_code})") from None
+            refusal = broker_refusal(err)
+            raise HTTPException(502, f"unfreeze failed: {refusal}" if refusal
+                                else f"broker refused the unfreeze ({err.response.status_code})") from None
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
 

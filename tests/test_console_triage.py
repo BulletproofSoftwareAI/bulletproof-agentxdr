@@ -360,3 +360,60 @@ def test_holds_carry_their_own_id_for_verdict_links(node):
     (h,) = c.get("/v1/holds", headers=H(t["analyst"])).json()["holds"]
     rec = c.get(f"/v1/records/{h['hold_id']}", headers=H(t["auditor"])).json()
     assert rec["kind"] == "hold"
+
+
+# --- 422 answers never echo the body ------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/v1/release", "/v1/alerts/triage", "/v1/alerts/rec_x/triage"])
+@pytest.mark.parametrize("body", [["SECRET-TOKEN-VALUE"], "SECRET-TOKEN-VALUE", 7])
+def test_a_non_object_body_is_422_without_echoing_it(node, path, body):
+    c, t = node
+    r = c.post(path, json=body, headers=H(t["operator"]))
+    assert r.status_code == 422, r.text
+    assert "SECRET" not in r.text and '"input"' not in r.text and '"ctx"' not in r.text
+    assert all(set(e) == {"loc", "type", "msg"} for e in r.json()["detail"])
+
+
+def test_a_model_body_route_does_not_echo_its_input_either(node):
+    c, t = node
+    r = c.post("/v1/console/signout", json={"cause": "SECRET-TOKEN-VALUE"}, headers=H(t["auditor"]))
+    assert r.status_code == 422 and "SECRET" not in r.text
+
+
+# --- per-token triage limit -----------------------------------------------------------
+
+
+def test_the_default_triage_limit_admits_normal_console_use():
+    from agentxdr.config import DEFAULT_TRIAGE_PER_MINUTE
+    # A full bulk acknowledge (200) and a full bulk re-status of the same alerts in one minute.
+    assert DEFAULT_TRIAGE_PER_MINUTE >= 2 * TRIAGE_BULK_MAX
+    assert Config(data_dir=None, mode="shadow", broker_url=None, broker_token=None).triage_per_minute \
+        == DEFAULT_TRIAGE_PER_MINUTE
+
+
+def test_triage_is_limited_per_token_and_a_refused_request_writes_nothing(tmp_path, monkeypatch):
+    import time as _time
+
+    monkeypatch.setenv("AGENTXDR_MODE", "enforce")
+    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url=None, broker_token=None, triage_per_minute=3)
+    toks = {r: add_token(cfg.tokens_path, r, [r]) for r in ROLES_UNDER_TEST}
+    c = TestClient(build_app(cfg))
+    a1, a2, a3 = make_alerts(c, toks, 3)
+    ok = c.post("/v1/alerts/triage", json={"alert_ids": [a1, a2, a1], "status": "acknowledged"},
+                headers=H(toks["analyst"]))
+    assert ok.status_code == 200  # two distinct alerts: 2 of 3
+    over = c.post("/v1/alerts/triage", json={"alert_ids": [a2, a3], "status": "escalated"},
+                  headers=H(toks["analyst"]))
+    assert over.status_code == 429 and over.headers["retry-after"] == "60"
+    assert len(payloads(c, toks["auditor"], "triage")) == 2  # nothing written for the refused request
+    # The refused request was not charged: one more alert still fits.
+    assert c.post(f"/v1/alerts/{a3}/triage", json={"status": "escalated"}, headers=H(toks["analyst"])).status_code == 200
+    # Each alert counts, recorded or not: a repeat that writes nothing is still refused at the limit.
+    assert c.post(f"/v1/alerts/{a3}/triage", json={"status": "escalated"}, headers=H(toks["analyst"])).status_code == 429
+    # Another token has its own budget.
+    assert c.post(f"/v1/alerts/{a1}/triage", json={"status": "new"}, headers=H(toks["operator"])).status_code == 200
+    # A minute later the analyst's budget is back.
+    real = _time.monotonic
+    monkeypatch.setattr(_time, "monotonic", lambda: real() + 61)
+    assert c.post(f"/v1/alerts/{a2}/triage", json={"status": "new"}, headers=H(toks["analyst"])).status_code == 200

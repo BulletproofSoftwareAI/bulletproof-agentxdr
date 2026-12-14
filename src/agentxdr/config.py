@@ -8,8 +8,11 @@ AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
 AGENTXDR_MODE       shadow | enforce (default shadow)
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
-AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment (operator role at the
-                    broker: /v1/freeze, /v1/unfreeze). Unset = alert-only; with it,
+AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
+                    (/v1/freeze, /v1/unfreeze): responder role only (brokers after
+                    0.3.1). On brokers after 0.4.0 an operator token still freezes
+                    but its unfreeze needs a step-up AgentXDR cannot send, so release
+                    fails; operator on 0.3.1 and older. Unset = alert-only; with it,
                     the broker URL and enforce mode, playbooks can freeze an agent
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
@@ -38,6 +41,8 @@ from urllib.parse import urlsplit
 
 #: Console idle sign-out default, in seconds.
 DEFAULT_CONSOLE_IDLE_S = 15 * 60
+#: Alerts one token may triage per minute (a bulk request counts each alert it names).
+DEFAULT_TRIAGE_PER_MINUTE = 400
 
 
 def parse_idle_minutes(value: str | None) -> int:
@@ -115,6 +120,9 @@ class Config:
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
     export_min_interval_s: float = 10.0
+    # Alerts one token may triage per minute (each alert in a bulk request counts; 0 = no
+    # limit). 400 is two full console bulk actions (200 each) a minute; no env var.
+    triage_per_minute: int = DEFAULT_TRIAGE_PER_MINUTE
 
     @property
     def feeds_path(self) -> Path:

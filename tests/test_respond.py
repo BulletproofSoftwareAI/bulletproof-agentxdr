@@ -420,14 +420,17 @@ def node(tmp_path, monkeypatch, *, mode="enforce", contain_token="op", broker=Tr
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     calls = []
     answer = [status]  # tests may change the broker's answer mid-test
+    detail = [None]  # and the "detail" it sends with it
 
     def handler(request):
         if request.url.path == "/v1/feed":
             return httpx.Response(200, json={"records": []})
         calls.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(answer[0], json={"decision_id": f"rec_broker_{len(calls)}"})
+        return httpx.Response(answer[0], json={"decision_id": f"rec_broker_{len(calls)}",
+                                               **({"detail": detail[0]} if detail[0] else {})})
 
     node.answer = answer
+    node.detail = detail
 
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url="http://broker" if broker else None,
                  broker_token=None, broker_contain_token=contain_token)
@@ -579,6 +582,57 @@ def test_a_restarted_node_still_knows_what_it_contained(tmp_path, monkeypatch):
     r = client2.post("/v1/release", json={"agent_class": "research", "step_up": step_up(h2["operator"])},
                      headers=h2["operator"])
     assert r.status_code == 200 and calls2[-1][0] == "/v1/unfreeze"
+
+
+STEP_UP_DETAIL = "step-up required: re-enter your own token and type a reason (step_up.token, step_up.reason)"
+
+
+def test_a_broker_step_up_refusal_of_release_says_the_contain_token_must_be_responder_only(tmp_path, monkeypatch):
+    # Brokers after 0.4.0 require step-up to unfreeze from any token holding operator;
+    # AgentXDR cannot send one, so an operator contain token can freeze but not release.
+    client, h, calls = node(tmp_path, monkeypatch)
+    feed_step(client, broker_exfil())
+    node.answer[0], node.detail[0] = 403, STEP_UP_DETAIL
+    r = client.post("/v1/release", json={"agent_class": "research", "step_up": step_up(h["operator"])},
+                    headers=h["operator"])
+    assert r.status_code == 502 and calls[-1][0] == "/v1/unfreeze"
+    detail = r.json()["detail"]
+    assert "step-up required" in detail and "responder-only" in detail and "role responder" in detail
+    assert STEP_UP_DETAIL not in detail  # a fixed message, not the broker's text
+    plane = client.app.state.plane
+    assert plane.responses.link.contained == {"research"}  # still frozen, and still releasable here
+    health = {c["name"]: c for c in client.get("/health").json()["checks"]}
+    assert health["containment"]["status"] == "degraded"
+    assert "responder-only" in health["containment"]["detail"]
+    # Re-minted as responder-only, the release goes through and health recovers.
+    node.answer[0], node.detail[0] = 200, None
+    r = client.post("/v1/release", json={"agent_class": "research", "step_up": step_up(h["operator"])},
+                    headers=h["operator"])
+    assert r.status_code == 200
+    health = {c["name"]: c for c in client.get("/health").json()["checks"]}
+    assert health["containment"]["status"] == "ok"
+
+
+def test_a_broker_403_on_freeze_is_named_on_the_record_and_in_health(tmp_path, monkeypatch):
+    client, h, _ = node(tmp_path, monkeypatch, status=403)
+    node.detail[0] = "token lacks the required role"
+    feed_step(client, broker_exfil())
+    resp = client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
+    step = next(x for x in resp if x["playbook"] == "contain-exfiltration")["steps"][1]
+    assert step["outcome"] == "failed" and step["error"] == "HTTPStatusError"
+    assert step["refused"] == "broker refused (403): the contain token lacks the role for this call"
+    health = {c["name"]: c for c in client.get("/health").json()["checks"]}
+    assert health["containment"]["detail"] == ("last broker freeze or unfreeze failed: " + step["refused"])
+
+
+def test_a_non_403_broker_failure_names_no_refusal(tmp_path, monkeypatch):
+    client, h, _ = node(tmp_path, monkeypatch, status=503)
+    feed_step(client, broker_exfil())
+    resp = client.get("/v1/responses", headers=h["auditor"]).json()["responses"]
+    step = next(x for x in resp if x["playbook"] == "contain-exfiltration")["steps"][1]
+    assert "refused" not in step
+    health = {c["name"]: c for c in client.get("/health").json()["checks"]}
+    assert health["containment"]["detail"] == "last broker freeze or unfreeze failed"
 
 
 def test_release_without_a_link_is_409(tmp_path, monkeypatch):

@@ -44,7 +44,7 @@ Environment:
 | `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
-| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `responder` role (brokers after 0.3.1; `operator` on 0.3.1 and older), used only for `/v1/freeze` and `/v1/unfreeze` of an agent class (see [Response playbooks](#response-playbooks)) |
+| `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `responder` role only (brokers after 0.3.1), used only for `/v1/freeze` and `/v1/unfreeze` of an agent class. Responder-only is required for release on brokers after 0.4.0: an `operator` token there still freezes, but the broker refuses its unfreeze (step-up required). `operator` works for both only on brokers 0.4.0 and older, and is the only choice on 0.3.1 and older (see [Response playbooks](#response-playbooks)) |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
@@ -141,8 +141,8 @@ is refused. The reason is stripped and must be 8 to 500 characters. Without
 403 `step-up refused…`. The reason and the caller's token name go on the signed
 `response` record (`actor`, `reason`, `step_up: true`) and into the broker unfreeze
 reason; the re-entered token is only hashed for the comparison, never stored,
-logged or echoed (a malformed body answers 422 naming only the field and the
-error, not the input). The top-level `reason` field of 0.4.5 is gone: a body that
+logged or echoed (a malformed body, on this or any route, answers 422 with each
+error's location, type and message only, never the input). The top-level `reason` field of 0.4.5 is gone: a body that
 still sends it answers 403 `step-up required` without `step_up`, and 422 with it.
 
 A script or other non-console caller sends the same body, re-entering the token it
@@ -168,6 +168,15 @@ is answered (`recorded: false`) and not recorded again.
 `POST /v1/alerts/triage` takes `{"alert_ids": [...], "status": …, "note": …}` with 1
 to 200 ids and writes one record per alert (a repeated id is triaged once). If any id
 is not an alert the answer is 404 and nothing is recorded.
+
+Each token may triage at most 400 alerts per minute (a sliding 60-second window):
+every distinct alert a request names counts, recorded or not, and a request that
+would go over answers 429 (`Retry-After: 60`), records nothing and is not counted.
+400 is two full 200-alert bulk actions a minute, so normal console use (a bulk
+acknowledge of every shown alert, then a bulk status change) fits, while one
+analyst token cannot write more than 400 triage records a minute. The limit is
+`Config.triage_per_minute` (`0` turns it off); it has no environment variable. A
+404 for an unknown id is counted, since its ids were checked.
 
 `GET /v1/alerts` gives each alert a `triage` object with its latest status (`new`
 when never triaged, plus `note`, `actor`, `ts` and `record_id` once triaged), and
@@ -335,7 +344,12 @@ node is alert-only and its records show what enforce mode with a broker would
 have done. Other outcomes: `contained` (with the broker's record id; every
 offence calls the broker again, since its freeze is idempotent and someone may
 have unfrozen the class there) and `failed` (broker error or error status;
-recorded, ingest goes on, health check `containment` turns `degraded`).
+recorded, ingest goes on, health check `containment` turns `degraded`). When the
+broker answered 403, the record also carries `refused` and the health detail
+names it: `broker refused (403 step-up required): the contain token must be a
+responder-only token; re-mint it at the broker with role responder`, or `broker
+refused (403): the contain token lacks the role for this call`. The broker's own
+text is never copied.
 
 The freeze call runs inside ingest, so a broker that does not answer stalls
 ingest for up to its 3 s timeout; after a failure the link backs off for 30 s,
@@ -358,6 +372,18 @@ freeze an operator placed at the broker stays until an operator lifts it there.
 On broker 0.3.1 and older there is no such role, and the token must carry the
 whole `operator` role, which can also reload policy.
 
+**Brokers after 0.4.0 need a responder-only contain token.** They require step-up
+on `/v1/unfreeze` from any token that holds `operator` (only responder-only tokens
+are exempt), and AgentXDR cannot send a step-up to the broker. With an `operator`
+contain token, freezes still work but every release fails: `POST /v1/release`
+answers 502 `unfreeze failed: broker refused (403 step-up required): the contain
+token must be a responder-only token; re-mint it at the broker with role
+responder`, the class stays frozen (and stays in `contained`), and health check
+`containment` turns `degraded` with the same message. Re-mint the token with
+`--roles responder` only, set `AGENTXDR_BROKER_CONTAIN_TOKEN`, restart, and
+release again. An `operator` contain token works for both freeze and release only
+on brokers 0.4.0 and older.
+
 Defaults in version 1: `exfiltration` alerts and contains; every other
 detection alerts only. `multi_agent_cascade` (PRD: "contain identity") stays
 alert-only until the delegation graph keeps verified edges apart from asserted
@@ -372,7 +398,8 @@ record naming the caller and the step-up reason (outcome `released` or `cancelle
 a class this node froze or owes (rebuilt from the ledger at start); a freeze
 someone placed at the broker is lifted there. It answers 409 for a class this
 node did not freeze or with no containment link, and 502 when the broker
-refuses or cannot be reached. The broker keeps one frozen flag per class, not a
+refuses or cannot be reached (a 403 is named, as above). A failed release
+writes no record. The broker keeps one frozen flag per class, not a
 count: if someone also froze the class at the broker after this node did, this
 release lifts that freeze too.
 

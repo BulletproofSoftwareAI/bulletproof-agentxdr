@@ -43,7 +43,7 @@ def H(tok):
 
 
 def console_records(client, tok):
-    events = client.get("/v1/feed?limit=1000", headers=H(tok)).json()["events"]
+    events = client.get("/v1/feed?limit=1000&include_console=true", headers=H(tok)).json()["events"]
     return [json.loads(e["body"])["payload"] for e in events if e["kind"] == "console"]
 
 
@@ -78,7 +78,7 @@ def test_whoami_any_role(node):
     assert c.get("/v1/whoami").status_code == 401
 
 
-@pytest.mark.parametrize("cause", ["user", "idle"])
+@pytest.mark.parametrize("cause", ["user", "idle", "unload", "error"])
 def test_signout_records_its_cause(node, cause):
     c, t = node
     r = c.post("/v1/console/signout", json={"cause": cause}, headers=H(t["operator"]))
@@ -190,3 +190,76 @@ def test_cross_site_reads_pass(node):
 def test_cross_site_refusal_rules(headers, refused):
     hdrs = {"host": "h:1", **headers}
     assert (cross_site_refusal("POST", hdrs, frozenset()) is not None) is refused
+
+
+# --- review fixes: normalizing, flooding, feed, paging ---------------------------------------
+
+
+@pytest.mark.parametrize("host,origin,refused", [
+    ("h", "http://H", False),                 # case
+    ("h", "http://h:80", False),              # default port, http
+    ("h:443", "https://h", False),            # default port, https
+    ("[::1]:8701", "http://[::1]:8701", False),
+    ("h:8701", "http://h:8702", True),        # a different port is a different origin
+    ("h", "https://h:80", True),              # :80 is not https's default
+])
+def test_origin_matching_is_normalized(host, origin, refused):
+    assert (cross_site_refusal("POST", {"host": host, "origin": origin}, frozenset()) is not None) is refused
+
+
+def test_configured_origins_are_normalized(tmp_path):
+    assert parse_origins("HTTPS://Dash.Example:443") == frozenset({"https://dash.example"})
+    c, t = _node(tmp_path, console_origins=parse_origins("https://dash.example:443"))
+    hdr = {**H(t["auditor"]), "Origin": "https://DASH.example", "Sec-Fetch-Site": "same-site"}
+    assert c.post("/v1/console/signin", headers=hdr).status_code == 200
+
+
+def test_repeated_signin_and_signout_are_recorded_once(node):
+    # A read-only token must not be able to flood the signed ledger.
+    c, t = node
+    for _ in range(5):
+        assert c.post("/v1/console/signin", headers=H(t["auditor"])).status_code == 200
+    first = c.post("/v1/console/signout", json={"cause": "user"}, headers=H(t["auditor"])).json()["recorded"]
+    for _ in range(5):
+        assert c.post("/v1/console/signout", json={"cause": "unload"}, headers=H(t["auditor"])).json()["recorded"] == first
+    assert [r["event"] for r in console_records(c, t["auditor"])] == ["signin", "signout"]
+    # Another token is recorded on its own.
+    c.post("/v1/console/signin", headers=H(t["operator"]))
+    assert [r["actor"] for r in console_records(c, t["auditor"])] == ["audit", "audit", "ops"]
+
+
+def test_exports_are_spaced_per_token(node):
+    c, t = node
+    assert c.get("/v1/ledger/export", headers=H(t["auditor"])).status_code == 200
+    assert c.get("/v1/ledger/export", headers=H(t["auditor"])).status_code == 429
+    assert c.get("/v1/ledger/export", headers=H(t["operator"])).status_code == 200
+    assert [r["event"] for r in console_records(c, t["auditor"])] == ["export", "export"]
+
+
+def test_export_spacing_can_be_turned_off(tmp_path):
+    c, t = _node(tmp_path, export_min_interval_s=0)
+    for _ in range(3):
+        assert c.get("/v1/ledger/export", headers=H(t["auditor"])).status_code == 200
+
+
+def test_export_pages_through_a_large_ledger(tmp_path, monkeypatch):
+    import agentxdr.server as server
+    monkeypatch.setattr(server, "EXPORT_PAGE", 3)
+    c, t = _node(tmp_path)
+    for i in range(10):
+        ev = {**EVENT, "correlation_id": f"trc_{i}"}
+        assert c.post("/v1/ingest/router", json=ev, headers=H(t["ingest"])).status_code == 200
+    rows = [json.loads(line) for line in c.get("/v1/ledger/export", headers=H(t["auditor"])).text.splitlines()]
+    assert [row["seq"] for row in rows] == list(range(1, len(rows) + 1))
+    assert json.loads(rows[-1]["body"])["payload"]["event"] == "export"
+    for prev, row in zip(rows, rows[1:]):
+        assert row["prev_hash"] == prev["hash"]
+
+
+def test_feed_leaves_console_records_out_by_default(node):
+    c, t = node
+    assert c.post("/v1/ingest/router", json=EVENT, headers=H(t["ingest"])).status_code == 200
+    c.post("/v1/console/signin", headers=H(t["auditor"]))
+    kinds = {e["kind"] for e in c.get("/v1/feed?limit=1000", headers=H(t["auditor"])).json()["events"]}
+    assert "console" not in kinds and kinds
+    assert console_records(c, t["auditor"])  # still there when asked for

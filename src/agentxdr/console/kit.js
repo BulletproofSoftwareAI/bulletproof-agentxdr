@@ -12,14 +12,19 @@
  * - Requests send the token only in the Authorization header, never ambient credentials
  *   (credentials "omit"), never follow a redirect, and are never cached.
  * - Only a person's own input (pointer, key, wheel, touch) counts as activity. Background polling
- *   does not keep an idle session alive.
+ *   does not keep an idle session alive, and input that arrives after the limit has passed (after
+ *   sleep, or while the tab was frozen and the timer could not run) ends the session instead of
+ *   extending it.
+ * - Idle sign-out is in the browser only: it forgets the token, it does not revoke it.
  */
 (() => {
 "use strict";
 
 const VERSION = "1";
 const ACTIVITY = ["pointerdown", "keydown", "wheel", "touchstart"];
+const WAKE = ["visibilitychange", "pageshow", "focus"];
 const CHECK_EVERY_MS = 15000;
+const DEFAULT_IDLE_S = 900;
 
 const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESCAPES[c]);
@@ -36,30 +41,36 @@ function createSession({ onIdle } = {}) {
   let idleMs = 0;
   let last = 0;
   let timer = null;
-  const touch = () => { last = Date.now(); };
-  const stopWatching = () => {
-    if (timer !== null) { clearInterval(timer); timer = null; }
-    ACTIVITY.forEach((ev) => window.removeEventListener(ev, touch, true));
-  };
-  const end = () => { token = null; stopWatching(); };
+  const expired = () => token !== null && idleMs > 0 && Date.now() - last >= idleMs;
   const check = () => {
-    if (token === null || idleMs <= 0 || Date.now() - last < idleMs) return;
+    if (!expired()) return;
     const was = token;
     end();
     if (onIdle) onIdle(was);
   };
+  /* Input after the limit ends the session; it never revives it. */
+  const touch = () => { if (expired()) check(); else last = Date.now(); };
+  const stopWatching = () => {
+    if (timer !== null) { clearInterval(timer); timer = null; }
+    ACTIVITY.forEach((ev) => window.removeEventListener(ev, touch, true));
+    WAKE.forEach((ev) => window.removeEventListener(ev, check, true));
+  };
+  const end = () => { token = null; stopWatching(); };
   return Object.freeze({
     token: () => token,
     signedIn: () => token !== null,
     /* Hold the token while the node is asked who it belongs to; no idle clock yet. */
     hold(t) { stopWatching(); token = t || null; },
-    /* Start the idle clock (seconds from the node; 0 or less turns idle sign-out off). */
+    /* Start the idle clock with the node's limit in seconds. Exactly 0 turns idle sign-out off;
+     * a missing or malformed value falls back to the default rather than to off. */
     start(idleSeconds) {
       stopWatching();
-      idleMs = Math.max(0, Number(idleSeconds) || 0) * 1000;
-      touch();
+      const n = Number(idleSeconds);
+      idleMs = (idleSeconds === 0 ? 0 : Number.isFinite(n) && n > 0 ? n : DEFAULT_IDLE_S) * 1000;
+      last = Date.now();
       if (token !== null && idleMs > 0) {
         ACTIVITY.forEach((ev) => window.addEventListener(ev, touch, { capture: true, passive: true }));
+        WAKE.forEach((ev) => window.addEventListener(ev, check, { capture: true, passive: true }));
         timer = setInterval(check, CHECK_EVERY_MS);
       }
     },
@@ -71,7 +82,9 @@ function createSession({ onIdle } = {}) {
 /* Send one request to this node. Returns the Response for any HTTP status; throws NetworkError only
  * when the node cannot be reached. token may be null (public routes such as /health). */
 async function send(method, path, { token = null, query = null, body, accept = "application/json", keepalive = false } = {}) {
-  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) throw new TypeError("same-origin path only");
+  if (typeof path !== "string" || !path.startsWith("/") || new URL(path, window.location.origin).origin !== window.location.origin) {
+    throw new TypeError("same-origin path only");
+  }
   const url = path + (query ? "?" + new URLSearchParams(query).toString() : "");
   const headers = { Accept: accept };
   if (token) headers.Authorization = "Bearer " + token;

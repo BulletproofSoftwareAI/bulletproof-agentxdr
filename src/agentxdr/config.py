@@ -50,6 +50,18 @@ def parse_idle_minutes(value: str | None) -> int:
     return minutes * 60
 
 
+_DEFAULT_PORTS = {"http": ":80", "https": ":443"}
+
+
+def normalize_origin(scheme: str, netloc: str) -> str:
+    """``scheme://host[:port]`` lower-cased, with the scheme's default port dropped."""
+    scheme, netloc = scheme.lower(), netloc.lower()
+    default = _DEFAULT_PORTS.get(scheme)
+    if default and netloc.endswith(default):
+        netloc = netloc[: -len(default)]
+    return f"{scheme}://{netloc}"
+
+
 def parse_origins(value: str | None) -> frozenset[str]:
     """Comma-separated exact origins (scheme://host[:port]), no paths."""
     out = set()
@@ -60,7 +72,7 @@ def parse_origins(value: str | None) -> frozenset[str]:
         parts = urlsplit(item)
         if parts.scheme not in ("http", "https") or not parts.netloc or parts.path or parts.query or parts.fragment:
             raise ValueError(f"not an origin (scheme://host[:port]): {item!r}")
-        out.add(f"{parts.scheme}://{parts.netloc}")
+        out.add(normalize_origin(parts.scheme, parts.netloc))
     return frozenset(out)
 
 
@@ -102,6 +114,7 @@ class Config:
     broker_contain_token: str | None = None
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
+    export_min_interval_s: float = 10.0
 
     @property
     def feeds_path(self) -> Path:

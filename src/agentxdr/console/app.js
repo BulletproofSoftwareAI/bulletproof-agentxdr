@@ -1,6 +1,7 @@
-// AgentXDR analyst console: read-only, token-gated, built only on the node's
-// public read APIs (/health, /v1/stats, /v1/alerts, /v1/feed, /v1/catalog,
-// /v1/ledger/verify). Every value shown is caller- or ledger-supplied, so the
+// AgentXDR analyst console: read-only, token-gated, built on the node's public
+// read APIs (/health, /v1/stats, /v1/alerts, /v1/feed, /v1/catalog,
+// /v1/ledger/verify). Its only writes are POST /v1/console/signin and
+// /v1/console/signout, which record who used the console and why it ended. Every value shown is caller- or ledger-supplied, so the
 // DOM is built with textContent only, never an HTML-parsing sink (the tests
 // enforce this).
 //
@@ -52,7 +53,13 @@ async function api(path, method = 'GET', body) {
     throw err;
   }
   if (resp.status === 401) throw new AuthError('Token rejected.');
-  if (resp.status === 403) throw new AuthError('This token lacks the auditor or operator role.');
+  if (resp.status === 403) {
+    const detail = await resp.json().then((j) => String(j.detail || ''), () => '');
+    if (detail.startsWith('cross-site request refused')) {
+      throw new AuthError('The node refused this page\'s request as cross-site. If the console is behind a proxy, set AGENTXDR_CONSOLE_ORIGINS to this page\'s origin.');
+    }
+    throw new AuthError('This token lacks the auditor or operator role.');
+  }
   if (!resp.ok) throw new Error(`${path.split('?')[0]} returned HTTP ${resp.status}`);
   return resp.json();
 }
@@ -334,7 +341,12 @@ async function load() {
     if (gen !== state.gen) return;
     if (err instanceof AuthError) { SESSION.end(); showSignin(err.message); return; }
     $('updated').textContent = 'refresh failed: ' + err.message;
-    if (!state.data) { showSignin('Could not reach the node: ' + err.message); }
+    if (!state.data) {
+      // Signed in but the first load failed: end the session and record why.
+      recordSignout(SESSION.token(), 'error');
+      SESSION.end();
+      showSignin('Could not reach the node: ' + err.message);
+    }
     return;
   }
   if (gen !== state.gen) return;
@@ -362,6 +374,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('refresh').addEventListener('click', () => load());
   $('signout').addEventListener('click', () => signOut('Signed out.', 'user'));
+  // Closing or reloading the page drops the token; record that as the session's end.
+  window.addEventListener('pagehide', () => { if (SESSION.signedIn()) recordSignout(SESSION.token(), 'unload'); });
   for (const t of ['alerts', 'sessions', 'catalog']) $('tab-' + t).addEventListener('click', () => selectTab(t));
   load();
 });

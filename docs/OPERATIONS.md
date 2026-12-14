@@ -128,13 +128,19 @@ console asks for an auditor or operator token and keeps it in the page's memory
 only, so reloading the page signs you out (an `ingest` token cannot sign in).
 
 Console sign-in (`POST /v1/console/signin`), sign-out (`POST /v1/console/signout`,
-with its cause: `user` or `idle`) and every ledger export are signed `console`
-records naming the token, so an auditor can see who used the console and who took
-a copy of the ledger. Nothing is enforced from them.
+with its cause: `user`, `idle`, `unload` when the page is closed or reloaded, or
+`error` when the console could not load after signing in) and every ledger export
+are signed `console` records naming the token, so an auditor can see who used the
+console and who took a copy of the ledger. Nothing is enforced from them. Repeated
+sign-ins or sign-outs from one token within 60 seconds are recorded once; one token
+may export once every 10 seconds. `/v1/feed` leaves these records out unless asked
+with `include_console=true`. Idle sign-out drops the token from the page; it does
+not revoke it, so a copied token stays valid until it is removed from the tokens file.
 
 A write that a browser marks as coming from another site (`Sec-Fetch-Site:
 cross-site` or `same-site`), or, from a browser without that header, whose `Origin`
-is not this host, answers 403 before the token is checked. Ingest clients, the
+is not this host (compared case-insensitively, default ports dropped), answers 403
+before the token is checked. Ingest clients, the
 broker and the CLI send neither header and are not affected.
 
 ## Console

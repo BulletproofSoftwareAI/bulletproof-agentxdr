@@ -11,17 +11,24 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives
   in one variable of the shared console kit, so reloading the page signs you out and no script
   can read it back from storage.
-- **Idle sign-out.** The console signs out after `AGENTXDR_CONSOLE_IDLE_MINUTES` (default 15)
-  without a person's input; background refresh does not keep it alive.
+- **Idle sign-out.** The console signs out after `AGENTXDR_CONSOLE_IDLE_MINUTES` (default 15,
+  `0` turns it off) without a person's input; background refresh does not keep it alive, and
+  input after the limit (a laptop waking from sleep) ends the session instead of extending it.
+  Idle sign-out drops the token from the page; it does not revoke the token.
 - **Console activity is on the ledger.** `POST /v1/console/signin` (auditor or operator) and
-  `POST /v1/console/signout` (cause `user` or `idle`) write signed `console` records; an
-  `ingest` token cannot sign in. `GET /v1/whoami` (any role) answers who a token is.
+  `POST /v1/console/signout` (cause `user`, `idle`, `unload` or `error`) write signed `console`
+  records; an `ingest` token cannot sign in. Repeats from one token within 60 seconds are
+  answered but recorded once, so a read-only token cannot flood the ledger. `GET /v1/whoami`
+  (any role) answers who a token is. `/v1/feed` leaves `console` records out unless
+  `include_console=true`, so they never push agent activity out of the feed window.
 - **Ledger export.** `GET /v1/ledger/export` (auditor or operator) streams the ledger as JSON
   lines, each row as stored with its hash and signature, and records the export first, so the
-  export lists its own record.
+  export lists its own record. It reads the ledger in pages, so ingest is not held up, and one
+  token may export once every 10 seconds (429 otherwise).
 - **Cross-site writes refused.** A state-changing request a browser marks as cross-site or
   same-site (`Sec-Fetch-Site`), or whose `Origin` does not match `Host` when that header is
-  absent, answers 403 before authentication. Clients without those headers (collectors, the
+  absent, answers 403 before authentication. Origins are compared case-insensitively with the
+  scheme's default port dropped. Clients without those headers (collectors, the
   broker, the CLI) pass. `AGENTXDR_CONSOLE_ORIGINS` lists exact extra origins for a console
   behind a proxy that rewrites `Host`. The rule is the same as the authz broker's.
 - **Shared console kit.** `src/agentxdr/console/kit.js` is a byte-for-byte copy of the authz

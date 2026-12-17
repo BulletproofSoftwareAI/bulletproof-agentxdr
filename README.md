@@ -4,6 +4,9 @@ Formerly AgentDR (renamed 2026-12-11: AgentXDR = agent extended detection and re
 
 ![bulletproof-agentxdr — overview](docs/media/infographic.png)
 
+> 📺 **Media:** a generated slide deck, explainer video, and briefing document live in
+> [`media/`](media/).
+
 The agent detection-and-response control plane (AIEM + ADR) for the Bulletproof
 suite — it records every agent interaction as structured, identity-bound,
 signed telemetry, detects dangerous behavior across a session, and contains it

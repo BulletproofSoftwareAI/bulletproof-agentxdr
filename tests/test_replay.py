@@ -869,3 +869,22 @@ def test_the_summary_does_not_name_a_catalog_no_step_ran_under(tmp_path, capsys)
     cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public, "--unpinned"])
     out = capsys.readouterr().out
     assert "under no catalog version this replay has" in out and f"under catalog v{version}" not in out
+
+
+def test_shadow_engines_also_see_steps_that_have_their_own_record(tmp_path):
+    # Round 7: the delegation edge comes from a step with a v1 record; the cycle it
+    # closes comes after the last record. A shadow that skipped recorded steps would
+    # miss the edge, see no cycle under v2, and pass the ledger.
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t1", agent="b", delegated_by="a", sink_trust="untrusted", sensitivity="secret",
+                    tool="upload", content="f"))
+    plane.ingest(ev(trace="t2", sink_trust="untrusted", sensitivity="secret", tool="upload", content="g"))
+    plane.ingest(ev(trace="t1", agent="a", delegated_by="b"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    assert not report.reproduced
+    [amb] = [s for s in report.steps if s.status == "catalog_ambiguous"]
+    assert amb.trace_id == "t1" and amb.ambiguous_under == [Catalog.load().version]

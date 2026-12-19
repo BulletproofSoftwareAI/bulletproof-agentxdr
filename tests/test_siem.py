@@ -693,3 +693,143 @@ def test_shutdown_sends_what_is_queued_and_closes(collector, tmp_path):
         client.post("/v1/ingest/otel", json=_span("spn_1"), headers={"Authorization": f"Bearer {ing}"})
     assert len(collector.posts) == 1
     assert not app.state.plane.siem._sinks["otlp"]._thread.is_alive()
+
+
+# -- independent review, round 2: regressions ------------------------------------------
+
+
+class _SlowFail(httpx.BaseTransport):
+    def __init__(self, delay):
+        self.delay, self.calls = delay, 0
+
+    def handle_request(self, request):
+        self.calls += 1
+        time.sleep(self.delay)
+        raise httpx.ReadTimeout("slow")
+
+
+def test_shutdown_takes_at_most_its_timeout_in_all_and_closes_nothing_under_a_send(udp):
+    # Reviewer's reproduction: a full queue cost put() + join() per sink, sinks one after
+    # another, and the client was closed while its worker still used it.
+    t = _SlowFail(0.4)
+    client = httpx.Client(transport=t)
+    exp = SiemExporter(otlp_url="http://127.0.0.1:4318/v1/logs", syslog=SyslogTarget("udp", "127.0.0.1", udp.port),
+                       max_queue=2, client=client)
+    exp.emit(ALERT, _rec(1))
+    assert wait_for(lambda: t.calls == 1)
+    exp.emit(ALERT, _rec(2))
+    exp.emit(ALERT, _rec(3))  # otlp queue full; syslog sends at once
+    t0 = time.monotonic()
+    exp.close(timeout_s=0.5)
+    assert time.monotonic() - t0 < 0.7
+    assert not client.is_closed  # its worker was mid-send at the deadline
+    assert wait_for(lambda: not exp._sinks["otlp"]._thread.is_alive(), 3)
+    c = exp.stats()
+    assert c["siem_syslog_sent"] == 3
+    assert c.get("siem_otlp_failed", 0) + c.get("siem_otlp_dropped", 0) == 3 and c["siem_otlp_dropped"] >= 1
+
+
+def test_shutdown_sends_what_is_queued_when_there_is_time(collector, udp):
+    exp = SiemExporter(otlp_url=collector.url, syslog=SyslogTarget("udp", "127.0.0.1", udp.port))
+    for i in range(5):
+        exp.emit(ALERT, _rec(i + 1))
+    exp.close(timeout_s=5)
+    assert len(collector.posts) == 5 and wait_for(lambda: len(udp.messages) == 5)
+    assert exp._client.is_closed and exp._syslog._sock is None
+    assert not any(s._thread.is_alive() for s in exp._sinks.values())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("siem_otlp_url", "http://@collector:4318/v1/logs"),
+    ("siem_otlp_url", "http://:@collector:4318/v1/logs"),
+    ("siem_otlp_url", "http://collector:/v1/logs"),
+    ("siem_otlp_url", "http://collector\x85:4318/v1/logs"),
+    ("siem_otlp_url", "http://\u2603.com/v1/logs"),  # not a valid IDNA name: only the client's parser says so
+    ("siem_syslog_url", "tcp://@127.0.0.1:601"),
+    ("siem_syslog_url", "tcp://127.0.0.1:"),
+    ("siem_syslog_url", "udp://host\x85:514"),
+    ("siem_otlp_headers", "k=a\r\n"),
+    ("siem_otlp_headers", "k=\r\na"),
+])
+def test_round_two_bad_settings_stop_the_node(tmp_path, field, value):
+    extra = {"siem_otlp_url": "http://127.0.0.1:4318/v1/logs"} if field == "siem_otlp_headers" else {}
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None, **{field: value}, **extra)
+    with pytest.raises(SiemConfigError):
+        build_app(cfg)
+
+
+def test_legitimate_settings_still_start():
+    from agentxdr.siem import check_otlp_url, parse_otlp_headers, parse_syslog_url
+
+    for url in ("http://collector:4318/v1/logs", "https://otel.example.com/v1/logs", "http://[::1]:4318/v1/logs",
+                "http://xn--mnchen-3ya.example/v1/logs"):
+        assert check_otlp_url(url) == url
+    assert parse_syslog_url("tls://[::1]").port == 6514
+    assert parse_otlp_headers("authorization=Bearer%20YWJjZA==, x-api-key=abc=def") == {
+        "authorization": "Bearer YWJjZA==", "x-api-key": "abc=def"}
+
+
+def test_a_direct_caller_cannot_override_the_content_type():
+    with pytest.raises(SiemConfigError):
+        SiemExporter(otlp_url="http://127.0.0.1:4318/v1/logs", otlp_headers={"Content-Type": "text/plain"})
+
+
+def test_del_and_c1_controls_are_escaped_in_structured_data():
+    raw = syslog_message(export_document({**ALERT, "agent_id": "a\x7fb\x85c\x9fd"}, _rec()), "h", 16)
+    sd = raw.split(b"\xef\xbb\xbf")[0]
+    assert b"a\\u007fb\\u0085c\\u009fd" in sd
+    assert not any(ch in sd.decode("utf-8") for ch in "\x7f\x85\x9f")
+
+
+def test_a_receiver_that_talks_then_closes_is_seen_as_closed():
+    # A non-syslog peer (or proxy) that sends bytes and then closes: the bytes are read
+    # and dropped, the EOF behind them is seen, and the alert goes on a new connection.
+    from agentxdr.siem import _SyslogSender
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    got = []
+
+    def serve():
+        first, _ = srv.accept()
+        first.recv(65535)
+        first.sendall(b"hello")
+        first.close()
+        second, _ = srv.accept()
+        second.settimeout(3)
+        got.append(second.recv(65535))
+        second.close()
+
+    th = threading.Thread(target=serve, daemon=True)
+    th.start()
+    sender = _SyslogSender(SyslogTarget("tcp", "127.0.0.1", port), None, 2.0)
+    sender.send(b"one")
+    time.sleep(0.2)
+    sender.send(b"two")
+    th.join(5)
+    sender.close()
+    srv.close()
+    assert got == [b"3 two"]
+
+
+def test_two_slow_sinks_share_one_shutdown_deadline(udp):
+    t = _SlowFail(0.4)
+    exp = SiemExporter(otlp_url="http://127.0.0.1:4318/v1/logs", syslog=SyslogTarget("udp", "127.0.0.1", udp.port),
+                       max_queue=2, client=httpx.Client(transport=t))
+    slow_syslog = []
+
+    def slow(doc):
+        slow_syslog.append(doc)
+        time.sleep(0.4)
+        raise OSError("slow receiver")
+
+    exp._sinks["syslog"]._send = slow
+    exp.emit(ALERT, _rec(1))
+    assert wait_for(lambda: t.calls == 1 and len(slow_syslog) == 1)
+    exp.emit(ALERT, _rec(2))
+    exp.emit(ALERT, _rec(3))  # both queues full, both sinks mid-send
+    t0 = time.monotonic()
+    exp.close(timeout_s=0.5)
+    assert time.monotonic() - t0 < 0.7  # one deadline for both, not 0.5 s each

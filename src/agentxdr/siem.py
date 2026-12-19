@@ -52,13 +52,16 @@ SD_ID = "agentxdr@32473"
 #: if still over, with its free-text ids cut to ``UDP_FIELD_CHARS`` characters.
 UDP_MAX_BYTES = 8192
 UDP_FIELD_CHARS = 256
+#: Reads (4 KiB each) a stream check makes before calling a chatty stream open.
+_STALE_READS = 16
 _TRACE_HEX = re.compile(r"[0-9a-f]{32}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 #: A header value: visible ASCII, inner spaces or tabs allowed, none at the ends.
 _HEADER_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?")
 #: Headers the exporter sets itself (OTLP/HTTP JSON needs its own content type).
 _RESERVED_HEADERS = {"content-type", "content-length", "host", "transfer-encoding", "connection"}
-_CONTROL = re.compile(r"[\x00-\x20\x7f]")
+_C1 = re.compile(r"[\x7f-\x9f]")
+_CONTROL = re.compile(r"[\x00-\x20\x7f-\x9f]")
 
 
 class SiemConfigError(ValueError):
@@ -69,16 +72,16 @@ def parse_otlp_headers(value: Optional[str]) -> dict[str, str]:
     """``key=value,key2=value2`` (the ``OTEL_EXPORTER_OTLP_HEADERS`` form), values URL-decoded."""
     out: dict[str, str] = {}
     for item in (value or "").split(","):
-        if not item.strip():
+        if not item.strip(" \t"):
             continue
         key, sep, val = item.partition("=")
-        key = key.strip()
+        key = key.strip(" \t")
         if not sep or not _HEADER_NAME.fullmatch(key):
             raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS must be key=value pairs separated by commas")
         if key.lower() in _RESERVED_HEADERS or key.lower() in {k.lower() for k in out}:
             raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS names a header twice or one the exporter sets")
         try:
-            val = unquote(val.strip(), errors="strict")
+            val = unquote(val.strip(" \t"), errors="strict")
         except UnicodeDecodeError as err:
             raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values must be ASCII") from err
         if not _HEADER_VALUE.fullmatch(val):
@@ -99,8 +102,13 @@ def check_otlp_url(url: Optional[str]) -> Optional[str]:
         port = parts.port
     except ValueError as err:
         raise bad from err
-    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0 or parts.username or parts.password:
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0 or "@" in parts.netloc \
+            or parts.netloc.endswith(":"):
         raise bad
+    try:
+        httpx.URL(url)  # the client's own parser (IDNA host names, for one)
+    except (httpx.InvalidURL, ValueError) as err:
+        raise bad from err
     return url
 
 
@@ -123,7 +131,7 @@ def parse_syslog_url(url: Optional[str]) -> Optional[SyslogTarget]:
     except ValueError as err:
         raise bad from err
     if parts.scheme not in SYSLOG_DEFAULT_PORTS or not parts.hostname or parts.path not in ("", "/") \
-            or parts.query or parts.fragment or parts.username or parts.password or port == 0:
+            or parts.query or parts.fragment or "@" in parts.netloc or parts.netloc.endswith(":") or port == 0:
         raise bad
     return SyslogTarget(parts.scheme, parts.hostname, port if port is not None else SYSLOG_DEFAULT_PORTS[parts.scheme])
 
@@ -152,7 +160,8 @@ def _ascii_token(value: str, limit: int) -> str:
 def _sd_escape(value: Any) -> str:
     """A PARAM-VALUE: control characters (a CR or LF would end the message for a
     line-based receiver) written as JSON escapes, then '\\', '"' and ']' escaped."""
-    text = json.dumps(str(value), ensure_ascii=False)[1:-1]  # escapes controls, '"' and '\\'
+    text = json.dumps(str(value), ensure_ascii=False)[1:-1]  # escapes C0 controls, '"' and '\\'
+    text = _C1.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
     return text.replace("]", "\\]")
 
 
@@ -295,17 +304,16 @@ class _SyslogSender:
         try:
             sock.setblocking(False)
             try:
-                if isinstance(sock, ssl.SSLSocket):
-                    data = sock.recv(4096)
-                else:
-                    data = sock.recv(1, socket.MSG_PEEK)
+                for _ in range(_STALE_READS):  # bytes a receiver sent are read and dropped
+                    if sock.recv(4096) == b"":
+                        return True
             finally:
                 sock.settimeout(self._timeout)
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return False
         except (OSError, ValueError):
             return True
-        return data == b""
+        return False
 
     def send(self, message: bytes) -> None:
         frame = message if self.target.transport == "udp" else str(len(message)).encode() + b" " + message
@@ -337,6 +345,8 @@ class _Sink:
         self._send = send
         self._count = count
         self._q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=max_queue)
+        self._stopping = threading.Event()  # finish what is queued, then end
+        self._abandon = threading.Event()  # past the shutdown deadline: drop what is left
         self._thread = threading.Thread(target=self._worker, name=f"agentxdr-siem-{name}", daemon=True)
         self._thread.start()
 
@@ -348,10 +358,15 @@ class _Sink:
 
     def _worker(self) -> None:
         while True:
+            if self._stopping.is_set() and self._q.empty():
+                return  # asked to stop and nothing is left (the stop marker may not fit a full queue)
             doc = self._q.get()
             try:
                 if doc is None:
                     return
+                if self._abandon.is_set():
+                    self._count(f"siem_{self.name}_dropped")
+                    continue
                 try:
                     self._send(doc)
                     self._count(f"siem_{self.name}_sent")
@@ -372,12 +387,22 @@ class _Sink:
         threading.Thread(target=_join, daemon=True).start()
         done.wait(timeout_s)
 
-    def stop(self, timeout_s: float) -> None:
+    def begin_stop(self) -> None:
+        """Ask the worker to end once its queue is sent; never blocks."""
+        self._stopping.set()
         try:
-            self._q.put(None, timeout=timeout_s)
+            self._q.put_nowait(None)  # wakes a worker waiting on an empty queue
         except queue.Full:
-            return
-        self._thread.join(timeout_s)
+            pass  # not waiting: it sees _stopping when the queue empties
+
+    def finish(self, deadline: float) -> bool:
+        """Wait for the worker until ``deadline`` (monotonic); past it, what is still
+        queued is dropped (and counted). True when the worker has ended."""
+        self._thread.join(max(0.0, deadline - time.monotonic()))
+        if self._thread.is_alive():
+            self._abandon.set()
+            return False
+        return True
 
 
 class SiemExporter:
@@ -391,6 +416,8 @@ class SiemExporter:
         self.syslog = syslog
         self.counters: dict[str, int] = defaultdict(int)
         self._lock = threading.Lock()
+        if any(k.lower() in _RESERVED_HEADERS for k in (otlp_headers or {})):
+            raise SiemConfigError("OTLP headers may not set a header the exporter sets (such as content-type)")
         self._headers = {"Content-Type": "application/json", **(otlp_headers or {})}
         self._facility = syslog_facility
         self._host = hostname or socket.gethostname()
@@ -455,12 +482,17 @@ class SiemExporter:
             sink.join(timeout_s)
 
     def close(self, timeout_s: float = 5.0) -> None:
-        """Send what is queued (up to ``timeout_s`` per sink), then stop and close."""
+        """Send what is queued, for up to ``timeout_s`` in all (both sinks at once), then
+        stop. Past that, what is left is dropped and counted. A sink still busy with a
+        send at the deadline keeps its connection (its daemon thread ends with the
+        process); a connection is never closed under a send."""
+        deadline = time.monotonic() + timeout_s
         for sink in self._sinks.values():
-            sink.stop(timeout_s)
-        if self._syslog is not None:
+            sink.begin_stop()
+        ended = {name: sink.finish(deadline) for name, sink in self._sinks.items()}
+        if self._syslog is not None and ended.get("syslog"):
             self._syslog.close()
-        if self._client is not None:
+        if self._client is not None and ended.get("otlp", self.otlp_url is None):
             self._client.close()
 
     def health(self) -> list[dict[str, str]]:

@@ -124,6 +124,8 @@ the other one.
 - **Retries:** a failed send is not retried. Before each send, a TCP or TLS stream the
   receiver has closed is detected and reopened. A send on an open stream that fails
   is tried once more on a new one.
+- **Shutdown:** the node sends what is queued for up to 5 seconds in all, then stops;
+  what is left is counted as dropped.
 - **Backfill:** the ledger stays the record of truth. Page `GET /v1/alerts` to
   backfill a SIEM after an outage.
 - **Timestamps:** an export carries the alert record's time (when the node signed
@@ -299,7 +301,7 @@ hidden or disabled; the node checks every request regardless.
 - **Catalog**: the loaded detection catalog and its version.
 - **Health**: the `/health` document: overall status, mode, version and each
   check (ledger, judge, broker feed, event-router feed, containment link, alert
-  webhook) with its detail.
+  webhook, SIEM OTLP and syslog export) with its detail.
 
 It refreshes every 15 seconds while visible. Its only writes are sign-in,
 sign-out, triage and release, each a signed record. The page is

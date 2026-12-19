@@ -556,18 +556,27 @@ under, so a ledger that spans a catalog upgrade replays as it was recorded.
     record before it; steps before the first such record take the first one's version.
   - **Cross-checking:** each such step is also checked under every other available
     version it could have run under. That is any version between the records either
-    side of it, or up to the newest available after the last record, assuming a node's
-    catalog version only rises (a recorded version that goes down is printed as a
-    note). One shadow engine per such version replays the whole ledger alongside, so
-    each version keeps its own history and the time stays linear in the ledger.
+    side of it, from the oldest available before the first record, or up to the newest
+    available after the last record, assuming a node's catalog version only rises (a
+    recorded version that goes down is printed as a note). One shadow engine per such
+    version replays the whole ledger alongside, from its first step, so the time stays
+    linear in the ledger. A shadow's history is that version's from the start, not the
+    history of a node upgraded partway through.
   - **Disagreement:** if any of those versions gives another result, the ledger cannot
     tell which catalog was in force. The step is `catalog_ambiguous` and the run does
     not pass. Steps between two records of one version are never ambiguous.
   - **Older ledgers:** a ledger recorded under an older catalog than the newest
-    available (a v1 ledger replayed with a v2 install, say) can be ambiguous at every
-    step after its last `detections` record that the newer catalog would flag, because
-    the node may have been upgraded there. The ledger has no record of when the node
-    loaded its catalog, so this cannot be settled from the ledger alone.
+    available (a v1 ledger replayed with a v2 install, say) is often ambiguous after
+    its last `detections` record, because the node may have been upgraded there. The
+    ledger has no record of when the node loaded its catalog, so this cannot be settled
+    from the ledger alone.
+  - **Limits of the cross-check:** it compares each candidate version run from the
+    first step, not every possible upgrade point. A rule that keeps its own state (the
+    delegation fan-out rule, whose next alert needs twice the delegates of its last one)
+    can therefore raise nothing in a shadow at a step where a node upgraded just before
+    would have raised it. That step passes. Likewise, an honest ledger that spans an
+    upgrade can show a `mismatch` (never a pass) at the first recorded step under the
+    new version when the replay could not rebuild that rule's state.
 - **Restarts:** a node's in-memory state (call rates, delegation state, the in-memory
   graph) starts empty after a restart, and the ledger does not record restarts. A
   finding a restart prevented shows as a `mismatch`, never as a pass.

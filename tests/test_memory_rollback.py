@@ -70,6 +70,7 @@ class FakeBridge:
         self.fail_after = None  # Partial after this many copies in one retire
         self.incomplete = set()
         self.answer = None  # (status, error text) forced on a retire
+        self.lose_answer = set()  # operations to commit once and then time out (the answer is lost)
         self.seq = 0
 
     def client(self):
@@ -104,7 +105,11 @@ class FakeBridge:
         required, optional = OPS[body["operation"]]
         if not required <= set(body) or set(body) - required - optional:
             return self._json(400, {"success": False, "error": "Invalid rollback request: keys"})
-        return getattr(self, "op_" + body["operation"])(body)
+        resp = getattr(self, "op_" + body["operation"])(body)
+        if body["operation"] in self.lose_answer:  # committed above; the caller never hears
+            self.lose_answer.discard(body["operation"])
+            raise httpx.ReadTimeout("answer lost", request=request)
+        return resp
 
     def op_retire(self, b):
         pred = b["predicate"]
@@ -1274,3 +1279,101 @@ def test_the_rollbacks_list_is_a_snapshot_taken_under_the_memory_lock(tmp_path, 
         assert th.is_alive() and got == []
     th.join(5)
     assert got[0].status_code == 200 and len(got[0].json()["held"]) == 1
+
+
+# -- round 2 of review (Codex), part 2: a write-ahead intent for every retire ---------
+
+
+class Crash(Exception):
+    """The node stopping between the bridge's answer and the step's record."""
+
+
+def test_a_retire_the_bridge_committed_before_a_crash_is_reconciled_at_start(tmp_path, monkeypatch):
+    # P1 (intent): the intent is in the ledger before the bridge call, so a restart resends the
+    # same request_id and ids, learns the rollback the bridge made, and can undo it.
+    fake = FakeBridge()
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    plane = c.app.state.plane
+    real = plane.responses._append
+
+    def crash(kind, payload):
+        if kind == "response" and any(s.get("action") == "rollback" for s in payload.get("steps") or []):
+            raise Crash
+        return real(kind, payload)
+
+    plane.responses._append = crash
+    with pytest.raises(Crash):
+        feed(c, _write(IDS[:2]))
+    [sent] = fake.retires()
+    [rid] = {fake.memories[i] for i in IDS[:2]}  # retired at the bridge, no response recorded
+    assert node_rb(c, t) == []
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
+    runner = c2.app.state.plane.responses
+    assert runner.memory.pending[sent["request_id"]]["state"] == "sent"
+    [retry] = runner.retry_pending("enforce")
+    s = retry["steps"][0]
+    assert s["request_id"] == sent["request_id"] and s["rollback_id"] == rid and s["replayed"] is True
+    assert fake.retires()[-1]["predicate"] == sent["predicate"] and rid in runner.memory.rolled_back
+    assert _undo(c2, rid, t2["operator"]).status_code == 200
+    assert all(fake.memories[i] is None for i in IDS[:2])
+
+
+def test_an_undo_whose_answer_is_lost_holds_back_overlapping_retires_until_settled():
+    # P1 (undo unresolved): the bridge restored, the answer timed out. The owed follow-up of an
+    # incomplete rollback (and a new retire of the same ids) must not hide them again first.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    fake.incomplete = {IDS[0]}
+    first = rb(poison(r, record_id="rec_a"))
+    rid = first["rollback_id"]
+    assert first["pending"] is True and first["state"] == "answered"
+    fake.incomplete = set()
+    fake.lose_answer = {"undo"}
+    with pytest.raises(httpx.ReadTimeout):
+        r.undo(rid, actor="oncall", reason="restore it")
+    assert all(fake.memories[i] is None for i in IDS[:2]) and set(r.memory.undo_unresolved) == {rid}
+    sent = len(fake.retires())
+    clock.t += BACKOFF_S + 1
+    assert r.retry_pending("enforce") == []
+    blocked = rb(poison(r, record_id="rec_b"))
+    assert blocked["error"] == "undo_unresolved" and blocked["pending"] is True and blocked["state"] == "intended"
+    assert len(fake.retires()) == sent and all(fake.memories[i] is None for i in IDS[:2])
+    fresh, _, _ = mrunner(fake, clock)  # and across a restart
+    fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    assert set(fresh.memory.undo_unresolved) == {rid} and fresh.retry_pending("enforce") == []
+    assert r.undo(rid, actor="oncall", reason="restore it")["outcome"] == "already_undone"
+    assert r.memory.undo_unresolved == {} and r.memory.restored == set(IDS[:2])
+    [skipped] = r.retry_pending("enforce")
+    assert skipped["steps"][0]["why"] == ["restored_by_operator"] and r.memory.pending == {}
+    assert len(fake.retires()) == sent and all(fake.memories[i] is None for i in IDS[:2])
+
+
+def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_narrowing():
+    # P1 (uncertain retire): rollback A holds X; a retire of [X, Y] retires Y and its answer is
+    # lost; the operator undoes A. The node must learn the rollback holding Y, not re-issue [Y]
+    # under a new request_id (no_match, Y hidden with no undo) nor resend X.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    lost = rb(poison(r, record_id="rec_b", ids=[x, y]))
+    assert lost["error"] == "ReadTimeout" and lost["state"] == "sent"
+    hidden = fake.memories[y]
+    assert hidden not in (None, a)  # the bridge made a rollback this node has not heard of
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    probe, rest = retry["steps"]
+    assert probe["request_id"] == "agentxdr:rec_b" and probe["outcome"] == "reconciled"
+    assert probe["rollback_id"] == hidden and probe["retired"] == [y] and probe["target"] == {"ids": [y]}
+    assert rest["replaces"] == "agentxdr:rec_b" and rest["outcome"] == "no_match"
+    assert all(x not in b["predicate"]["ids"] for b in fake.retires()[2:]) and fake.memories[x] is None
+    assert r.memory.held_ids[hidden] == [y] and r.memory.pending == {}
+    fresh, _, _ = mrunner(fake, clock)
+    fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    assert hidden in fresh.memory.rolled_back and fresh.memory.pending == {}
+    assert fresh.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
+    assert fake.memories[y] is None

@@ -785,7 +785,15 @@ otherwise hide them again. This covers retires already owed when the undo came
 dropped and recorded `skipped`). The bridge may already have bound the owed
 request_id to the wider id set, so a narrowed retry never reuses it: the rest
 goes under `agentxdr:<step record id>~<digest of the ids>`, and the record names
-the request_id it `replaces`. It also covers an undo answered `already_undone`,
+the request_id it `replaces`. Only a retire whose outcome at the bridge is known is
+re-issued that way (`state` `intended`: never sent; `answered`: the bridge named
+its rollback). A retire that was sent and never answered (`state` `sent`) may have
+retired ids under a rollback this node has not heard of, so it first goes again
+under its own request_id with only the ids not restored: a request_id the bridge
+had bound answers `RequestConflict` naming that rollback, which the step records as
+`reconciled` (with `rollback_id` and the ids it holds, now undoable here; the probe
+retires nothing), and the rest is then re-issued as above; a request_id the bridge
+never bound is simply that retire. It also covers an undo answered `already_undone`,
 including one whose earlier answer was lost (the ids that rollback held count as
 restored). The step's `target.ids` is the id set sent to the bridge, so a retry
 after a restart sends the same request. Ids are compared in the bridge's spelling
@@ -806,7 +814,8 @@ predicate, so every retry of one incident continues the same rollback.
 | --- | --- | --- |
 | `rolled_back` | the bridge retired the ids | `rollback_id`, `retired`, `copies`, `still_superseded`, `audit_recorded`; `replayed` on a retry; `incomplete` (owed once more, same request_id) when the bridge found copies still live |
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
-| `failed`, `pending: true` | a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
+| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds); held and undoable here |
+| `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
 | `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), or a refused key (`http_401`, with `refused`) | permanent; the bridge retired nothing |
 
 The record names the bridge's error (`error`: one of its error names, or
@@ -817,7 +826,15 @@ is missing or wrong`. A rollback failure never fails ingest.
 Owed retires work like owed freezes: the call has a 5 s timeout, a failure
 backs the link off for 30 s (retires in the window are owed with
 `memory_backoff`), and after the window a later ingest retries up to 5, each as
-its own `response` record with `retry: true`, in enforce mode only. They are
+its own `response` record with `retry: true`, in enforce mode only. An owed step
+names its `state`: `intended` (never sent), `sent` (it may have reached the bridge;
+no answer says what it did) or `answered` (the bridge named its rollback).
+**Write-ahead intent:** before a request_id first goes to the bridge, the node signs
+a `memory_intent` record (the request_id, the playbook, the step record id and the
+exact ids). If the node stops after the bridge committed the retire but before the
+step's `response` record, the intent is rebuilt at start as owed and `sent`, and the
+retry resends the same request_id and ids: the bridge answers a request_id it bound
+with the same rollback, which is then held and undoable here. They are
 rebuilt from the ledger at start, capped at 1000 (`rollback_pending_dropped`
 counts the rest), and dropped when their playbook no longer rolls back. A part-way
 rollback can be undone at once; a retry with the same request_id finishes it
@@ -831,7 +848,13 @@ step-up: `{"step_up": {"token": "...", "reason": "..."}}`) restores the
 rollback's id set at the bridge (actor `agentxdr:<token name>`) and writes a
 signed `response` with action `undo`: outcome `undone` (with `restored`),
 `already_undone` (the bridge answered 404: it was undone elsewhere), or `failed`
-(recorded, and answered 502). Every undo that reaches the bridge is signed. Only
+(recorded, and answered 502). A failed undo whose outcome is not known (a timeout,
+a transport error, a 5xx, an answer that does not parse; not a 4xx, which restored
+nothing) may still have restored the ids, so until an undo of that rollback is
+answered (`undone`, or `already_undone`, which counts its ids as restored) no owed
+or new retire overlapping its ids is sent: owed ones wait unrecorded, a new one is
+recorded `failed` / `undo_unresolved` and owed. Retry the undo to settle it; this
+state is rebuilt from the signed undo records at start. Every undo that reaches the bridge is signed. Only
 a rollback this node recorded may be undone here (rebuilt from the ledger at
 start); others answer 409, as does a second undo (`already undone by this node`)
 or a node with no memory link. Those 409 refusals call nothing and write no

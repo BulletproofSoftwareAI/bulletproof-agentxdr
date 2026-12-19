@@ -80,7 +80,7 @@ from .respond.actions import Responder, broker_refusal
 from .respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff, MemoryRollback,
                              NotRolledBackHere)
 from .respond.hold import decide
-from .respond.playbooks import Link, MemoryLink, PlaybookRunner, Playbooks
+from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
 
 from ._core.wire import RouterEvent
 
@@ -276,7 +276,9 @@ class Plane:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
                                         self.engine.counters, memory=memory)
-        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger if r["kind"] == "response")
+        # Responses and the memory rollback's write-ahead retire intents, in ledger order.
+        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger
+                               if r["kind"] in ("response", MEMORY_INTENT))
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.

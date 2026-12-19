@@ -26,6 +26,7 @@ One repo, five components, each a standalone package over a shared core:
 - **detect** — tiered engine: deterministic policy → session/behavioral → local LLM judge, over a versioned catalog. *(Phase 1)*
 - **respond** — graduated, identity-bound response via the broker: playbooks alert
   everywhere and, in enforce mode with a broker link, freeze the agent class the broker bound the caller to;
+  with a memory link, roll back the memory ids a poisoned write names (undo from the console);
   a person's approve or reject of a held step at the broker is recorded as a signed verdict. *(Phase 2, in progress)*
 
 `src/agentxdr/_core/` is the proto-`bulletproof-core`: `canonical`, `ids`,
@@ -99,7 +100,7 @@ curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 | --- | --- | --- |
 | 0 | Collector, canonical schema, signed ledger, read-only console, token auth, content minimization — **shipped** | `src/agentxdr/` |
 | 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow-only** | `graph/`, `detect/`, `alerts.py`, `console/` |
-| 2 | Response via broker freeze/escalations | `respond/` |
+| 2 | Response via broker freeze/escalations, memory rollback through the memory bridge (unreleased) | `respond/` |
 | 3 | A2A/delegation detections (six catalog rows, unreleased), SIEM federation (OTLP and syslog alert export, unreleased), forensic replay (`agentxdr replay`, unreleased), multi-tenant | `detect/`, `siem.py`, `replay.py` |
 
 Released: **0.4.5** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps) — see [CHANGELOG.md](CHANGELOG.md).

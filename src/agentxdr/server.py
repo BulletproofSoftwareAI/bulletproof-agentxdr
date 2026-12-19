@@ -24,6 +24,8 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
   GET  /v1/playbooks       reader              the loaded response playbooks
   POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
+  GET  /v1/memory/rollbacks  reader            memory rollbacks this node made and holds, and retires owed
+  POST /v1/memory/rollbacks/{id}/undo  operator + step-up  restore what one of this node's rollbacks retired
   GET  /v1/cases           reader              cases (?status= open | closed)
   POST /v1/cases           analyst | operator  open a case from alerts and/or sessions (signed case record)
   GET  /v1/cases/{id}      reader              one case: state, notes, and its timeline from the ledger
@@ -75,8 +77,10 @@ from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
 from .respond.actions import Responder, broker_refusal
+from .respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff, MemoryRollback,
+                             NotRolledBackHere)
 from .respond.hold import decide
-from .respond.playbooks import Link, PlaybookRunner, Playbooks
+from .respond.playbooks import Link, MemoryLink, PlaybookRunner, Playbooks
 
 from ._core.wire import RouterEvent
 
@@ -161,6 +165,12 @@ class ReleaseBody(BaseModel):
     step_up: Optional[StepUpBody] = None
 
 
+class UndoBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Missing step_up is a 403 ("step-up required"), not a 422.
+    step_up: Optional[StepUpBody] = None
+
+
 TriageStatus = Literal["new", "acknowledged", "false_positive", "escalated"]
 #: Alerts one bulk triage request may name.
 TRIAGE_BULK_MAX = 200
@@ -234,7 +244,8 @@ def parse_body(model: type[BaseModel], raw: Any) -> Any:
 class Plane:
     """Holds the node's ledger, collector, detection engine and correlator."""
 
-    def __init__(self, config: Config, broker_client: httpx.Client | None = None):
+    def __init__(self, config: Config, broker_client: httpx.Client | None = None,
+                 memory_client: httpx.Client | None = None):
         self.config = config
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if config.key_path.exists():
@@ -258,8 +269,13 @@ class Plane:
         if config.broker_url and config.broker_contain_token:
             link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
                                        client=broker_client)
+        # Memory rollback (C2.4) needs both a memory URL and the bridge key; without
+        # them the rollback action records not_acted and the node calls nothing.
+        memory = MemoryLink()
+        if config.memory_url and config.memory_key:
+            memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
-                                        self.engine.counters)
+                                        self.engine.counters, memory=memory)
         self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger if r["kind"] == "response")
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
@@ -338,7 +354,11 @@ class Plane:
                                # its source/emitter is whatever the caller wrote.
                                identity_verified=(not inline and stored.emitter == BROKER_EMITTER),
                                mode=self.engine.mode(),
-                               detections=detections, alerted=alerted)
+                               detections=detections, alerted=alerted,
+                               kind=stored.kind.value, memory_ids=stored.memory_ids or (),
+                               # A pulled feed is one the operator configured; on HTTP
+                               # ingest the memory ids are the caller's word.
+                               from_feed=not inline)
         # DEC-07: irreversible, financial, exfiltration and unlabeled tool calls
         # wait for a verdict in enforce mode. Shadow records what it would hold.
         disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce",
@@ -462,6 +482,17 @@ class Plane:
             checks.append({"name": "containment", "status": "ok",
                            "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
                                                                          else ", shadow: will not act")})
+        memory = self.responses.memory
+        if not memory.configured:
+            checks.append({"name": "memory_rollback", "status": "off", "detail": "not configured (no memory link)"})
+        elif memory.last_ok is False:
+            checks.append({"name": "memory_rollback", "status": "degraded",
+                           "detail": "last memory bridge call failed"
+                                     + (f": {memory.last_refusal}" if memory.last_refusal else "")})
+        else:
+            checks.append({"name": "memory_rollback", "status": "ok",
+                           "detail": f"{len(memory.rolled_back)} rollbacks held, {len(memory.pending)} owed"
+                                     + ("" if self.engine.mode() == "enforce" else ", shadow: will not act")})
         if not self.alerter.webhook:
             checks.append({"name": "alert_webhook", "status": "off", "detail": "not configured"})
         elif self.alerter.delivery_ok is False:
@@ -689,9 +720,9 @@ def role(*allowed: str):
 
 
 def build_app(config: Config | None = None, tokens: TokenStore | None = None,
-              broker_client: httpx.Client | None = None) -> FastAPI:
+              broker_client: httpx.Client | None = None, memory_client: httpx.Client | None = None) -> FastAPI:
     config = config or Config.from_env()
-    plane = Plane(config, broker_client=broker_client)
+    plane = Plane(config, broker_client=broker_client, memory_client=memory_client)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -872,6 +903,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def playbooks(_c: TokenEntry = reader) -> dict[str, Any]:
         p = plane.responses.playbooks
         return {"version": p.version, "containment_link": plane.responses.link.configured,
+                "memory_link": plane.responses.memory.configured,
                 "playbooks": [{"id": pb.id, "signals": list(pb.signals), "actions": list(pb.actions),
                                "description": pb.description} for pb in p.playbooks]}
 
@@ -978,6 +1010,38 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                                 else f"broker refused the unfreeze ({err.response.status_code})") from None
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
+
+    @app.get("/v1/memory/rollbacks")
+    def memory_rollbacks(_c: TokenEntry = reader) -> dict[str, Any]:
+        """Memory rollbacks this node made and has not undone (what undo can restore here), and
+        retires still owed after a bridge failure; rebuilt from the ledger at start (C2.4)."""
+        m = plane.responses.memory
+        return {"memory_link": m.configured,
+                "held": [{"rollback_id": rid, **info} for rid, info in m.rolled_back.items()],
+                "owed": [{"request_id": req, "playbook": o["playbook"], "record_id": o["record_id"],
+                          "id_count": len(o["ids"]), "rollback_id": o.get("rollback_id")}
+                         for req, o in m.pending.items()]}
+
+    @app.post("/v1/memory/rollbacks/{rollback_id}/undo")
+    def undo_rollback(rollback_id: str, body: dict, caller: TokenEntry = operator) -> dict[str, Any]:
+        # A human's call, with step-up, like a release: restore at the memory bridge what one of
+        # this node's rollbacks retired, recorded as a signed response naming the caller and reason.
+        b = parse_body(UndoBody, body)
+        reason = stepped_up(caller, b.step_up)
+        try:
+            return plane.responses.undo(rollback_id, actor=caller.name, reason=reason, step_up=True)
+        except AlreadyUndone:
+            raise HTTPException(409, "already undone by this node") from None
+        except NotRolledBackHere:
+            raise HTTPException(409, "not rolled back by this node; undo a rollback made elsewhere "
+                                     "at the memory bridge") from None
+        except MemoryLinkOff:
+            raise HTTPException(409, "memory link not configured (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY)") from None
+        except MemoryBridgeError as err:
+            raise HTTPException(502, f"undo failed: {MEMORY_REFUSAL}" if err.refused
+                                else f"memory bridge refused the undo ({err.name})") from None
+        except Exception as err:  # noqa: BLE001 - recorded by the runner; answered with the class name only
+            raise HTTPException(502, f"memory bridge unreachable ({type(err).__name__})") from None
 
     def console_record(caller: TokenEntry, event: str, **extra: Any) -> dict[str, Any]:
         rec = plane.ledger.append(CONSOLE_KIND, {"event": event, "actor": caller.name,

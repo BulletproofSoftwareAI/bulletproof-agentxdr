@@ -885,3 +885,21 @@ def test_the_console_undo_goes_through_the_same_step_up_dialog():
     # One step-up form for release and undo: the token is read and cleared in one place.
     assert js.count("token: $('release-token').value") == 1
     assert 'id="rollbacks"' in (CONSOLE / "index.html").read_text()
+
+
+def test_a_ledger_with_a_rollback_and_an_undo_still_replays(tmp_path, monkeypatch):
+    # Forensic replay (C3.4) re-runs the steps and skips the response records, so a
+    # ledger holding rollbacks and undos verifies and reproduces like any other.
+    from agentxdr.replay import replay_ledger
+
+    c, t, fake = node(tmp_path, monkeypatch)
+    step_id = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).json()["record_id"]
+    [step] = node_rb(c, t)
+    assert step["outcome"] == "rolled_back"
+    assert _undo(c, step["rollback_id"], t["operator"]).status_code == 200
+    public = c.get("/.well-known/agentxdr-node.json").json()["public_key"]
+    export = tmp_path / "export.jsonl"
+    export.write_text(c.get("/v1/ledger/export", headers=H(t["auditor"])).text)
+    report = replay_ledger(export, public)
+    assert report.reproduced and report.steps_replayed == 1, report.to_dict()
+    assert report.steps[0].record_id == step_id and "memory_poisoning" in report.steps[0].replayed

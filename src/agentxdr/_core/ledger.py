@@ -16,12 +16,13 @@ with Postgres when trace volume demands.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from .canonical import canonical_bytes, sha256_tagged, without
 from .crypto import SigningKey, verify
@@ -145,17 +146,32 @@ class Ledger:
 
     def verify(self, public_hex: str) -> Optional[int]:
         """Return the first broken ``seq``, or None if the chain is intact."""
-        prev_hash = GENESIS_HASH
-        for row in self:
-            import json
+        return verify_rows(self, public_hex)
 
+
+def verify_row(row: Any, public_hex: str) -> bool:
+    """One stored row on its own: its hash covers its body and the node key signed it.
+    ``row`` is a stored row (a mapping with ``body``, ``hash`` and ``signature``)."""
+    try:
+        record = json.loads(row["body"])
+        unsigned = without(record, "signature")
+        data = canonical_bytes(unsigned)
+    except (TypeError, ValueError, KeyError):
+        return False
+    return sha256_tagged(data) == row["hash"] and verify(public_hex, data, row["signature"])
+
+
+def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
+    """The first broken ``seq`` of a whole ledger's stored rows in order (from seq 1),
+    or None if the chain is intact. Used by :meth:`Ledger.verify` and by offline checks
+    of a ledger export."""
+    prev_hash = GENESIS_HASH
+    for row in rows:
+        try:
             record = json.loads(row["body"])
-            if record.get("prev_hash") != prev_hash:
-                return row["seq"]
-            unsigned = without(record, "signature")
-            if sha256_tagged(canonical_bytes(unsigned)) != row["hash"]:
-                return row["seq"]
-            if not verify(public_hex, canonical_bytes(unsigned), row["signature"]):
-                return row["seq"]
-            prev_hash = row["hash"]
-        return None
+        except (TypeError, ValueError):
+            return row["seq"]
+        if record.get("prev_hash") != prev_hash or not verify_row(row, public_hex):
+            return row["seq"]
+        prev_hash = row["hash"]
+    return None

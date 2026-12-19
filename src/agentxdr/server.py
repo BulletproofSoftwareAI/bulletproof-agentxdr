@@ -5,6 +5,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /.well-known/agentxdr-node.json  public
   GET  /.well-known/agentdr-node.json   public, same document (pre-0.4.0 path, until 0.5.0)
   GET  /console                        public page; it asks for a token
+  GET  /console/cases                  the same page, opened on the Cases view
   GET  /console/{app.js,console.css}   public static assets (strict CSP)
   POST /v1/ingest/router   ingest              ingest one bulletproof-event-router event
   POST /v1/ingest/otel     ingest              ingest one OTel GenAI span
@@ -23,6 +24,12 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
   GET  /v1/playbooks       reader              the loaded response playbooks
   POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
+  GET  /v1/cases           reader              cases (?status= open | closed)
+  POST /v1/cases           analyst | operator  open a case from alerts and/or sessions (signed case record)
+  GET  /v1/cases/{id}      reader              one case: state, notes, and its timeline from the ledger
+  POST /v1/cases/{id}/notes|links|status  analyst | operator  add a note, link alerts or sessions, close or reopen
+  GET  /v1/cases/{id}/export  reader           the case's records as stored, verifiable offline (recorded)
+                           (case writes: at most Config.case_writes_per_minute per token, else 429)
   GET  /v1/stats           reader              engine, judge and alert counters
   GET  /v1/catalog         reader              the loaded detection catalog
   GET  /v1/whoami          any role            who this token is
@@ -41,20 +48,22 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
 from .alerts import Alerter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
+from .cases import (CASE_KIND, EXPORT_FORMAT, STEP_KINDS, apply_case_record, case_summary, records_digest,
+                    select_case_rows, timeline_entry)
 from .collector import Collector
 from .collector.feeds import FeedPuller
 from .respond.verdicts import BrokerVerdict
@@ -167,6 +176,45 @@ class BulkTriageBody(TriageBody):
     alert_ids: list[str] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
 
 
+#: Case limits: a title, a note, and how many alerts and sessions one request may name.
+CASE_TITLE_MAX = 200
+CASE_NOTE_MAX = 4000
+CASE_ALERTS_MAX = TRIAGE_BULK_MAX
+CASE_TRACES_MAX = 50
+CASE_TIMELINE_MAX = 2000
+_Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+_Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=CASE_NOTE_MAX)]
+
+
+class CaseOpenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=CASE_TITLE_MAX)]
+    alert_ids: list[_Id] = Field(default_factory=list, max_length=CASE_ALERTS_MAX)
+    trace_ids: list[_Id] = Field(default_factory=list, max_length=CASE_TRACES_MAX)
+    note: Optional[_Note] = None
+
+
+class CaseLinkBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    alert_ids: list[_Id] = Field(default_factory=list, max_length=CASE_ALERTS_MAX)
+    trace_ids: list[_Id] = Field(default_factory=list, max_length=CASE_TRACES_MAX)
+
+
+class CaseNoteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: _Note
+
+
+class CaseStatusBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["open", "closed"]
+    note: Optional[_Note] = None
+
+
+class CaseClosed(Exception):
+    """A note or link on a closed case (reopen it first)."""
+
+
 def parse_body(model: type[BaseModel], raw: Any) -> Any:
     """Validate a JSON body, answering 422 with each error's location and message only.
 
@@ -221,6 +269,11 @@ class Plane:
         for r in self.ledger.find("triage"):
             self._triage[json.loads(r["body"])["payload"]["alert_id"]] = {
                 **json.loads(r["body"])["payload"], "record_id": r["record_id"], "ts": r["ts"]}
+        # Cases (C2.6), rebuilt from the signed ``case`` records.
+        self._case_lock = threading.Lock()
+        self._cases: dict[str, dict[str, Any]] = {}
+        for r in self.ledger.find(CASE_KIND):
+            apply_case_record(self._cases, r["record_id"], r["ts"], json.loads(r["body"])["payload"])
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False), config.feeds_path, config.feed_interval_s,
                                 verdict=self.record_verdict)
         if config.broker_url:
@@ -466,6 +519,138 @@ class Plane:
                 out.append({"alert_id": aid, "status": status, "record_id": rec["record_id"], "recorded": True})
             return out
 
+    # --- cases (C2.6) ---------------------------------------------------------------
+
+    def cases(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """Cases, oldest first (by when they were opened); with ``status``, only that status."""
+        with self._case_lock:
+            rows = [case_summary(c) for c in self._cases.values()]
+        if status is not None:
+            rows = [c for c in rows if c["status"] == status]
+        return rows[-limit:]
+
+    def case(self, case_id: str) -> dict[str, Any]:
+        """A case's current state, or KeyError."""
+        with self._case_lock:
+            return case_summary(self._cases[case_id])
+
+    def _check_links(self, alert_ids: list[str], trace_ids: list[str]) -> None:
+        """Every id names an alert record or a session this ledger has seen, or KeyError."""
+        for aid in alert_ids:
+            rec = self.ledger.get(aid)
+            if rec is None or rec["kind"] != "alert":
+                raise KeyError(f"alert {aid[:80]!r}")
+        for tid in trace_ids:
+            if not any(self.ledger.find(k, "$.payload.trace_id", tid) for k in STEP_KINDS):
+                raise KeyError(f"session {tid[:80]!r}")
+
+    def _case_append(self, payload: dict[str, Any]) -> dict[str, Any]:
+        rec = self.ledger.append(CASE_KIND, payload)
+        apply_case_record(self._cases, rec["record_id"], rec["ts"], payload)
+        self.engine.counters["case_" + payload["event"]] += 1
+        return rec
+
+    def _escalate(self, case_id: str, alert_ids: list[str], caller: TokenEntry) -> list[dict[str, Any]]:
+        """Alerts put on a case become ``escalated`` (one triage record each, noting the case)."""
+        with self._triage_lock:
+            todo = [a for a in alert_ids if (self._triage.get(a) or {}).get("status") != "escalated"]
+        return self.triage(todo, "escalated", f"case {case_id}", caller) if todo else []
+
+    @staticmethod
+    def _who(caller: TokenEntry) -> dict[str, Any]:
+        return {"actor": caller.name, "roles": sorted(caller.roles)}
+
+    def open_case(self, title: str, alert_ids: list[str], trace_ids: list[str], note: str | None,
+                  caller: TokenEntry) -> dict[str, Any]:
+        """Open a case (one signed ``case`` record); KeyError for an unknown alert or session."""
+        alert_ids, trace_ids = list(dict.fromkeys(alert_ids)), list(dict.fromkeys(trace_ids))
+        with self._case_lock:
+            self._check_links(alert_ids, trace_ids)
+            rec = self._case_append({"event": "open", "title": title, "alert_ids": alert_ids,
+                                     "trace_ids": trace_ids, "note": note, **self._who(caller)})
+            case = case_summary(self._cases[rec["record_id"]])
+        return {"case": case, "escalated": self._escalate(case["case_id"], alert_ids, caller)}
+
+    def _open_case_or_raise(self, case_id: str) -> dict[str, Any]:
+        case = self._cases[case_id]
+        if case["status"] == "closed":
+            raise CaseClosed(case_id)
+        return case
+
+    def link_case(self, case_id: str, alert_ids: list[str], trace_ids: list[str],
+                  caller: TokenEntry) -> dict[str, Any]:
+        """Add alerts or sessions to an open case; ids already on it are not recorded again."""
+        with self._case_lock:
+            case = self._open_case_or_raise(case_id)
+            self._check_links(alert_ids, trace_ids)
+            new_a = [a for a in dict.fromkeys(alert_ids) if a not in case["alert_ids"]]
+            new_t = [t for t in dict.fromkeys(trace_ids) if t not in case["trace_ids"]]
+            recorded = None
+            if new_a or new_t:
+                recorded = self._case_append({"event": "link", "case_id": case_id, "alert_ids": new_a,
+                                              "trace_ids": new_t, **self._who(caller)})["record_id"]
+            case = case_summary(self._cases[case_id])
+        return {"case": case, "recorded": recorded, "escalated": self._escalate(case_id, new_a, caller)}
+
+    def note_case(self, case_id: str, text: str, caller: TokenEntry) -> dict[str, Any]:
+        with self._case_lock:
+            self._open_case_or_raise(case_id)
+            rec = self._case_append({"event": "note", "case_id": case_id, "text": text, **self._who(caller)})
+            return {"case": case_summary(self._cases[case_id]), "recorded": rec["record_id"]}
+
+    def set_case_status(self, case_id: str, status: str, note: str | None, caller: TokenEntry) -> dict[str, Any]:
+        """Close or reopen; the same status again (with no note) is answered and not recorded."""
+        with self._case_lock:
+            case = self._cases[case_id]
+            if case["status"] == status and not note:
+                return {"case": case_summary(case), "recorded": None}
+            rec = self._case_append({"event": "status", "case_id": case_id, "status": status,
+                                     "previous_status": case["status"], "note": note, **self._who(caller)})
+            return {"case": case_summary(self._cases[case_id]), "recorded": rec["record_id"]}
+
+    def _case_rows(self, case: dict[str, Any]) -> list[dict[str, Any]]:
+        traces = set(case["trace_ids"])
+        for aid in case["alert_ids"]:
+            rec = self.ledger.get(aid)
+            if rec is not None:
+                trace = json.loads(rec["body"])["payload"].get("trace_id")
+                if trace:
+                    traces.add(trace)
+        return select_case_rows((dict(r) for r in self.ledger), case["case_id"], traces, case["alert_ids"])
+
+    def case_detail(self, case_id: str, limit: int) -> dict[str, Any]:
+        """A case, its notes, and its timeline (the newest ``limit`` records of it)."""
+        case = self.case(case_id)
+        entries = [timeline_entry(r) for r in self._case_rows(case)]
+        notes = []
+        for e in entries:
+            p = e["payload"]
+            if e["kind"] != CASE_KIND:
+                continue
+            text = p.get("text") if p.get("event") == "note" else p.get("note")
+            if text:
+                notes.append({"record_id": e["record_id"], "ts": e["ts"], "event": p.get("event"),
+                              "actor": p.get("actor"), "text": text,
+                              **({"status": p["status"]} if p.get("event") == "status" else {})})
+        return {"case": case, "notes": notes, "timeline": entries[-limit:], "total": len(entries),
+                "truncated": len(entries) > limit}
+
+    def case_export(self, case_id: str, caller: TokenEntry) -> dict[str, Any]:
+        """The case's records as stored, and a signed ``export`` record that lists them
+        (count and digest). Verify with :func:`agentxdr.cases.verify_case_export`."""
+        with self._case_lock:
+            case = case_summary(self._cases[case_id])
+            rows = self._case_rows(case)
+            rec = self._case_append({"event": "export", "case_id": case_id, "record_count": len(rows),
+                                     "records_digest": records_digest(rows), **self._who(caller)})
+            export_row = self.ledger.get(rec["record_id"])
+        node_public = self.key.public_hex()
+        return {"format": EXPORT_FORMAT, "case_id": case_id, "case": case,
+                "node": {"component": "agentxdr", "version": __version__, "public_key": node_public},
+                "records": rows, "export_record": export_row,
+                "verify": "agentxdr verify-case <this file> --public-key <the node's public key>; take the key "
+                          "from /.well-known/agentxdr-node.json, not from this file"}
+
 
 def role(*allowed: str):
     """FastAPI dependency: a bearer token holding one of ``allowed`` roles."""
@@ -532,6 +717,27 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                                          f"({used} in the last minute); nothing was recorded",
                                     headers={"Retry-After": str(int(TRIAGE_WINDOW_S))})
             spent.append((now, n))
+
+    # Case writes charged to each token in the last minute (monotonic times), and each
+    # token's last case export.
+    case_spent: dict[str, deque[float]] = {}
+    case_exported: dict[str, float] = {}
+    case_spent_lock = threading.Lock()
+
+    def charge_case(name: str) -> None:
+        """One case write against the token's per-minute budget, or 429 (nothing written)."""
+        limit = config.case_writes_per_minute
+        if limit <= 0:
+            return
+        now = time.monotonic()
+        with case_spent_lock:
+            spent = case_spent.setdefault(name, deque())
+            while spent and now - spent[0] >= TRIAGE_WINDOW_S:
+                spent.popleft()
+            if len(spent) >= limit:
+                raise HTTPException(429, f"at most {limit} case changes per token per minute; nothing was recorded",
+                                    headers={"Retry-After": str(int(TRIAGE_WINDOW_S))})
+            spent.append(now)
 
     @app.middleware("http")
     async def refuse_cross_site_writes(request: Request, call_next):
@@ -644,6 +850,78 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         return {"version": p.version, "containment_link": plane.responses.link.configured,
                 "playbooks": [{"id": pb.id, "signals": list(pb.signals), "actions": list(pb.actions),
                                "description": pb.description} for pb in p.playbooks]}
+
+    def case_call(fn):
+        try:
+            return fn()
+        except KeyError as err:
+            raise HTTPException(404, f"no {str(err.args[0])[:100]}; nothing was recorded") from None
+        except CaseClosed:
+            raise HTTPException(409, "the case is closed; reopen it first") from None
+
+    def known_case(case_id: str) -> None:
+        try:
+            plane.case(case_id)
+        except KeyError:
+            raise HTTPException(404, "no such case") from None
+
+    @app.get("/v1/cases")
+    def cases(limit: int = 100, status: Optional[Literal["open", "closed"]] = None,
+              _c: TokenEntry = reader) -> dict[str, Any]:
+        return {"cases": plane.cases(status, max(1, min(limit, 1000)))}
+
+    @app.post("/v1/cases")
+    def open_case(body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        """Open a case from alerts and/or sessions; its alerts become ``escalated``."""
+        b = parse_body(CaseOpenBody, body)
+        charge_case(caller.name)
+        if b.alert_ids:
+            charge_triage(caller.name, len(set(b.alert_ids)))
+        return case_call(lambda: plane.open_case(b.title, b.alert_ids, b.trace_ids, b.note, caller))
+
+    @app.get("/v1/cases/{case_id}")
+    def case_detail(case_id: str, limit: int = 500, _c: TokenEntry = reader) -> dict[str, Any]:
+        known_case(case_id)
+        return plane.case_detail(case_id, max(1, min(limit, CASE_TIMELINE_MAX)))
+
+    @app.post("/v1/cases/{case_id}/notes")
+    def case_note(case_id: str, body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        known_case(case_id)
+        b = parse_body(CaseNoteBody, body)
+        charge_case(caller.name)
+        return case_call(lambda: plane.note_case(case_id, b.text, caller))
+
+    @app.post("/v1/cases/{case_id}/links")
+    def case_links(case_id: str, body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        known_case(case_id)
+        b = parse_body(CaseLinkBody, body)
+        if not b.alert_ids and not b.trace_ids:
+            raise HTTPException(422, "name at least one alert_ids or trace_ids entry")
+        charge_case(caller.name)
+        if b.alert_ids:
+            charge_triage(caller.name, len(set(b.alert_ids)))
+        return case_call(lambda: plane.link_case(case_id, b.alert_ids, b.trace_ids, caller))
+
+    @app.post("/v1/cases/{case_id}/status")
+    def case_status(case_id: str, body: dict, caller: TokenEntry = triager) -> dict[str, Any]:
+        known_case(case_id)
+        b = parse_body(CaseStatusBody, body)
+        charge_case(caller.name)
+        return case_call(lambda: plane.set_case_status(case_id, b.status, b.note, caller))
+
+    @app.get("/v1/cases/{case_id}/export")
+    def case_export(case_id: str, caller: TokenEntry = reader) -> JSONResponse:
+        """The case's records as stored plus a signed export record; recorded, like a ledger export."""
+        known_case(case_id)
+        now = time.monotonic()
+        with case_spent_lock:
+            last = case_exported.get(caller.name)
+            if config.export_min_interval_s > 0 and last is not None and now - last < config.export_min_interval_s:
+                raise HTTPException(429, "one case export every few seconds per token; try again shortly")
+            case_exported[caller.name] = now
+        doc = case_call(lambda: plane.case_export(case_id, caller))
+        return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="agentxdr-case-{case_id}.json"',
+                                          "Cache-Control": "no-store"})
 
     def stepped_up(caller: TokenEntry, step_up: Optional[StepUpBody]) -> str:
         """The step-up reason for a destructive request, or 403. The one place it is checked."""
@@ -763,6 +1041,11 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.get("/console", include_in_schema=False)
     def console():
+        return FileResponse(console_dir / "index.html", headers=console_headers)
+
+    @app.get("/console/cases", include_in_schema=False)
+    def console_cases():
+        # The same page; it opens on the Cases view when loaded from this path.
         return FileResponse(console_dir / "index.html", headers=console_headers)
 
     @app.get("/console/{asset}", include_in_schema=False)

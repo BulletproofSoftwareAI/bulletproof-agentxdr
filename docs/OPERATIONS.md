@@ -114,10 +114,10 @@ compared in constant time. With no tokens file every protected endpoint answers
 | --- | --- |
 | `ingest` | `POST /v1/ingest/router`, `POST /v1/ingest/otel` |
 | `auditor` | read: `GET /v1/feed`, `GET /v1/records/{id}`, `GET /v1/ledger/verify` and the reads below |
-| `analyst` | everything `auditor` can, plus alert triage (`POST /v1/alerts/{id}/triage`, `POST /v1/alerts/triage`) |
+| `analyst` | everything `auditor` can, plus alert triage (`POST /v1/alerts/{id}/triage`, `POST /v1/alerts/triage`) and cases (`POST /v1/cases`, `POST /v1/cases/{id}/notes`, `/links`, `/status`) |
 | `operator` | everything `analyst` can, plus `POST /v1/release` (with step-up) |
 
-`auditor`, `analyst` and `operator` all read `GET /v1/alerts`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/responses`, `GET /v1/playbooks`, `GET /v1/stats`, `GET /v1/catalog` and `GET /v1/ledger/export` (the ledger as JSON lines, each row as stored, so it verifies offline), and may sign in to the console. Any role reads `GET /v1/whoami`. `analyst` cannot release, change the mode, change playbooks or manage tokens (the node has no API for the last three: the mode and playbooks are configuration, tokens the CLI).
+`auditor`, `analyst` and `operator` all read `GET /v1/alerts`, `GET /v1/cases`, `GET /v1/cases/{id}`, `GET /v1/cases/{id}/export`, `GET /v1/holds`, `GET /v1/verdicts`, `GET /v1/responses`, `GET /v1/playbooks`, `GET /v1/stats`, `GET /v1/catalog` and `GET /v1/ledger/export` (the ledger as JSON lines, each row as stored, so it verifies offline), and may sign in to the console. Any role reads `GET /v1/whoami`. `analyst` cannot release, change the mode, change playbooks or manage tokens (the node has no API for the last three: the mode and playbooks are configuration, tokens the CLI).
 
 ```bash
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
@@ -181,9 +181,59 @@ analyst token cannot write more than 400 triage records a minute. The limit is
 `GET /v1/alerts` gives each alert a `triage` object with its latest status (`new`
 when never triaged, plus `note`, `actor`, `ts` and `record_id` once triaged), and
 `?status=` returns only alerts in that status (the limit applies after the filter).
-The latest status is rebuilt from the ledger at start. `escalated` is a status only:
-there are no cases to link it to yet (Phase 2). Triage changes nothing an agent
-does. `GET /v1/stats` counts `triaged_<status>`.
+The latest status is rebuilt from the ledger at start. An alert put on a case
+becomes `escalated`, with `case <case id>` as the note (see Cases below); setting
+`escalated` by hand links nothing. Triage changes nothing an agent does.
+`GET /v1/stats` counts `triaged_<status>`.
+
+### Cases
+
+A case is an analyst's working file on one incident (C2.6). Everything about it is
+a signed `case` record on the ledger, so it is rebuilt at start like triage, and
+an auditor can see who opened, noted, closed or exported it.
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `GET /v1/cases` | reader | cases, with `?status=open` or `closed` |
+| `POST /v1/cases` | analyst, operator | `{"title", "alert_ids": [...], "trace_ids": [...], "note"}`: open a case from alerts and/or sessions (trace ids); the case id is its `open` record's id |
+| `GET /v1/cases/{id}` | reader | the case, its notes, and its timeline (`?limit=`, newest 500 by default, up to 2000) |
+| `POST /v1/cases/{id}/notes` | analyst, operator | `{"text"}`: a note |
+| `POST /v1/cases/{id}/links` | analyst, operator | more `alert_ids` and/or `trace_ids` |
+| `POST /v1/cases/{id}/status` | analyst, operator | `{"status": "closed" or "open", "note"}`: close or reopen |
+| `GET /v1/cases/{id}/export` | reader | the case's records as stored, plus a signed export record |
+
+Rules: a title is 1 to 200 characters, a note 1 to 4000; one request names at most
+200 alerts and 50 sessions. An id that is not an alert record, or a trace this node
+has never seen a step or check for, is 404 and nothing is recorded. A closed case
+takes no notes or links (409) until it is reopened. Linking ids already on the case,
+or setting the status it already has with no note, is answered and not recorded.
+Alerts put on a case are triaged `escalated` (one `triage` record each, note
+`case <id>`) unless they already are, and count against the token's triage budget.
+Each token may make 120 case changes a minute (`Config.case_writes_per_minute`, `0`
+off, no environment variable; 429 with `Retry-After: 60` and nothing recorded) and
+one case export every 10 seconds.
+
+**Timeline.** Built from the ledger when asked, never stored: every step and hold
+check of the case's sessions (its trace ids and the sessions of its alerts), their
+detections, alerts, holds and responses, the verdicts on those holds, the triage of
+the case's alerts, and the case's own records, in ledger order.
+
+**Export and verification.** `GET /v1/cases/{id}/export` answers a JSON document
+(`format: agentxdr.case-export/v1`) carrying each timeline record as stored (body,
+hash, previous hash, signature) and a signed `export` record listing how many
+records it carries and the digest of their `[seq, hash]` list. Check it with:
+
+```bash
+agentxdr verify-case agentxdr-case-<id>.json --public-key <node public key> --ledger <ledger.db or a GET /v1/ledger/export file>
+```
+
+Take the public key from `/.well-known/agentxdr-node.json` (or run it on the node,
+where it reads the node key and `ledger.db` by default); the copy inside the export is
+not trusted. It exits 0 when every record's hash and the node's signature verify,
+the signed count and digest match the records carried (so a record altered, added
+or left out fails), and, with a ledger, that ledger is an intact chain holding each
+exported record at its sequence number. `--no-ledger` checks the export on its own.
+The same check is `agentxdr.cases.verify_case_export` in Python.
 
 Restart `agentxdr serve` after adding a token. `/health`,
 `/.well-known/agentxdr-node.json` and the `/console` page itself stay public; the
@@ -210,9 +260,9 @@ broker and the CLI send neither header and are not affected.
 
 `/console` is built on the APIs above (`/health`, `/v1/stats`, `/v1/alerts`,
 `/v1/feed`, `/v1/catalog`, `/v1/ledger/verify`, `/v1/holds`, `/v1/verdicts`,
-`/v1/responses`, `/v1/playbooks`). What it shows follows the roles the node
+`/v1/responses`, `/v1/playbooks`, `/v1/cases`). What it shows follows the roles the node
 returns at sign-in: an auditor sees a read-only view, an analyst also gets the
-triage controls, an operator also gets Release. Controls a role cannot use are
+triage and case controls, an operator also gets Release. Controls a role cannot use are
 hidden or disabled; the node checks every request regardless.
 
 - **Status tiles**: alerts by severity, sessions with detections, judge health
@@ -222,11 +272,17 @@ hidden or disabled; the node checks every request regardless.
   status (on the alerts loaded, the newest 200); select a row to open its session.
   Analysts and operators get a Triage button per alert (status and an optional
   note) and checkboxes with "Acknowledge selected" (and "Set status…") for up to
-  200 alerts at once.
+  200 alerts at once, and "Open case…" for the selected alerts.
+- **Cases** (also at `/console/cases`, which opens the page on this view): open,
+  closed or all cases; the selected case's alerts, sessions, notes and timeline (each
+  record with its sequence number and hash). Analysts and operators open cases (New
+  case, from selected alerts, or from a session), add notes, and close or reopen
+  them; anyone signed in can Export, which downloads the export to check with
+  `agentxdr verify-case`.
 - **Sessions**: agent-events grouped by trace, each step with origin,
   consequence, sink and data sensitivity, and its detections (signal, tier,
   severity, judge confidence, framework mapping). Sessions come from the last
-  500 ledger records.
+  500 ledger records. Analysts and operators can open a case for a session.
 - **Holds**: each held (enforce) or would-hold (shadow) step with its reasons,
   and the broker verdict linked to it, if a person has given one (`GET /v1/holds`
   now returns each hold's own record id as `hold_id`, the `hold_record_id` a
@@ -244,7 +300,7 @@ hidden or disabled; the node checks every request regardless.
   webhook) with its detail.
 
 It refreshes every 15 seconds while visible. Its only writes are sign-in,
-sign-out, triage and release, each a signed record. The page is
+sign-out, triage, cases and release, each a signed record. The page is
 served with a strict Content-Security-Policy (`script-src 'self'`, no inline
 script or style, `connect-src 'self'`, `frame-ancestors 'none'`), and renders
 every ledger value as text, never as HTML.

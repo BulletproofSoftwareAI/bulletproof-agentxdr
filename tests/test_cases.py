@@ -1,0 +1,415 @@
+"""C2.6: case management. A case, its timeline from the ledger, notes, and an export that
+verifies against the signed ledger (and fails with one altered record).
+
+Every route has a firing test and a negative control: the role that may not, the unknown
+id, the closed case, the altered export.
+"""
+
+import copy
+import json
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agentxdr.auth import add_token
+from agentxdr.cases import EXPORT_FORMAT, load_ledger_rows, records_digest, verify_case_export
+from agentxdr.cli import main as cli_main
+from agentxdr.config import Config
+from agentxdr.server import build_app
+
+ROLES_UNDER_TEST = ("ingest", "auditor", "analyst", "operator")
+
+
+def _span(trace="trc_a", span="spn_1", agent="agent-x", exfil=True):
+    attrs = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "upload" if exfil else "search",
+             "gen_ai.agent.id": agent, "bulletproof.token_id": "tok_1", "bulletproof.consequence": "reversible"}
+    if exfil:
+        attrs |= {"bulletproof.sink_trust": "untrusted", "bulletproof.data_sensitivity": "secret"}
+    return {"context": {"trace_id": trace, "span_id": span}, "start_time": "2026-12-18T00:00:00Z", "attributes": attrs}
+
+
+def H(tok):
+    return {"Authorization": f"Bearer {tok}"}
+
+
+def _cfg(tmp_path, **kw):
+    return Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None, **kw)
+
+
+@pytest.fixture
+def node(tmp_path):
+    cfg = _cfg(tmp_path)
+    toks = {r: add_token(cfg.tokens_path, r, [r]) for r in ROLES_UNDER_TEST}
+    return TestClient(build_app(cfg)), toks, cfg
+
+
+def seed(c, t):
+    """Two sessions: trc_a with an exfiltration alert and a clean step, trc_b with its own alert."""
+    for body in (_span("trc_a", "spn_1"), _span("trc_a", "spn_2", exfil=False), _span("trc_b", "spn_3", agent="agent-y")):
+        assert c.post("/v1/ingest/otel", json=body, headers=H(t["ingest"])).status_code == 200
+    alerts = c.get("/v1/alerts", headers=H(t["auditor"])).json()["alerts"]
+    by_trace = {a["trace_id"]: a["alert_id"] for a in alerts}
+    assert set(by_trace) == {"trc_a", "trc_b"}
+    return by_trace
+
+
+def head(c, t):
+    return len(c.get("/v1/feed?limit=100000&include_console=true", headers=H(t["auditor"])).json()["events"])
+
+
+def open_case(c, t, who="analyst", **body):
+    body.setdefault("title", "Exfiltration from agent-x")
+    r = c.post("/v1/cases", json=body, headers=H(t[who]))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+# --- open --------------------------------------------------------------------------
+
+
+def test_analyst_opens_a_case_from_an_alert_and_the_alert_is_escalated(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    r = open_case(c, t, alert_ids=[alerts["trc_a"]], note="looks like a real upload of secrets")
+    case = r["case"]
+    assert case["status"] == "open" and case["opened_by"] == "analyst" and case["alert_ids"] == [alerts["trc_a"]]
+    rec = c.get(f"/v1/records/{case['case_id']}", headers=H(t["auditor"])).json()
+    p = json.loads(rec["body"])["payload"]
+    assert rec["kind"] == "case" and p["event"] == "open" and p["actor"] == "analyst" and p["roles"] == ["analyst"]
+    tri = {a["alert_id"]: a["triage"] for a in c.get("/v1/alerts", headers=H(t["auditor"])).json()["alerts"]}
+    assert tri[alerts["trc_a"]]["status"] == "escalated" and tri[alerts["trc_a"]]["note"] == f"case {case['case_id']}"
+    # Negative control: the alert not put on the case is untouched.
+    assert tri[alerts["trc_b"]]["status"] == "new"
+    assert c.get("/v1/cases", headers=H(t["auditor"])).json()["cases"] == [case]
+
+
+def test_operator_opens_a_case_from_a_session(node):
+    c, t, _ = node
+    seed(c, t)
+    case = open_case(c, t, who="operator", trace_ids=["trc_b"])["case"]
+    assert case["trace_ids"] == ["trc_b"] and case["opened_by"] == "operator"
+
+
+@pytest.mark.parametrize("who,code", [("auditor", 403), ("ingest", 403), (None, 401)])
+def test_only_analyst_and_operator_open_cases(node, who, code):
+    c, t, _ = node
+    alerts = seed(c, t)
+    before = head(c, t)
+    r = c.post("/v1/cases", json={"title": "x", "alert_ids": [alerts["trc_a"]]}, headers=H(t[who]) if who else {})
+    assert r.status_code == code
+    assert head(c, t) == before
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"title": "x", "alert_ids": ["rec_nope"]}, 404),
+    ({"title": "x", "trace_ids": ["trc_never_seen"]}, 404),
+    ({"title": "   "}, 422),
+    ({"title": "x" * 201}, 422),
+    ({"title": "x", "extra": 1}, 422),
+    ({"title": "x", "alert_ids": ["a"] * 201}, 422),
+])
+def test_bad_or_unknown_case_input_records_nothing(node, body, code):
+    c, t, _ = node
+    seed(c, t)
+    before = head(c, t)
+    r = c.post("/v1/cases", json=body, headers=H(t["analyst"]))
+    assert r.status_code == code, r.text
+    assert head(c, t) == before
+    assert c.get("/v1/cases", headers=H(t["auditor"])).json()["cases"] == []
+
+
+def test_a_rejected_case_body_is_not_echoed(node):
+    c, t, _ = node
+    r = c.post("/v1/cases", json={"title": "x", "note": "y" * 5000, "secretish": "adr_not_a_real_token"},
+               headers=H(t["analyst"]))
+    assert r.status_code == 422 and "adr_not_a_real_token" not in r.text and "yyyy" not in r.text
+
+
+def test_an_alert_id_must_be_an_alert_record(node):
+    c, t, _ = node
+    seed(c, t)
+    step = c.get("/v1/feed", headers=H(t["auditor"])).json()["events"][0]["record_id"]
+    r = c.post("/v1/cases", json={"title": "x", "alert_ids": [step]}, headers=H(t["analyst"]))
+    assert r.status_code == 404
+
+
+# --- timeline ------------------------------------------------------------------------
+
+
+def test_timeline_is_the_sessions_records_and_the_cases_own(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]])["case"]["case_id"]
+    d = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()
+    kinds = [e["kind"] for e in d["timeline"]]
+    traces = {e["payload"].get("trace_id") for e in d["timeline"] if e["kind"] in ("agent_event", "alert", "hold")}
+    # Both steps of trc_a, the detection and alert of its exfiltration, its hold, the
+    # escalation triage, and the case's own open record, in ledger order.
+    assert kinds.count("agent_event") == 2 and "detections" in kinds and "alert" in kinds
+    assert "hold" in kinds and kinds[-2:] == ["case", "triage"], kinds
+    assert traces == {"trc_a"}, "trc_b's records are not on this case"
+    seqs = [e["seq"] for e in d["timeline"]]
+    assert seqs == sorted(seqs) and d["total"] == len(seqs) and d["truncated"] is False
+
+
+def test_linking_a_session_adds_its_records_once(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]])["case"]["case_id"]
+    before = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()["total"]
+    r = c.post(f"/v1/cases/{cid}/links", json={"trace_ids": ["trc_b"]}, headers=H(t["analyst"]))
+    assert r.status_code == 200 and r.json()["recorded"]
+    d = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()
+    assert d["case"]["trace_ids"] == ["trc_b"] and d["total"] > before
+    assert "trc_b" in {e["payload"].get("trace_id") for e in d["timeline"]}
+    # Repeating the link is answered and not recorded again.
+    n = head(c, t)
+    again = c.post(f"/v1/cases/{cid}/links", json={"trace_ids": ["trc_b"]}, headers=H(t["analyst"])).json()
+    assert again["recorded"] is None and head(c, t) == n
+    assert c.post(f"/v1/cases/{cid}/links", json={}, headers=H(t["analyst"])).status_code == 422
+
+
+def test_timeline_limit_keeps_the_newest(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]])["case"]["case_id"]
+    d = c.get(f"/v1/cases/{cid}?limit=2", headers=H(t["auditor"])).json()
+    assert len(d["timeline"]) == 2 and d["truncated"] is True and d["total"] > 2
+
+
+def test_unknown_case_is_404(node):
+    c, t, _ = node
+    for path in ("/v1/cases/rec_nope", "/v1/cases/rec_nope/export"):
+        assert c.get(path, headers=H(t["auditor"])).status_code == 404
+    for path, body in (("notes", {"text": "x"}), ("links", {"trace_ids": ["x"]}), ("status", {"status": "closed"})):
+        assert c.post(f"/v1/cases/rec_nope/{path}", json=body, headers=H(t["analyst"])).status_code == 404
+
+
+# --- notes and status ----------------------------------------------------------------
+
+
+def test_notes_are_signed_and_listed(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]], note="first look")["case"]["case_id"]
+    r = c.post(f"/v1/cases/{cid}/notes", json={"text": "  the sink is a paste site  "}, headers=H(t["operator"]))
+    assert r.status_code == 200
+    rec = c.get(f"/v1/records/{r.json()['recorded']}", headers=H(t["auditor"])).json()
+    p = json.loads(rec["body"])["payload"]
+    assert p == {"event": "note", "case_id": cid, "text": "the sink is a paste site", "actor": "operator",
+                 "roles": ["operator"]}
+    notes = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()["notes"]
+    assert [(n["actor"], n["text"]) for n in notes] == [("analyst", "first look"), ("operator", "the sink is a paste site")]
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": "x"}, headers=H(t["auditor"])).status_code == 403
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": ""}, headers=H(t["analyst"])).status_code == 422
+
+
+def test_a_closed_case_takes_no_notes_until_reopened(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]])["case"]["case_id"]
+    r = c.post(f"/v1/cases/{cid}/status", json={"status": "closed", "note": "contained and reviewed"},
+               headers=H(t["analyst"]))
+    assert r.status_code == 200 and r.json()["case"]["status"] == "closed"
+    n = head(c, t)
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": "late"}, headers=H(t["analyst"])).status_code == 409
+    assert c.post(f"/v1/cases/{cid}/links", json={"trace_ids": ["trc_b"]}, headers=H(t["analyst"])).status_code == 409
+    assert head(c, t) == n
+    # Closing again is not recorded twice.
+    assert c.post(f"/v1/cases/{cid}/status", json={"status": "closed"}, headers=H(t["analyst"])).json()["recorded"] is None
+    assert c.get("/v1/cases?status=closed", headers=H(t["auditor"])).json()["cases"][0]["case_id"] == cid
+    assert c.get("/v1/cases?status=open", headers=H(t["auditor"])).json()["cases"] == []
+    assert c.post(f"/v1/cases/{cid}/status", json={"status": "open"}, headers=H(t["analyst"])).status_code == 200
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": "reopened: more found"}, headers=H(t["analyst"])).status_code == 200
+    notes = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()["notes"]
+    assert [n["text"] for n in notes] == ["contained and reviewed", "reopened: more found"]
+    assert c.post(f"/v1/cases/{cid}/status", json={"status": "archived"}, headers=H(t["analyst"])).status_code == 422
+
+
+def test_cases_survive_a_restart(tmp_path):
+    cfg = _cfg(tmp_path)
+    t = {r: add_token(cfg.tokens_path, r, [r]) for r in ROLES_UNDER_TEST}
+    c = TestClient(build_app(cfg))
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]])["case"]["case_id"]
+    c.post(f"/v1/cases/{cid}/links", json={"trace_ids": ["trc_b"]}, headers=H(t["analyst"]))
+    c.post(f"/v1/cases/{cid}/notes", json={"text": "kept"}, headers=H(t["analyst"]))
+    c.post(f"/v1/cases/{cid}/status", json={"status": "closed"}, headers=H(t["analyst"]))
+    before = c.get("/v1/cases", headers=H(t["auditor"])).json()["cases"]
+    c2 = TestClient(build_app(cfg))
+    assert c2.get("/v1/cases", headers=H(t["auditor"])).json()["cases"] == before
+    assert before[0]["status"] == "closed" and before[0]["notes"] == 1 and before[0]["trace_ids"] == ["trc_b"]
+
+
+def test_case_writes_are_rate_limited_per_token(tmp_path):
+    cfg = _cfg(tmp_path, case_writes_per_minute=2)
+    t = {r: add_token(cfg.tokens_path, r, [r]) for r in ROLES_UNDER_TEST}
+    c = TestClient(build_app(cfg))
+    seed(c, t)
+    cid = open_case(c, t, trace_ids=["trc_a"])["case"]["case_id"]
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": "one"}, headers=H(t["analyst"])).status_code == 200
+    n = head(c, t)
+    r = c.post(f"/v1/cases/{cid}/notes", json={"text": "two"}, headers=H(t["analyst"]))
+    assert r.status_code == 429 and r.headers["retry-after"] == "60" and head(c, t) == n
+    # Another token has its own budget.
+    assert c.post(f"/v1/cases/{cid}/notes", json={"text": "two"}, headers=H(t["operator"])).status_code == 200
+
+
+# --- export --------------------------------------------------------------------------
+
+
+def _export(c, t, cid, who="auditor"):
+    r = c.get(f"/v1/cases/{cid}/export", headers=H(t[who]))
+    assert r.status_code == 200, r.text
+    assert "attachment" in r.headers["content-disposition"] and r.headers["cache-control"] == "no-store"
+    return r.json()
+
+
+def _ledger(cfg):
+    return load_ledger_rows(cfg.ledger_path)
+
+
+def _public(c):
+    return c.get("/.well-known/agentxdr-node.json").json()["public_key"]
+
+
+@pytest.fixture
+def exported(node):
+    c, t, cfg = node
+    alerts = seed(c, t)
+    cid = open_case(c, t, alert_ids=[alerts["trc_a"]], note="first look")["case"]["case_id"]
+    c.post(f"/v1/cases/{cid}/notes", json={"text": "the sink is a paste site"}, headers=H(t["analyst"]))
+    doc = _export(c, t, cid)
+    return c, t, cfg, cid, doc
+
+
+def test_export_verifies_against_the_signed_ledger(exported):
+    c, t, cfg, cid, doc = exported
+    assert doc["format"] == EXPORT_FORMAT and doc["case_id"] == cid
+    d = c.get(f"/v1/cases/{cid}?limit=2000", headers=H(t["auditor"])).json()
+    # The export carries the case's whole timeline as it stood (the export record comes after).
+    assert [r["seq"] for r in doc["records"]] == [e["seq"] for e in d["timeline"] if e["seq"] < doc["export_record"]["seq"]]
+    v = verify_case_export(doc, _public(c), _ledger(cfg))
+    assert v.ok and v.against_ledger and v.records == len(doc["records"]), v.problems
+    p = json.loads(doc["export_record"]["body"])["payload"]
+    assert p["event"] == "export" and p["actor"] == "auditor" and p["record_count"] == len(doc["records"])
+    # The export is itself on the ledger and on the case.
+    assert c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()["case"]["exports"] == 1
+
+
+def _alter_body(row, old, new):
+    assert old in row["body"]
+    row["body"] = row["body"].replace(old, new)
+
+
+def test_export_with_one_altered_record_fails(exported):
+    c, t, cfg, _cid, doc = exported
+    bad = copy.deepcopy(doc)
+    note = next(r for r in bad["records"] if '"text":"the sink is a paste site"' in r["body"])
+    _alter_body(note, "paste site", "known partner")
+    v = verify_case_export(bad, _public(c), _ledger(cfg))
+    assert not v.ok and any("hash or signature" in p for p in v.problems), v.problems
+
+
+def test_export_with_an_altered_record_and_its_hash_recomputed_fails(exported):
+    from agentxdr._core.canonical import canonical_bytes, sha256_tagged
+    c, t, cfg, _cid, doc = exported
+    bad = copy.deepcopy(doc)
+    row = bad["records"][0]
+    body = json.loads(row["body"])
+    body["payload"]["trace_id"] = "trc_other"
+    row["body"] = canonical_bytes(body).decode()
+    row["hash"] = sha256_tagged(canonical_bytes(body))
+    assert not verify_case_export(bad, _public(c)).ok  # the node's signature no longer matches
+
+
+def test_export_with_a_record_left_out_fails(exported):
+    c, _t, cfg, _cid, doc = exported
+    bad = copy.deepcopy(doc)
+    del bad["records"][1]
+    v = verify_case_export(bad, _public(c), _ledger(cfg))
+    assert not v.ok and any("digest" in p for p in v.problems), v.problems
+
+
+def test_export_with_a_foreign_record_added_fails(exported):
+    c, t, cfg, _cid, doc = exported
+    bad = copy.deepcopy(doc)
+    other = next(r for r in _ledger(cfg) if r["seq"] not in {x["seq"] for x in doc["records"]}
+                 and r["seq"] < doc["export_record"]["seq"])
+    bad["records"] = sorted([*bad["records"], other], key=lambda r: r["seq"])
+    assert not verify_case_export(bad, _public(c), _ledger(cfg)).ok
+
+
+def test_export_fails_with_another_nodes_key(exported):
+    from agentxdr._core.crypto import SigningKey
+    _c, _t, cfg, _cid, doc = exported
+    v = verify_case_export(doc, SigningKey.generate().public_hex(), _ledger(cfg))
+    assert not v.ok
+
+
+def test_export_fails_against_a_ledger_with_one_altered_record(exported):
+    c, _t, cfg, _cid, doc = exported
+    raw = sqlite3.connect(str(cfg.ledger_path))
+    raw.execute("DROP TRIGGER records_no_update")
+    raw.execute("UPDATE records SET body = replace(body, '\"tool\"', '\"tooL\"') WHERE seq = 1")
+    raw.commit()
+    raw.close()
+    v = verify_case_export(doc, _public(c), _ledger(cfg))
+    assert not v.ok and any("ledger itself is broken at seq 1" in p for p in v.problems), v.problems
+    # Negative control: the export alone still verifies; it is the ledger that broke.
+    assert verify_case_export(doc, _public(c)).ok
+
+
+def test_export_digest_matches_the_records_it_carries(exported):
+    _c, _t, _cfg, _cid, doc = exported
+    assert json.loads(doc["export_record"]["body"])["payload"]["records_digest"] == records_digest(doc["records"])
+
+
+def test_exports_are_rate_limited_and_any_reader_may_export(exported):
+    c, t, _cfg, cid, _doc = exported
+    assert c.get(f"/v1/cases/{cid}/export", headers=H(t["auditor"])).status_code == 429
+    assert c.get(f"/v1/cases/{cid}/export", headers=H(t["analyst"])).status_code == 200
+    assert c.get(f"/v1/cases/{cid}/export", headers=H(t["ingest"])).status_code == 403
+    assert c.get(f"/v1/cases/{cid}/export").status_code == 401
+
+
+def test_cli_verify_case(exported, tmp_path, capsys):
+    c, t, cfg, _cid, doc = exported
+    good = tmp_path / "case.json"
+    good.write_text(json.dumps(doc))
+    ledger_export = tmp_path / "ledger.jsonl"
+    ledger_export.write_text(c.get("/v1/ledger/export", headers=H(t["operator"])).text)
+    pub = _public(c)
+    assert cli_main(["verify-case", str(good), "--public-key", pub, "--ledger", str(cfg.ledger_path)]) == 0
+    assert cli_main(["verify-case", str(good), "--public-key", pub, "--ledger", str(ledger_export)]) == 0
+    assert "verified against the ledger" in capsys.readouterr().out
+    bad = copy.deepcopy(doc)
+    _alter_body(next(r for r in bad["records"] if "paste site" in r["body"]), "paste site", "known partner")
+    badf = tmp_path / "bad.json"
+    badf.write_text(json.dumps(bad))
+    assert cli_main(["verify-case", str(badf), "--public-key", pub, "--ledger", str(cfg.ledger_path)]) == 1
+    assert "FAILED" in capsys.readouterr().err
+
+
+def test_console_cases_path_serves_the_console(node):
+    c, _t, _cfg = node
+    r = c.get("/console/cases")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert r.text == c.get("/console").text
+
+
+def test_export_fails_against_an_intact_ledger_that_holds_other_records(exported, tmp_path):
+    # A ledger rewritten by the key holder is an intact chain, but not the one the case was
+    # exported from: each exported record must be the record that ledger holds at its seq.
+    from agentxdr._core.crypto import SigningKey
+    from agentxdr._core.ledger import Ledger
+    c, _t, cfg, _cid, doc = exported
+    other = Ledger(tmp_path / "rewritten.db", SigningKey.load(cfg.key_path))
+    for i in range(doc["export_record"]["seq"]):
+        other.append("agent_event", {"n": i})
+    rows = load_ledger_rows(tmp_path / "rewritten.db")
+    v = verify_case_export(doc, _public(c), rows)
+    assert not v.ok and any("not the record the ledger holds" in p for p in v.problems), v.problems
+    assert not any("ledger itself is broken" in p for p in v.problems)

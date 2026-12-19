@@ -27,6 +27,26 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
 
+### Added (Phase 3: SIEM federation, C3.2)
+
+- **Alert export to OpenTelemetry and syslog**, both off by default:
+  - `AGENTXDR_SIEM_OTLP_URL` (+ `AGENTXDR_SIEM_OTLP_HEADERS`) POSTs each alert as an
+    OTLP/HTTP JSON log record;
+  - `AGENTXDR_SIEM_SYSLOG_URL` (`udp://`, `tcp://`, `tls://`; + `_FACILITY`, `_CA_FILE`)
+    sends each alert as an RFC 5424 message, octet-counted on TCP and TLS.
+- **Exported alerts are the signed `alert` records**, with their ledger `seq` and
+  `hash` and the record time. Export is best effort. Each sink has its own bounded queue
+  and thread, so it never blocks ingest and a slow sink never holds up the other.
+  Counters are in `/v1/stats` (`siem_*`), and `/health` has `siem_otlp` and
+  `siem_syslog` checks. A bad setting (URL, port, header value or CA bundle) stops the
+  node at start.
+- **Caller values cannot forge syslog messages.** Control characters in `agent_id` or
+  `trace_id` are escaped in structured data. Only a valid W3C trace id becomes the
+  OTLP `traceId`. On UDP, an alert too large for one datagram is cut to fit.
+- **No product-specific wiring.** Any collector or SIEM that reads OTLP or syslog
+  takes the alerts from there. Tests use a local collector stand-in and UDP, TCP and
+  TLS syslog sinks, and show that nothing is sent with export off.
+
 ### Security (admin consoles plan, Phase 0)
 
 - **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives

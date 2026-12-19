@@ -18,6 +18,7 @@ the `agentxdr-data` volume. Settings are environment variables, set in `.env` be
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `alert_webhook` | no | `off` if not configured; `degraded` after a failed delivery |
+| `siem_otlp`, `siem_syslog` | no | `off` if not configured; `degraded` after a failed export (see [SIEM export](#siem-export)) |
 
 The worst check wins, and `off` never lowers the status: AgentXDR alone is `ok`. Details
 carry counts and error class names only, never URLs, tokens or content. `ok` and `mode`
@@ -56,6 +57,11 @@ Environment:
 | `AGENTXDR_ALERT_THRESHOLD` | `high` | lowest severity that becomes an alert: `low`, `medium`, `high` |
 | `AGENTXDR_ALERT_WEBHOOK` | — | POST each alert here in the event-router wire shape |
 | `AGENTXDR_ALERT_WEBHOOK_TOKEN` | — | bearer token for that webhook |
+| `AGENTXDR_SIEM_OTLP_URL` | — (off) | export each alert as an OTLP/HTTP JSON log record to this URL, e.g. `http://collector:4318/v1/logs` |
+| `AGENTXDR_SIEM_OTLP_HEADERS` | — | headers for that export, `key=value,key2=value2` (the `OTEL_EXPORTER_OTLP_HEADERS` form, values URL-decoded), e.g. `authorization=Bearer%20<token>` |
+| `AGENTXDR_SIEM_SYSLOG_URL` | — (off) | export each alert as an RFC 5424 syslog message: `udp://host[:514]`, `tcp://host[:601]` or `tls://host[:6514]` |
+| `AGENTXDR_SIEM_SYSLOG_FACILITY` | `local0` | syslog facility name (`auth`, `authpriv`, `daemon`, `local0`…`local7`, …) |
+| `AGENTXDR_SIEM_SYSLOG_CA_FILE` | system CAs | CA bundle that verifies a `tls://` receiver's certificate |
 | `AGENTXDR_CONSOLE_IDLE_MINUTES` | `15` | console signs out after this many minutes without a person's input (pointer, key, wheel, touch); background refresh does not count; `0` = off, at most `1440` |
 | `AGENTXDR_CONSOLE_ORIGINS` | — | comma-separated exact origins (`scheme://host[:port]`) allowed to send writes when a proxy in front rewrites `Host`; same-origin use needs nothing |
 
@@ -68,7 +74,8 @@ entry's severity, framework mapping, response hint and thresholds live there,
 and every detection record carries the catalog version. `GET /v1/catalog`
 shows the loaded catalog; `GET /v1/stats` shows the graph backend, judge model
 and counters (`judged`, `judge_unavailable`, `judge_unparseable`, `alerts`,
-`alerts_delivered`, `alerts_failed`, `alerts_dropped`). Watch
+`alerts_delivered`, `alerts_failed`, `alerts_dropped`, and the `siem_*` counters
+when [SIEM export](#siem-export) is on). Watch
 `judge_unavailable`: a down judge never blocks ingest, it only stops tier 3.
 
 ### Delegation (A2A) detections
@@ -142,6 +149,59 @@ That is why all six rules only alert.
 The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and
 tool content off the host.
+
+## SIEM export
+
+Alerts can go to any SIEM that reads OpenTelemetry logs or syslog. Both exports are
+off until configured, and both can be on at once. A setting that does not parse stops
+the node at start, rather than leaving it to run without export. That includes a bad
+URL or port, a header value that is not visible ASCII or that names a header the
+exporter sets itself (such as `content-type`), and a CA bundle that cannot be read.
+
+- **OTLP** (`AGENTXDR_SIEM_OTLP_URL`): one OTLP/HTTP JSON `ExportLogsServiceRequest` per
+  alert, holding one log record. Resource `service.name=agentxdr`; scope
+  `agentxdr.alerts`; `severityNumber` 17/13/9 for high/medium/low. The attributes are
+  `event.name=agentxdr.alert`, `agentxdr.alert_id`, `agentxdr.record_id` (the step),
+  `agentxdr.trace_id`, `agentxdr.agent_id`, `agentxdr.severity`, `agentxdr.mode`,
+  `agentxdr.signals` (array), `agentxdr.ledger.seq` and `agentxdr.ledger.hash`. The body
+  is the alert as JSON. Point it at an OpenTelemetry Collector (`otlphttp` receiver)
+  and route it on from there.
+- **Syslog** (`AGENTXDR_SIEM_SYSLOG_URL`): one RFC 5424 message per alert, with
+  APP-NAME `agentxdr` and MSGID `alert`. Severity is error/warning/notice for
+  high/medium/low. The structured data `[agentxdr@32473 …]` carries the same ids, the
+  signals, `seq` and `hash`, and the message is the alert as JSON (UTF-8, with a BOM).
+  - **Transports.** TCP and TLS use octet-counted framing (RFC 6587/5425); TLS verifies
+    the receiver's certificate and name. On UDP, an alert over 8192 bytes is sent
+    without its detections list and marked `truncated="detections"`.
+  - **Structured-data id.** 32473 is the enterprise number IANA reserves for examples;
+    rewrite it in the receiver if your site needs its own.
+
+Exported alerts are exactly the signed `alert` records (`GET /v1/alerts`), so the
+`seq` and `hash` in a SIEM entry can be checked against the ledger
+(`GET /v1/ledger/export`). Nothing else is exported. Alerts carry ids, signals and
+digests, never prompt or tool content.
+
+Export is best effort, like the webhook. Each sink has its own bounded queue (1000)
+and thread, so export never holds up ingest, and a slow or down sink never holds up
+the other one.
+- **Counters** (`GET /v1/stats`): per sink, `siem_otlp_sent` / `_failed` / `_dropped`
+  and `siem_syslog_sent` / `_failed` / `_dropped`. `_dropped` counts alerts that
+  arrived while that sink's queue was full.
+- **Health:** a failed send makes `siem_otlp` or `siem_syslog` `degraded` in
+  `/health` until the next success.
+- **Retries:** a failed send is not retried. Before each send, a TCP or TLS stream the
+  receiver has closed is detected and reopened. A send on an open stream that fails
+  is tried once more on a new one.
+- **Shutdown:** the node sends what is queued for up to 5 seconds in all, then stops;
+  what is left is counted as dropped.
+- **Backfill:** the ledger stays the record of truth. Page `GET /v1/alerts` to
+  backfill a SIEM after an outage.
+- **Timestamps:** an export carries the alert record's time (when the node signed
+  it), not the time it was sent.
+- **Field safety:** `agent_id` and `trace_id` are the sender's own values. In syslog
+  structured data, their control characters are written as escapes, so a value cannot
+  start a new message. On UDP, an alert still too large without its detections has
+  its free-text ids cut to 256 characters (`truncated="detections,fields"`).
 
 ## Feeds
 
@@ -374,7 +434,7 @@ hidden or disabled; the node checks every request regardless.
 - **Catalog**: the loaded detection catalog and its version.
 - **Health**: the `/health` document: overall status, mode, version and each
   check (ledger, judge, broker feed, event-router feed, containment link, alert
-  webhook) with its detail.
+  webhook, SIEM OTLP and syslog export) with its detail.
 
 It refreshes every 15 seconds while visible. Its only writes are sign-in,
 sign-out, triage, cases and release, each a signed record. The page is

@@ -61,6 +61,7 @@ from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
 from .alerts import Alerter
+from .siem import SiemExporter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
                     timeline_entry)
@@ -247,6 +248,9 @@ class Plane:
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
         self.alerter = Alerter(config.alert_threshold, config.alert_webhook, config.alert_webhook_token)
+        # C3.2: alerts to an OTLP collector and/or syslog; off unless configured,
+        # and a bad setting stops the node rather than silently exporting nothing.
+        self.siem = SiemExporter.from_config(config)
         # Containment needs both a broker URL and its own responder-role token;
         # without them every playbook is alert-only (C2.1). The Responder always
         # calls the broker: the runner decides whether enforce mode lets it.
@@ -321,8 +325,9 @@ class Plane:
                 alert = self.alerter.build(record_id=record["record_id"], trace_id=stored.trace_id,
                                            agent_id=stored.identity.agent_id, mode=self.engine.mode(),
                                            detections=qualifying)
-                self.ledger.append("alert", alert)
+                alert_record = self.ledger.append("alert", alert)
                 self.alerter.emit(alert)
+                self.siem.emit(alert, alert_record)
                 alerted = True
             # C2.1: each playbook a detection fires runs and is recorded,
             # including a step taken from a feed (containment after the fact).
@@ -463,6 +468,7 @@ class Plane:
             checks.append({"name": "alert_webhook", "status": "degraded", "detail": "last delivery failed"})
         else:
             checks.append({"name": "alert_webhook", "status": "ok", "detail": "delivering"})
+        checks += self.siem.health()
         worst = max((HEALTH_RANK[c["status"]] for c in checks), default=0)
         status = next(s for s, r in HEALTH_RANK.items() if r == worst and s != "off")
         return {"contract": "health/v1", "name": "agentxdr", "version": __version__, "status": status,
@@ -694,6 +700,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             yield
         finally:
             plane.feeds.stop()
+            plane.siem.close()
 
     app = FastAPI(title="AgentXDR", version=__version__, lifespan=lifespan)
     app.state.plane = plane
@@ -1040,7 +1047,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                 "judge": {"enabled": bool(plane.engine.judge and plane.engine.judge.enabled),
                           "model": plane.engine.judge.model if plane.engine.judge else None},
                 "alert_threshold": plane.alerter.threshold,
-                "counters": {**plane.engine.counters, **plane.alerter.counters},
+                "counters": {**plane.engine.counters, **plane.alerter.counters, **plane.siem.stats()},
+                "siem": {"otlp": bool(plane.siem.otlp_url),
+                         "syslog": plane.siem.syslog.transport if plane.siem.syslog else None},
                 "feeds": plane.feeds.stats()}
 
     @app.get("/v1/catalog")

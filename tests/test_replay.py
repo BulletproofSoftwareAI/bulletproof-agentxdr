@@ -435,7 +435,8 @@ def test_cli_replay_pins_the_head_and_reports_bad_input_as_errors(recorded, tmp_
     notledger = tmp_path / "not.db"
     notledger.write_bytes(b"this is not a database" * 100)
     assert cli_main(["replay", "--ledger", str(notledger), "--public-key", public]) == 2
-    assert cli_main(["replay", "--ledger", str(export), "--public-key", "zz"]) == 1  # verifies nothing
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", "zz"]) == 2  # not a key at all
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", "ab" * 32]) == 1  # a key, the wrong one
 
 
 def test_ledger_verify_gives_the_head(recorded):
@@ -449,16 +450,17 @@ def test_ledger_verify_gives_the_head(recorded):
 
 # -- review round 2: the pin, tiers, record ids, the judge ---------------------------------
 
-def test_a_ledger_that_grew_after_its_head_was_pinned_passes_and_says_so(recorded, capsys):
+def test_a_ledger_that_grew_after_its_pin_is_proven_up_to_it_and_exits_3(recorded, capsys):
     cfg, public, _ = recorded
     rows = load_ledger_rows(cfg.ledger_path)
     pin = _head(rows)
     build_app(cfg).state.plane.ingest(ev(trace="trc_late", content="hello"))  # the node keeps working
     report = replay_ledger(cfg.ledger_path, public, expect_head=pin)
     assert report.reproduced and report.head_pinned and report.unanchored == len(load_ledger_rows(cfg.ledger_path)) - pin[0]
+    # The prefix up to the pin is proven; the records after it are not anchored.
     assert cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public,
-                     "--expect-head", f"{pin[0]}:{pin[1]}"]) == 0
-    assert f"the last {report.unanchored} records are after the pin" in capsys.readouterr().out
+                     "--expect-head", f"{pin[0]}:{pin[1]}"]) == 3
+    assert f"the last {report.unanchored} records are after the pin and not anchored" in capsys.readouterr().out
 
 
 def test_a_pin_whose_record_has_another_hash_fails(recorded):
@@ -477,6 +479,8 @@ def test_a_pin_whose_record_has_another_hash_fails(recorded):
     {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [{"a": 1}]}]},
     {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "urgent", "tiers": [1]}]},
     {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high"}]},  # no tier at all
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": ["high"], "tiers": [1]}]},
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [9]}]},
     {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [1]},
                                          {"signal": "exfiltration", "severity": "low", "tiers": [2]}]},
 ])
@@ -541,3 +545,49 @@ def test_a_corrupt_node_key_is_an_error_not_a_crash(recorded, monkeypatch, capsy
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
     assert cli_main(["replay"]) == 2
     assert "cannot read this node's key" in capsys.readouterr().err
+
+
+
+# -- review round 3: records after an earlier pin, the export's head, parsing ---------------
+
+def test_a_cut_after_an_earlier_pin_never_exits_0(recorded, tmp_path):
+    # The reviewer's reproduction: a head pinned at 02:00, records cut at 10:00.
+    cfg, public, export = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    old = rows[-10]
+    cut = tmp_path / "cut.jsonl"
+    cut.write_text("\n".join(export.read_text().splitlines()[:-3]) + "\n")
+    assert cli_main(["replay", "--ledger", str(cut), "--public-key", public,
+                     "--expect-head", f"{old['seq']}:{old['hash']}"]) == 3
+    report = replay_rows(rows[:-3], public, expect_head=(old["seq"], old["hash"]))
+    assert report.reproduced and report.head_pinned and report.unanchored == len(rows) - 3 - old["seq"] > 0
+
+
+def test_the_export_names_the_head_it_ends_at_and_proves_its_copy(recorded, tmp_path):
+    cfg, public, _ = recorded
+    rd = add_token(cfg.tokens_path, "c", ["auditor"])
+    resp = TestClient(build_app(cfg)).get("/v1/ledger/export", headers={"Authorization": f"Bearer {rd}"})
+    head = resp.headers["x-agentxdr-ledger-head"]
+    copy = tmp_path / "copy.jsonl"
+    copy.write_text(resp.text)
+    last = json.loads(resp.text.splitlines()[-1])
+    assert head == f"{last['seq']}:{last['hash']}"  # its own export record
+    assert cli_main(["replay", "--ledger", str(copy), "--public-key", public, "--expect-head", head]) == 0
+    cut = tmp_path / "cut.jsonl"
+    cut.write_text("\n".join(resp.text.splitlines()[:-3]) + "\n")
+    assert cli_main(["replay", "--ledger", str(cut), "--public-key", public, "--expect-head", head]) == 1
+
+
+@pytest.mark.parametrize("pin", ["0:sha256:" + "a" * 64, "5:sha256:" + "A" * 64, "5:sha256:" + "a" * 63,
+                                 "5:sha256:" + "g" * 64, "5:" + "a" * 64, "x:sha256:" + "a" * 64])
+def test_a_malformed_pin_is_bad_input(recorded, capsys, pin):
+    _cfg, public, export = recorded
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--expect-head", pin]) == 2
+    assert "--expect-head" in capsys.readouterr().err
+
+
+def test_a_pin_before_seq_1_is_named_as_such(recorded):
+    cfg, public, _ = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    report = replay_rows(rows, public, expect_head=(0, rows[0]["hash"]))
+    assert report.problems == ["the pinned head seq 0 is not a record (seqs start at 1)"]

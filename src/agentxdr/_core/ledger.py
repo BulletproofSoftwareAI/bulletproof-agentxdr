@@ -133,8 +133,9 @@ class Ledger:
         return int(row[0] or 0)
 
     def last(self) -> Optional[tuple[int, str]]:
-        """The last record's seq and hash (None for an empty ledger): the head a copy of
-        this ledger must end at, which a hash chain checked from seq 1 cannot show."""
+        """The last record's seq and hash (None for an empty ledger): a head to keep apart
+        from a copy of this ledger, since a hash chain checked from seq 1 cannot show
+        that records were removed from its end."""
         with self._lock:
             row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
         return (int(row["seq"]), str(row["hash"])) if row else None

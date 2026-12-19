@@ -19,11 +19,13 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   the signal. A `detections` record for no step, or a second one for a step, is a
   problem, as is a step outside `--trace` that does not reproduce.
 - **`--expect-head SEQ:HASH`** fails a ledger cut short before a pinned record, which
-  a chain checked from seq 1 cannot show. A ledger that grew since the pin passes, and
-  the report counts the records the pin does not cover. `GET /v1/ledger/verify` now
-  returns the `head` of an intact chain.
-- **Exit codes:** an unpinned run exits 3 even when everything reproduced, unless
-  `--unpinned` is passed. An empty ledger never passes, and bad input exits 2.
+  a chain checked from seq 1 cannot show. Two endpoints give a head:
+  - `GET /v1/ledger/export` returns the head it ends at (`X-AgentXDR-Ledger-Head`);
+  - `GET /v1/ledger/verify` returns the head of an intact chain.
+- **Exit codes:** exit 0 needs a ledger that ends exactly at its pin. A run that is
+  unpinned, or has records after its pin, exits 3 even when everything reproduced,
+  unless `--unpinned` is passed. An empty ledger never passes, and bad input
+  (including a malformed key or pin) exits 2.
 
 ### Added (Phase 3: SIEM federation, C3.2)
 

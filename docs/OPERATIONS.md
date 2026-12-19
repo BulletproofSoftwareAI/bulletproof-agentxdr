@@ -413,12 +413,18 @@ stored columns against the signed bodies.
   whole run (exit 1) and names its seq.
 - **The end of the ledger:** a chain checked from seq 1 cannot show that records were
   removed from its end, so it needs an anchor kept outside the ledger.
-  - **Pinning:** `--expect-head SEQ:HASH` names a record the ledger must hold.
-    `GET /v1/ledger/verify` returns `head` (only while the chain is intact). A copy of
-    it kept elsewhere (a SIEM, a ticket) is better still.
+  - **Pinning:** `--expect-head SEQ:HASH` names a record the ledger must hold. Keep
+    the head apart from the copy:
+    - `GET /v1/ledger/export` returns the head it ends at in the
+      `X-AgentXDR-Ledger-Head` header, so a copy and its head can be stored separately
+      (the head in a ticket or a SIEM).
+    - `GET /v1/ledger/verify` returns the node's current head, while the chain is
+      intact.
+    - Never pin the head `replay` prints from the copy itself.
   - **What fails:** a ledger that ends before that seq, or holds another record there.
-  - **A ledger that grew since the pin passes;** the report says how many later
-    records the pin does not cover.
+  - **A ledger longer than its pin** is proven up to the pin, and the report counts the
+    later records. It exits 3, since those records are not anchored. Pin the export's
+    own head to prove a whole copy.
   - **Unpinned runs:** `replay` prints the head and whether it was pinned. A run with
     no pin exits 3 even when everything reproduced, unless `--unpinned` is passed.
   - **Empty ledgers** never pass.
@@ -426,9 +432,9 @@ stored columns against the signed bodies.
 
   | Code | Meaning |
   | --- | --- |
-  | 0 | reproduced and pinned (or `--unpinned` passed) |
+  | 0 | reproduced, and the ledger ends exactly at its pin (or `--unpinned` passed) |
   | 1 | failed verification, did not reproduce, or a problem was found |
-  | 2 | unreadable ledger, key or catalog, or a bad `--expect-head` |
+  | 2 | unreadable ledger, key or catalog, a malformed `--public-key`, or a bad `--expect-head` |
   | 3 | reproduced, but the end of the ledger is not anchored |
 
 It then feeds every recorded step, in ledger order, to a fresh engine with an
@@ -439,10 +445,9 @@ each tier-1/2 finding, with the step's signed `detections` record. Each `detecti
 record must belong to exactly one earlier step; one for no step, a second for one
 step, or one that does not parse is a problem. A record "does not parse" when it
 lacks a string `record_id`, repeats a signal, or has a finding without a known
-severity and tiers. With `--trace`, a step outside the
+severity (`low`, `medium`, `high`) and tiers (1, 2 or 3). With `--trace`, a step outside the
 sessions asked about that does not reproduce is a problem too, since it shapes later
-findings. Exit 0 means every reported step reproduced and there were no problems;
-`--json` prints the full report.
+findings. The exit codes are in the table above; `--json` prints the full report.
 
 | Step status | Meaning |
 | --- | --- |

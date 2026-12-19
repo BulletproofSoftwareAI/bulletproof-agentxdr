@@ -17,8 +17,8 @@ What the ledger cannot reproduce, and how it is handled:
 - **Plaintext.** The ledger holds minimized events (content replaced by keyed
   digests), so findings that read plaintext (credential patterns, and anything the
   tier-3 judge raised) cannot be re-derived. They are reported as ``recorded_only``,
-  not compared. A step's recorded high-severity finding still flags its agent in the
-  replay, as it did on the node, so later cascade findings replay correctly.
+  not compared. Such a finding's high severity still flags its agent in the replay,
+  as it did on the node, so later cascade findings replay correctly.
 - **Catalog.** Detections carry the catalog version they were raised under. A step
   recorded under another version is reported ``catalog_differs``, not compared;
   replay with that catalog (``--catalog``) to compare it.
@@ -29,10 +29,11 @@ What the ledger cannot reproduce, and how it is handled:
   changed, added or removed before its last record, not that records after it were not
   removed. The report gives the head (last seq and hash); pin a head taken earlier with
   ``expect_head`` (``--expect-head SEQ:HASH``, from ``GET /v1/ledger/verify`` on the
-  node or a copy kept elsewhere): the ledger must hold that record, so a copy cut short
-  before it, or a different ledger, fails. Records after the pin are reported as not
-  covered by it. An empty ledger never passes. The command line exits 0 only with a
-  pinned head (or an explicit ``--unpinned``).
+  node, or the ``X-AgentXDR-Ledger-Head`` of the export, kept apart from the copy): the
+  ledger must hold that record, so a copy cut short before it, or a different ledger,
+  fails. Records after the pin are counted as not anchored by it. An empty ledger
+  never passes. The command line exits 0 only when the ledger ends exactly at its pin
+  (or with an explicit ``--unpinned``).
 
 Severity is compared as well as the signal, for findings raised only by tiers 1 and 2.
 Each ``detections`` record must belong to exactly one earlier ``agent_event`` (the node
@@ -55,6 +56,7 @@ from .models import AgentEvent
 #: Signals a deterministic rule can only raise from plaintext content.
 PLAINTEXT_SIGNALS = frozenset({"secret_in_content"})
 JUDGE_TIER = 3
+TIERS = frozenset({1, 2, JUDGE_TIER})
 
 
 @dataclass
@@ -129,8 +131,8 @@ def _comparable(det: dict[str, Any]) -> bool:
 def _valid_tiers(d: dict[str, Any]) -> bool:
     tiers, tier = d.get("tiers"), d.get("tier")
     if tiers is not None:
-        return isinstance(tiers, list) and bool(tiers) and all(type(t) is int for t in tiers)
-    return type(tier) is int
+        return isinstance(tiers, list) and bool(tiers) and all(type(t) is int and t in TIERS for t in tiers)
+    return type(tier) is int and tier in TIERS
 
 
 def _valid_detections(dets: Any) -> bool:
@@ -138,7 +140,8 @@ def _valid_detections(dets: Any) -> bool:
     severity and its tiers."""
     if not isinstance(dets, list) or not all(isinstance(d, dict) for d in dets):
         return False
-    if not all(isinstance(d.get("signal"), str) and d.get("severity") in RANK and _valid_tiers(d) for d in dets):
+    if not all(isinstance(d.get("signal"), str) and isinstance(d.get("severity"), str) and d["severity"] in RANK
+               and _valid_tiers(d) for d in dets):
         return False
     return len({d["signal"] for d in dets}) == len(dets)
 
@@ -153,8 +156,10 @@ def _restores_flag(det: dict[str, Any]) -> bool:
 def parse_head(value: str) -> tuple[int, str]:
     """``SEQ:HASH`` (as ``GET /v1/ledger/verify`` gives it) -> (seq, hash)."""
     seq, sep, digest = value.partition(":")
-    if not sep or not seq.isdigit() or not digest.startswith("sha256:"):
-        raise ValueError("expected SEQ:HASH, e.g. 1234:sha256:<hex>")
+    hexpart = digest[len("sha256:"):]
+    if (not sep or not seq.isdigit() or int(seq) < 1 or not digest.startswith("sha256:")
+            or len(hexpart) != 64 or any(c not in "0123456789abcdef" for c in hexpart)):
+        raise ValueError("expected SEQ:HASH, e.g. 1234:sha256:<64 lower-case hex>")
     return int(seq), digest
 
 
@@ -162,7 +167,7 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
                 catalog: Optional[Catalog] = None, expect_head: Optional[tuple[int, str]] = None) -> ReplayReport:
     """Verify a whole ledger (stored rows, from seq 1, in order), then replay it.
     ``traces``: the sessions to report on (all when None); every session is replayed.
-    ``expect_head``: the (seq, hash) the ledger must end at."""
+    ``expect_head``: the (seq, hash) of a record the ledger must hold."""
     rows = list(rows)
     broken = verify_rows(rows, public_hex)
     if broken is not None:
@@ -232,10 +237,12 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
 def _check_pin(report: ReplayReport, rows: list[dict[str, Any]], pin: tuple[int, str]) -> None:
     """The ledger must hold the pinned record (rows are verified, so row i is seq i+1)."""
     seq, digest = pin
-    if seq < 1 or seq > len(rows):
+    if seq < 1:
+        report.problems.append(f"the pinned head seq {seq} is not a record (seqs start at 1)")
+    elif seq > len(rows):
         report.problems.append(f"the ledger ends at seq {len(rows)}, before the pinned head seq {seq} "
                                "(records missing from its end)")
-    elif rows[seq - 1]["hash"] != digest:
+    elif rows[seq - 1]["seq"] != seq or rows[seq - 1]["hash"] != digest:
         report.problems.append(f"the record at seq {seq} is not the pinned head (another or a rewritten ledger)")
     else:
         report.head_pinned = True

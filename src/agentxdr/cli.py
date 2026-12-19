@@ -113,6 +113,8 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             catalog: str | None, as_json: bool, expect_head: str | None = None, unpinned: bool = False) -> int:
     from .cases import load_ledger_rows
     from .detect import Catalog, CatalogError
+    from cryptography.exceptions import UnsupportedAlgorithm
+
     from .replay import parse_head, replay_rows
 
     try:
@@ -128,9 +130,12 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             return 2
         try:
             public_key = SigningKey.load(config.key_path).public_hex()
-        except (OSError, ValueError, TypeError) as err:
+        except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as err:
             print(f"error: cannot read this node's key: {type(err).__name__}", file=sys.stderr)
             return 2
+    elif len(public_key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in public_key):
+        print("error: --public-key: expected the node's Ed25519 public key, 64 hex characters", file=sys.stderr)
+        return 2
     path = Path(ledger) if ledger else config.ledger_path
     if not path.exists():
         print("error: no ledger: pass --ledger (a ledger.db or a GET /v1/ledger/export file)", file=sys.stderr)
@@ -156,12 +161,15 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
               f"{c['catalog_differs']} under another catalog")
         if report.head:
-            if report.head_pinned:
-                pin = "pinned" + (f"; the last {report.unanchored} records are after the pin, not covered by it"
-                                  if report.unanchored else "")
+            if report.head_pinned and not report.unanchored:
+                pin = "pinned"
+            elif report.head_pinned:
+                pin = (f"pinned at an earlier record; the last {report.unanchored} records are after the pin "
+                       "and not anchored")
             else:
-                pin = ("NOT pinned: a copy with its last records removed would verify too; "
-                       "pin it with --expect-head")
+                pin = ("NOT pinned: a copy with its last records removed would verify too. Pin a head kept "
+                       "apart from this copy (the export's X-AgentXDR-Ledger-Head, GET /v1/ledger/verify on "
+                       "the node, your SIEM), never the one printed here")
             print(f"  head: {report.head['seq']}:{report.head['hash']} ({pin})")
         for st in report.steps:
             if st.status != "reproduced":
@@ -172,10 +180,10 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             print(f"  - {problem}")
     if not report.reproduced:
         return 1
-    if not (report.head_pinned or unpinned):
+    if not ((report.head_pinned and report.unanchored == 0) or unpinned):
         if not as_json:
             print("  - reproduced, but the end of the ledger is not anchored: exit 3 "
-                  "(pin it with --expect-head, or pass --unpinned)")
+                  "(pin the head it should end at with --expect-head, or pass --unpinned)")
         return 3
     return 0
 

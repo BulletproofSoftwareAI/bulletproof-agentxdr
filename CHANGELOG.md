@@ -15,7 +15,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - **Outcomes:** a ledger with one altered record fails verification and is not
   replayed. Findings that needed plaintext (credential patterns, the judge) are
   reported as `recorded_only`, and their flagging effect is replayed. Steps under
-  another catalog version are reported, not compared.
+  another catalog version are reported, not compared. Severity is compared as well as
+  the signal. A `detections` record for no step, or a second one for a step, is a
+  problem, as is a step outside `--trace` that does not reproduce.
+- **`--expect-head SEQ:HASH`** fails a ledger cut short at its end, which a chain
+  checked from seq 1 cannot show. `GET /v1/ledger/verify` now returns the `head`. An
+  empty ledger never passes, and bad input exits 2.
 
 ### Added (Phase 3: SIEM federation, C3.2)
 

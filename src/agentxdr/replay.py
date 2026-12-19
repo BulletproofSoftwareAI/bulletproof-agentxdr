@@ -25,6 +25,15 @@ What the ledger cannot reproduce, and how it is handled:
 - **Graph window.** The replay graph is in-memory with the node's default bounds. On a
   node that used a shared Memgraph, a cascade through sessions older than that window
   may not replay; it shows as a mismatch rather than being hidden.
+- **The end of the ledger.** A hash chain checked from seq 1 shows that nothing was
+  changed, added or removed before its last record, not that records after it were not
+  removed. The report gives the head (last seq and hash); pin it with ``expect_head``
+  (``--expect-head SEQ:HASH``, from ``GET /v1/ledger/verify`` on the node or a copy kept
+  elsewhere) to fail a copy that was cut short. An empty ledger never passes.
+
+Severity is compared as well as the signal, for findings raised only by tiers 1 and 2.
+Each ``detections`` record must belong to exactly one earlier ``agent_event`` (the node
+writes one per step that raised anything); one that does not is a problem.
 """
 
 from __future__ import annotations
@@ -65,6 +74,8 @@ class ReplayReport:
     broken_seq: Optional[int] = None
     catalog_version: Optional[int] = None
     steps_replayed: int = 0
+    head: Optional[dict[str, Any]] = None  # the last record: {"seq", "hash"}
+    head_pinned: bool = False
     steps: list[StepResult] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
 
@@ -81,26 +92,49 @@ class ReplayReport:
     def to_dict(self) -> dict[str, Any]:
         return {"verified": self.verified, "broken_seq": self.broken_seq, "reproduced": self.reproduced,
                 "catalog_version": self.catalog_version, "steps_replayed": self.steps_replayed,
+                "head": self.head, "head_pinned": self.head_pinned,
                 "counts": self.counts(), "problems": self.problems, "steps": [s.to_dict() for s in self.steps]}
 
 
-def _payload(row: dict[str, Any]) -> dict[str, Any]:
-    return json.loads(row["body"])["payload"]
+def _payload(row: dict[str, Any]) -> Optional[dict[str, Any]]:
+    try:
+        p = json.loads(row["body"])["payload"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return p if isinstance(p, dict) else None
+
+
+def _tiers(det: dict[str, Any]) -> set[Any]:
+    tiers = det.get("tiers")
+    return set(tiers) if isinstance(tiers, list) else {det.get("tier")}
 
 
 def _comparable(det: dict[str, Any]) -> bool:
     """A recorded detection a replay from the ledger can re-derive: raised by a
     deterministic tier (1 or 2) from something other than plaintext."""
-    tiers = set(det.get("tiers") or [det.get("tier")])
     if det.get("signal") in PLAINTEXT_SIGNALS:
         return False
-    return bool(tiers - {JUDGE_TIER})
+    return bool(_tiers(det) - {JUDGE_TIER})
+
+
+def _valid_detections(dets: Any) -> bool:
+    return isinstance(dets, list) and all(
+        isinstance(d, dict) and isinstance(d.get("signal"), str) and isinstance(d.get("severity"), str) for d in dets)
+
+
+def parse_head(value: str) -> tuple[int, str]:
+    """``SEQ:HASH`` (as ``GET /v1/ledger/verify`` gives it) -> (seq, hash)."""
+    seq, sep, digest = value.partition(":")
+    if not sep or not seq.isdigit() or not digest.startswith("sha256:"):
+        raise ValueError("expected SEQ:HASH, e.g. 1234:sha256:<hex>")
+    return int(seq), digest
 
 
 def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Optional[Iterable[str]] = None,
-                catalog: Optional[Catalog] = None) -> ReplayReport:
+                catalog: Optional[Catalog] = None, expect_head: Optional[tuple[int, str]] = None) -> ReplayReport:
     """Verify a whole ledger (stored rows, from seq 1, in order), then replay it.
-    ``traces``: the sessions to report on (all when None); every session is replayed."""
+    ``traces``: the sessions to report on (all when None); every session is replayed.
+    ``expect_head``: the (seq, hash) the ledger must end at."""
     rows = list(rows)
     broken = verify_rows(rows, public_hex)
     if broken is not None:
@@ -108,13 +142,34 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
                             problems=[f"the ledger does not verify (first broken record: seq {broken}); not replayed"])
     engine = Engine(catalog=catalog or Catalog.load(), graph=InMemoryGraph())
     report = ReplayReport(verified=True, catalog_version=engine.catalog.version)
+    if not rows:
+        report.problems.append("the ledger is empty")
+        return report
+    report.head = {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
+    if expect_head is not None:
+        report.head_pinned = True
+        if (rows[-1]["seq"], rows[-1]["hash"]) != expect_head:
+            report.problems.append(f"the ledger ends at seq {rows[-1]['seq']}, not at the expected head seq "
+                                   f"{expect_head[0]} (records missing from its end, or another ledger)")
     wanted = set(traces) if traces is not None else None
 
+    # Each detections record belongs to exactly one earlier agent_event.
+    steps_seen: set[str] = set()
     recorded: dict[str, dict[str, Any]] = {}
     for r in rows:
-        if r["kind"] == "detections":
+        if r["kind"] == "agent_event":
+            steps_seen.add(r["record_id"])
+        elif r["kind"] == "detections":
             p = _payload(r)
-            recorded[p.get("record_id")] = p
+            ref = p.get("record_id") if p else None
+            if p is None or not _valid_detections(p.get("detections")):
+                report.problems.append(f"seq {r['seq']}: a detections record that does not parse")
+            elif ref not in steps_seen:
+                report.problems.append(f"seq {r['seq']}: a detections record for no earlier step")
+            elif ref in recorded:
+                report.problems.append(f"seq {r['seq']}: a second detections record for one step")
+            else:
+                recorded[ref] = p
     seen_traces: set[str] = set()
     for r in rows:
         if r["kind"] != "agent_event":
@@ -129,29 +184,43 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         report.steps_replayed += 1
         rec = recorded.get(r["record_id"]) or {}
         rec_dets = rec.get("detections") or []
-        # Restore what only plaintext could show on the node: its high findings flagged the agent.
-        if any(d.get("severity") == "high" for d in rec_dets):
+        # What only plaintext or the judge could show on the node: its high findings
+        # flagged the agent. Findings the replay can re-derive flag it (inside evaluate)
+        # only if the replay raises them too.
+        if any(d["severity"] == "high" and (not _comparable(d) or JUDGE_TIER in _tiers(d)) for d in rec_dets):
             engine.graph.flag_agent(event.identity.agent_id)
+        step = _compare(r, event, rec, rec_dets, evaluation.detections, engine.catalog.version)
         if wanted is not None and event.trace_id not in wanted:
+            if step.status != "reproduced":
+                # Outside the report, but it shapes later findings (flags, rates, edges).
+                report.problems.append(f"seq {r['seq']}: a step outside the sessions asked about did not "
+                                       f"reproduce ({step.status})")
             continue
         seen_traces.add(event.trace_id)
-        replayed = sorted({d.signal for d in evaluation.detections})
-        step = StepResult(seq=r["seq"], record_id=r["record_id"], trace_id=event.trace_id,
-                          agent_id=event.identity.agent_id, recorded=sorted({d["signal"] for d in rec_dets}),
-                          replayed=replayed)
-        if rec_dets and rec.get("catalog_version") != engine.catalog.version:
-            step.status = "catalog_differs"
-        else:
-            comparable = sorted({d["signal"] for d in rec_dets if _comparable(d)})
-            step.recorded_only = sorted(set(step.recorded) - set(comparable))
-            # Plaintext-only signals the replay cannot raise are excluded on both sides.
-            if comparable != sorted(set(replayed) - set(step.recorded_only)):
-                step.status = "mismatch"
         report.steps.append(step)
     if wanted is not None:
         for t in sorted(wanted - seen_traces):
             report.problems.append(f"session {t[:80]!r} has no steps in this ledger")
     return report
+
+
+def _compare(r: dict[str, Any], event: AgentEvent, rec: dict[str, Any], rec_dets: list[dict[str, Any]],
+             replayed_dets: list[Any], catalog_version: int) -> StepResult:
+    replayed = {d.signal: d.severity for d in replayed_dets}
+    step = StepResult(seq=r["seq"], record_id=r["record_id"], trace_id=event.trace_id,
+                      agent_id=event.identity.agent_id, recorded=sorted({d["signal"] for d in rec_dets}),
+                      replayed=sorted(replayed))
+    if rec_dets and rec.get("catalog_version") != catalog_version:
+        step.status = "catalog_differs"
+        return step
+    comparable = {d["signal"]: d for d in rec_dets if _comparable(d)}
+    step.recorded_only = sorted(set(step.recorded) - set(comparable))
+    # Plaintext- and judge-only signals the replay cannot raise are excluded on both sides.
+    if set(comparable) != set(replayed) - set(step.recorded_only):
+        step.status = "mismatch"
+    elif any(JUDGE_TIER not in _tiers(d) and d["severity"] != replayed[s] for s, d in comparable.items()):
+        step.status = "mismatch"  # same signal, another severity: a changed rule or a node bug
+    return step
 
 
 def replay_ledger(path: Path, public_hex: str, **kw: Any) -> ReplayReport:

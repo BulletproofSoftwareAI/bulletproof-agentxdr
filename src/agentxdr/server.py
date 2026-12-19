@@ -813,8 +813,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.get("/v1/ledger/verify")
     def verify(_c: TokenEntry = reader) -> dict[str, Any]:
+        last = plane.ledger.last()  # read first: the chain verified below always includes it
         broken = plane.ledger.verify(plane.key.public_hex())
-        return {"intact": broken is None, "first_broken_seq": broken}
+        head = {"seq": last[0], "hash": last[1]} if last else None
+        return {"intact": broken is None, "first_broken_seq": broken, "head": head}
 
     @app.get("/v1/feed")
     def feed(limit: int = 100, include_console: bool = False, _c: TokenEntry = reader) -> dict[str, Any]:

@@ -401,6 +401,7 @@ way in one could read differently in the other.
 ```bash
 agentxdr replay --ledger ledger.jsonl --public-key <hex>            # every session
 agentxdr replay --ledger ledger.db --public-key <hex> --trace trc_1  # report one session
+agentxdr replay --ledger ledger.jsonl --public-key <hex> --expect-head 1234:sha256:<hex>
 ```
 
 `replay` verifies the whole ledger first: every hash, signature and link, and the
@@ -410,26 +411,44 @@ stored columns against the signed bodies.
   itself, the key and ledger default to the node's own.
 - **A ledger that does not verify is not replayed:** one altered record fails the
   whole run (exit 1) and names its seq.
+- **The end of the ledger:** a chain checked from seq 1 cannot show that records were
+  removed from its end. `replay` prints the head (last seq and hash) and whether it
+  was pinned. Pin it with `--expect-head SEQ:HASH`: `GET /v1/ledger/verify` on the
+  node returns `head`, and a copy kept elsewhere (a SIEM, a ticket) is better still.
+  A ledger that ends anywhere else fails. An empty ledger never passes.
+- **Bad input:** an unreadable ledger, key or catalog exits 2.
 
 It then feeds every recorded step, in ledger order, to a fresh engine with an
 in-memory graph, as the node did at ingest. State that spans sessions (call rates,
 tainted memory, flagged agents, delegation edges) is therefore rebuilt as it was.
-For each step it reports on, it compares the signals it raises with the step's
-signed `detections` record. Exit 0 means every reported step reproduced; `--json`
-prints the full report.
+For each step it reports on, it compares the signals it raises, and the severity of
+each tier-1/2 finding, with the step's signed `detections` record. Each `detections`
+record must belong to exactly one earlier step; one for no step, a second for one
+step, or one that does not parse is a problem. With `--trace`, a step outside the
+sessions asked about that does not reproduce is a problem too, since it shapes later
+findings. Exit 0 means every reported step reproduced and there were no problems;
+`--json` prints the full report.
 
 | Step status | Meaning |
 | --- | --- |
 | `reproduced` | the replay raised exactly the recorded signals (apart from `recorded_only`) |
-| `mismatch` | it raised a signal the node did not, or missed one the node raised |
+| `mismatch` | it raised a signal the node did not, missed one the node raised, or gave one another severity |
 | `catalog_differs` | recorded under another catalog version; replay with that catalog (`--catalog`) |
+
+A step that raised nothing has no `detections` record, so no catalog version: it is
+compared under the replay's catalog. A ledger that spans a catalog upgrade cannot
+pass under any one `--catalog`; replay it once per version and read each run's
+`catalog_differs` steps as the other run's.
 
 **What a ledger cannot reproduce.** The ledger holds minimized events, so a finding
 that needed plaintext cannot be re-derived. That covers credential patterns
 (`secret_in_content`) and anything only the tier-3 judge raised. Such findings are
 listed per step as `recorded_only`; the signed record is the evidence for them.
-- **Their effect is still replayed:** a recorded high finding flags its agent in the
-  replay as it did on the node, so a later cascade still reproduces.
+- **Their effect is still replayed:** a recorded high finding the replay cannot
+  re-derive (plaintext or judge) flags its agent as it did on the node, so a later
+  cascade still reproduces. A finding the replay can re-derive flags the agent only if
+  the replay raises it at high severity too, so a changed rule cannot hide behind the
+  record.
 - **Graph window:** the replay graph is in-memory with the default bounds. On a node
   that used a shared Memgraph, a cascade through sessions older than that window
   shows as a `mismatch` rather than being hidden.

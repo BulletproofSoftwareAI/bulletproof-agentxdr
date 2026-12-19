@@ -110,10 +110,16 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
 
 
 def _replay(config: Config, ledger: str | None, public_key: str | None, traces: list[str] | None,
-            catalog: str | None, as_json: bool) -> int:
+            catalog: str | None, as_json: bool, expect_head: str | None = None) -> int:
     from .cases import load_ledger_rows
     from .detect import Catalog, CatalogError
-    from .replay import replay_rows
+    from .replay import parse_head, replay_rows
+
+    try:
+        head = parse_head(expect_head) if expect_head else None
+    except ValueError as err:
+        print(f"error: --expect-head: {err}", file=sys.stderr)
+        return 2
 
     if public_key is None:
         if not config.key_path.exists():
@@ -128,10 +134,14 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
     try:
         rows = load_ledger_rows(path)
         cat = Catalog.load(catalog) if catalog else None
-    except (OSError, ValueError, CatalogError) as err:
+    except (OSError, ValueError, RecursionError, CatalogError, sqlite3.Error) as err:
         print(f"error: cannot read the ledger or catalog: {type(err).__name__}", file=sys.stderr)
         return 2
-    report = replay_rows(rows, public_key, traces=traces, catalog=cat)
+    try:
+        report = replay_rows(rows, public_key, traces=traces, catalog=cat, expect_head=head)
+    except Exception as err:  # noqa: BLE001 - a verified but unexpected ledger: an error, not a crash
+        print(f"error: cannot replay this ledger: {type(err).__name__}", file=sys.stderr)
+        return 2
     if as_json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     elif not report.verified:
@@ -141,6 +151,10 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
         print(f"ledger verified; replayed {report.steps_replayed} steps under catalog v{report.catalog_version}; "
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
               f"{c['catalog_differs']} under another catalog")
+        if report.head:
+            pin = "pinned" if report.head_pinned else (
+                "NOT pinned: a copy with its last records removed would verify too; pin it with --expect-head")
+            print(f"  head: {report.head['seq']}:{report.head['hash']} ({pin})")
         for st in report.steps:
             if st.status != "reproduced":
                 print(f"  seq {st.seq} {st.status}: recorded {st.recorded} replayed {st.replayed}")
@@ -200,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     p_replay.add_argument("--trace", action="append", help="a session to report on (repeat; default: all)")
     p_replay.add_argument("--catalog", help="replay under this catalog file (default: the installed one)")
     p_replay.add_argument("--json", action="store_true", help="print the full report as JSON")
+    p_replay.add_argument("--expect-head", help="SEQ:HASH the ledger must end at (head from GET /v1/ledger/verify)")
 
     args = parser.parse_args(argv)
     config = Config.from_env()
@@ -215,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
     if args.cmd == "replay":
-        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json)
+        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json, args.expect_head)
     return 2
 
 

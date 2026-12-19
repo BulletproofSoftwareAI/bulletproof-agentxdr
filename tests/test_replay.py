@@ -286,3 +286,154 @@ def test_judge_findings_are_recorded_only_and_deterministic_ones_still_compared(
     assert step.recorded == ["goal_drift", "indirect_injection"]
     assert step.replayed == ["indirect_injection"] and step.recorded_only == ["goal_drift"]
     assert step.status == "reproduced"
+
+
+# -- review round 1: the end of the ledger, severity, record pairing, --trace, bad input ----
+
+def _head(rows):
+    return rows[-1]["seq"], rows[-1]["hash"]
+
+
+def test_a_ledger_cut_short_fails_against_its_pinned_head(recorded):
+    cfg, public, _ = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    full = replay_rows(rows, public, expect_head=_head(rows))
+    assert full.reproduced and full.head_pinned and full.head == {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
+    # Drop trc_secret and trc_calm off the end: the chain from seq 1 still verifies...
+    cut = next(i for i, r in enumerate(rows) if r["kind"] == "agent_event"
+               and json.loads(r["body"])["payload"]["trace_id"] == "trc_secret")
+    short = replay_rows(rows[:cut], public, expect_head=_head(rows))
+    assert short.verified and not short.reproduced
+    assert any("not at the expected head" in p for p in short.problems)
+    # ...and without a pinned head it passes, but says the head was not pinned.
+    unpinned = replay_rows(rows[:cut], public)
+    assert unpinned.reproduced and not unpinned.head_pinned and unpinned.head["seq"] == rows[cut - 1]["seq"]
+
+
+def test_an_empty_ledger_never_passes(recorded, tmp_path, capsys):
+    _cfg, public, _ = recorded
+    report = replay_rows([], public)
+    assert report.verified and not report.reproduced and report.problems == ["the ledger is empty"]
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    assert cli_main(["replay", "--ledger", str(empty), "--public-key", public]) == 1
+    assert "the ledger is empty" in capsys.readouterr().out
+
+
+def _cascade_ledger(tmp_path, *, split: bool):
+    cfg = Config(data_dir=tmp_path / "node2", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    t_p, t_w = ("trc_p", "trc_w") if split else ("trc_p", "trc_p")
+    plane.ingest(ev(trace=t_p, agent="planner", origin="tool_content", consequence="financial", tool="wire",
+                    content="x"))
+    plane.ingest(ev(trace=t_w, agent="worker", delegated_by="planner", consequence="financial", tool="pay"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    return cfg, public
+
+
+def _catalog_with(tmp_path, old, new):
+    text = CATALOG_PATH.read_text()
+    assert text.count(old) == 1, old
+    path = tmp_path / "catalog.yaml"
+    path.write_text(text.replace(old, new))
+    return Catalog.load(path)
+
+
+INJECTION_HIGH = "  - id: indirect_injection\n    behavior: Indirect prompt injection\n    tier: 1\n    severity: high\n"
+
+
+def test_a_severity_change_under_the_same_version_is_a_mismatch_and_does_not_flag(tmp_path):
+    cfg, public, = _cascade_ledger(tmp_path, split=False)
+    control = replay_ledger(cfg.ledger_path, public)
+    assert control.reproduced and [s.replayed for s in control.steps] == [["indirect_injection"],
+                                                                          ["multi_agent_cascade"]]
+    medium = _catalog_with(tmp_path, INJECTION_HIGH, INJECTION_HIGH.replace("severity: high", "severity: medium"))
+    report = replay_ledger(cfg.ledger_path, public, catalog=medium)
+    assert not report.reproduced
+    planner, worker = report.steps
+    # Same signal, another severity: a mismatch...
+    assert planner.recorded == planner.replayed == ["indirect_injection"] and planner.status == "mismatch"
+    # ...and the recorded "high" no longer flags the planner, so the cascade is not re-derived.
+    assert worker.recorded == ["multi_agent_cascade"] and worker.replayed == [] and worker.status == "mismatch"
+
+
+def _append(cfg, kind, payload):
+    plane = build_app(cfg).state.plane
+    return plane.ledger.append(kind, payload)
+
+
+def _step_id(cfg, trace):
+    return next(r["record_id"] for r in load_ledger_rows(cfg.ledger_path)
+                if r["kind"] == "agent_event" and json.loads(r["body"])["payload"]["trace_id"] == trace)
+
+
+def test_a_signed_detections_record_for_no_step_is_a_problem(recorded):
+    cfg, public, _ = recorded
+    version = Catalog.load().version
+    rec = _append(cfg, "detections", {"record_id": "rec_nope", "catalog_version": version,
+                                      "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [1]}]})
+    report = replay_ledger(cfg.ledger_path, public)
+    assert report.verified and not report.reproduced
+    assert report.problems == [f"seq {rec['seq']}: a detections record for no earlier step"]
+
+
+def test_a_second_detections_record_for_one_step_is_a_problem(recorded):
+    cfg, public, _ = recorded
+    version = Catalog.load().version
+    step = _step_id(cfg, "trc_attack")  # the injection step, which has its detections record
+    rec = _append(cfg, "detections", {"record_id": step, "catalog_version": version, "detections": []})
+    report = replay_ledger(cfg.ledger_path, public)
+    assert report.verified and not report.reproduced
+    assert report.problems == [f"seq {rec['seq']}: a second detections record for one step"]
+    # The first (signed at ingest) is the one compared.
+    assert next(s for s in report.steps if s.record_id == step).status == "reproduced"
+
+
+def test_a_detections_record_that_does_not_parse_is_a_problem_not_a_crash(recorded):
+    cfg, public, _ = recorded
+    step = _step_id(cfg, "trc_calm")
+    rec = _append(cfg, "detections", {"record_id": step, "detections": [{"severity": "high"}]})
+    report = replay_ledger(cfg.ledger_path, public)
+    assert not report.reproduced and report.problems == [f"seq {rec['seq']}: a detections record that does not parse"]
+
+
+def test_trace_does_not_hide_a_step_outside_it_that_did_not_reproduce(tmp_path):
+    cfg, public = _cascade_ledger(tmp_path, split=True)
+    assert replay_ledger(cfg.ledger_path, public, traces=["trc_w"]).reproduced  # control
+    medium = _catalog_with(tmp_path, INJECTION_HIGH, INJECTION_HIGH.replace("severity: high", "severity: medium"))
+    full = replay_ledger(cfg.ledger_path, public, catalog=medium)
+    assert not full.reproduced
+    only_w = replay_ledger(cfg.ledger_path, public, traces=["trc_w"], catalog=medium)
+    assert not only_w.reproduced and [s.trace_id for s in only_w.steps] == ["trc_w"]
+    assert any("outside the sessions asked about did not reproduce (mismatch)" in p for p in only_w.problems)
+
+
+def test_cli_replay_pins_the_head_and_reports_bad_input_as_errors(recorded, tmp_path, capsys):
+    cfg, public, export = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    seq, digest = _head(rows)
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public,
+                     "--expect-head", f"{seq}:{digest}"]) == 0
+    assert f"head: {seq}:{digest} (pinned)" in capsys.readouterr().out
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public]) == 0
+    assert "NOT pinned" in capsys.readouterr().out
+    short = tmp_path / "short.jsonl"
+    short.write_text("\n".join(export.read_text().splitlines()[:-3]) + "\n")
+    assert cli_main(["replay", "--ledger", str(short), "--public-key", public,
+                     "--expect-head", f"{seq}:{digest}"]) == 1
+    assert "not at the expected head" in capsys.readouterr().out
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--expect-head", "12"]) == 2
+    assert "--expect-head" in capsys.readouterr().err
+    notledger = tmp_path / "not.db"
+    notledger.write_bytes(b"this is not a database" * 100)
+    assert cli_main(["replay", "--ledger", str(notledger), "--public-key", public]) == 2
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", "zz"]) in (1, 2)
+
+
+def test_ledger_verify_gives_the_head(recorded):
+    cfg, _public, _ = recorded
+    rd = add_token(cfg.tokens_path, "b", ["auditor"])
+    doc = TestClient(build_app(cfg)).get("/v1/ledger/verify", headers={"Authorization": f"Bearer {rd}"}).json()
+    rows = load_ledger_rows(cfg.ledger_path)
+    assert doc["intact"] is True and doc["head"] == {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}

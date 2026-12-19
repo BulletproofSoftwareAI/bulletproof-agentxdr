@@ -223,10 +223,11 @@ def det(signal="memory_poisoning"):
     return {"signal": signal, "severity": "medium", "tier": tier, "tiers": [tier]}
 
 
-def poison(r, *, mode="enforce", kind="memory_write", ids=None, agent="agent-m", record_id="rec_step"):
+def poison(r, *, mode="enforce", kind="memory_write", ids=None, agent="agent-m", record_id="rec_step",
+           from_feed=True):
     return r.run(record_id=record_id, trace_id="trc_m", agent_id=agent, agent_class=None, identity_verified=False,
                  mode=mode, detections=[det()], alerted=False, kind=kind,
-                 memory_ids=IDS[:2] if ids is None else ids)
+                 memory_ids=IDS[:2] if ids is None else ids, from_feed=from_feed)
 
 
 def rb(out):
@@ -684,6 +685,11 @@ def H(tok):
     return {"Authorization": f"Bearer {tok}"}
 
 
+def feed(c, payload):
+    """Ingest a router event as the feed puller does (inline=False): a feed the operator configured."""
+    return c.app.state.plane.ingest(from_router_event(RouterEvent(**payload)), inline=False)
+
+
 def step_up(tok, reason="restored after review"):
     return {"step_up": {"token": tok, "reason": reason}}
 
@@ -702,9 +708,9 @@ def health(c):
 
 def test_the_node_rolls_back_a_poisoning_write_and_the_signed_record_verifies(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch)
-    r = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
-    assert r.status_code == 200 and "memory_poisoning" in {d["signal"] for d in r.json()["detections"]}
-    step_id = r.json()["record_id"]
+    r = feed(c, _write(IDS[:2]))
+    assert "memory_poisoning" in {d["signal"] for d in r["detections"]}
+    step_id = r["record_id"]
     resp = next(x for x in responses(c, t) if x["playbook"] == PB)
     step = resp["steps"][1]
     assert resp["record_id"] == step_id and step["outcome"] == "rolled_back"
@@ -741,7 +747,7 @@ def test_a_node_with_no_sibling_services_makes_no_outbound_call(tmp_path, monkey
 
     monkeypatch.setattr(httpx.Client, "send", no_http)
     monkeypatch.setattr(socket.socket, "connect", no_connect)
-    out = plane.ingest(from_router_event(RouterEvent(**_write(IDS[:2]))))
+    out = plane.ingest(from_router_event(RouterEvent(**_write(IDS[:2]))), inline=False)
     assert "memory_poisoning" in {d["signal"] for d in out["detections"]}
     steps = [s for r in plane.ledger if r["kind"] == "response" for s in json.loads(r["body"])["payload"]["steps"]]
     assert {"action": "rollback", "target": {"ids": IDS[:2]}, "outcome": "not_acted",
@@ -752,14 +758,14 @@ def test_a_node_with_no_sibling_services_makes_no_outbound_call(tmp_path, monkey
 
 def test_a_node_in_shadow_calls_nothing(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch, mode="shadow")
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     assert fake.requests == [] and node_rb(c, t)[0]["why"] == ["shadow"]
     assert "shadow: will not act" in health(c)["memory_rollback"]["detail"]
 
 
 def test_a_bad_key_degrades_health_with_a_fixed_refusal(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch, fake=FakeBridge(key=OTHER_CREDENTIAL))
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     step = node_rb(c, t)[0]
     assert step["outcome"] == "failed" and step["pending"] is False
     h = health(c)["memory_rollback"]
@@ -771,7 +777,7 @@ def test_a_restarted_node_retries_what_it_owes_with_the_same_request_id(tmp_path
     fake = FakeBridge()
     fake.down = True
     c, t, _ = node(tmp_path, monkeypatch, fake=fake)
-    rid = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).json()["record_id"]
+    rid = feed(c, _write(IDS[:2]))["record_id"]
     assert node_rb(c, t)[0]["pending"] is True
     fake.down = False
     c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
@@ -786,18 +792,18 @@ def test_a_node_restarted_in_shadow_keeps_but_does_not_act_on_owed_rollbacks(tmp
     fake = FakeBridge()
     fake.down = True
     c, t, _ = node(tmp_path, monkeypatch, fake=fake)
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     fake.down = False
     c2, t2, _ = node(tmp_path, monkeypatch, mode="shadow", fake=fake, tag="-2")
     c2.post("/v1/ingest/router", json=_write(span="spn_other", kind="tool_call"), headers=H(t2["ingest"]))
     assert len(fake.retires()) == 1 and len(c2.app.state.plane.responses.memory.pending) == 1
 
 
-def test_a_memory_failure_never_fails_http_ingest(tmp_path, monkeypatch):
+def test_a_memory_failure_never_fails_ingest(tmp_path, monkeypatch):
     fake = FakeBridge()
     fake.raise_exc = RuntimeError("unexpected")
     c, t, _ = node(tmp_path, monkeypatch, fake=fake)
-    assert c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).status_code == 200
+    assert feed(c, _write(IDS[:2]))["record_id"]
     assert node_rb(c, t)[0]["error"] == "RuntimeError"
 
 
@@ -808,7 +814,7 @@ def _undo(c, rid, tok, body=None, auth=None):
 
 def test_undo_from_the_console_needs_an_operator_with_step_up(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch)
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     rid = node_rb(c, t)[0]["rollback_id"]
     for who in ("auditor", "analyst", "ingest"):
         assert _undo(c, rid, t[who]).status_code == 403, who
@@ -834,7 +840,7 @@ def test_undo_from_the_console_needs_an_operator_with_step_up(tmp_path, monkeypa
 
 def test_undo_after_an_undo_at_the_bridge_records_already_undone(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch)
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     rid = node_rb(c, t)[0]["rollback_id"]
     fake.op_undo({"rollback_id": rid})
     r = _undo(c, rid, t["operator"])
@@ -843,7 +849,7 @@ def test_undo_after_an_undo_at_the_bridge_records_already_undone(tmp_path, monke
 
 def test_undo_errors_answer_502_with_fixed_text(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch)
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     rid = node_rb(c, t)[0]["rollback_id"]
     fake.down = True
     r = _undo(c, rid, t["operator"])
@@ -864,7 +870,7 @@ def test_undo_without_a_memory_link_is_409(tmp_path, monkeypatch):
 def test_a_restarted_node_can_still_undo_what_it_rolled_back(tmp_path, monkeypatch):
     fake = FakeBridge()
     c, t, _ = node(tmp_path, monkeypatch, fake=fake)
-    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    feed(c, _write(IDS[:2]))
     rid = node_rb(c, t)[0]["rollback_id"]
     c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
     assert _undo(c2, rid, t2["operator"]).json()["outcome"] == "undone"
@@ -893,7 +899,7 @@ def test_a_ledger_with_a_rollback_and_an_undo_still_replays(tmp_path, monkeypatc
     from agentxdr.replay import replay_ledger
 
     c, t, fake = node(tmp_path, monkeypatch)
-    step_id = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).json()["record_id"]
+    step_id = feed(c, _write(IDS[:2]))["record_id"]
     [step] = node_rb(c, t)
     assert step["outcome"] == "rolled_back"
     assert _undo(c, step["rollback_id"], t["operator"]).status_code == 200
@@ -903,3 +909,82 @@ def test_a_ledger_with_a_rollback_and_an_undo_still_replays(tmp_path, monkeypatc
     report = replay_ledger(export, public)
     assert report.reproduced and report.steps_replayed == 1, report.to_dict()
     assert report.steps[0].record_id == step_id and "memory_poisoning" in report.steps[0].replayed
+
+
+# -- round 1 of review: who may cause a rollback, and what stays restored ------------
+
+
+def test_a_step_posted_to_http_ingest_is_never_rolled_back(tmp_path, monkeypatch):
+    # B1: on /v1/ingest/* the writer, origin and ids are the caller's word, and the
+    # bridge retires by id alone: any ingest token could retire any memories.
+    c, t, fake = node(tmp_path, monkeypatch)
+    r = c.post("/v1/ingest/router", json=_write(IDS[2:5], agent="made-up-writer"), headers=H(t["ingest"]))
+    assert r.status_code == 200 and "memory_poisoning" in {d["signal"] for d in r.json()["detections"]}
+    [step] = node_rb(c, t)
+    assert step["outcome"] == "skipped" and step["why"] == ["not_from_a_feed"]
+    assert fake.requests == [] and all(fake.memories[i] is None for i in IDS)
+    # The runner refuses it too when the caller does not say the step came from a feed.
+    r2, _, _ = mrunner(fake)
+    assert rb(r2.run(record_id="rec_x", trace_id="trc_m", agent_id="agent-m", agent_class=None,
+                     identity_verified=False, mode="enforce", detections=[det()], alerted=False,
+                     kind="memory_write", memory_ids=IDS[:2]))["why"] == ["not_from_a_feed"]
+    assert fake.requests == []
+
+
+def test_after_a_restart_an_undo_still_cancels_the_owed_retry(tmp_path, monkeypatch):
+    # B2: a part-way retire, then a retry that fails without naming the rollback, then a
+    # restart: the owed order rebuilt from the ledger must still be cancelled by the undo.
+    fake = FakeBridge()
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    fake.fail_after = 1
+    feed(c, _write(IDS[:2]))
+    plane = c.app.state.plane
+    [owed] = plane.responses.memory.pending.values()
+    rid = owed["rollback_id"]
+    fake.fail_after, fake.raise_exc = None, httpx.ConnectError("down")
+    plane.responses.memory.failed_at = None  # past the back-off window
+    plane.responses.retry_pending("enforce")
+    assert node_rb(c, t)[-1]["error"] == "ConnectError" and "rollback_id" not in node_rb(c, t)[-1]
+    fake.raise_exc = None
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
+    plane2 = c2.app.state.plane
+    assert [o["rollback_id"] for o in plane2.responses.memory.pending.values()] == [rid]
+    assert _undo(c2, rid, t2["operator"]).status_code == 200
+    assert plane2.responses.memory.pending == {} and all(fake.memories[i] is None for i in IDS[:2])
+    plane2.responses.memory.failed_at = None
+    assert plane2.responses.retry_pending("enforce") == []
+    assert len(fake.retires()) == 2  # the first retire and the failed retry; nothing after the undo
+
+
+def test_cancel_by_the_starting_step_covers_an_order_with_no_rollback_id():
+    fake = FakeBridge()
+    r, _, _ = mrunner(fake)
+    rid = rb(poison(r))["rollback_id"]
+    r.memory.pending["agentxdr:rec_step"] = {"playbook": PB, "ids": IDS[:2], "record_id": "rec_step",
+                                            "rollback_id": None}
+    r.undo(rid, actor="oncall", reason="restore it")
+    assert r.memory.pending == {}
+
+
+def test_ids_an_operator_restored_are_not_retired_again(tmp_path, monkeypatch):
+    # M1: a re-sent write is a new record, so a new request_id; without this it would
+    # hide again what the operator just restored.
+    c, t, fake = node(tmp_path, monkeypatch)
+    feed(c, _write(IDS[:2]))
+    [first] = node_rb(c, t)
+    assert _undo(c, first["rollback_id"], t["operator"]).status_code == 200
+    feed(c, _write(IDS[:2]))
+    again = node_rb(c, t)[-1]
+    assert again["outcome"] == "skipped" and again["why"] == ["restored_by_operator"]
+    assert again["restored_by_operator"] == 2 and len(fake.retires()) == 1
+    # Only the restored ids are left out of a later write that names others too.
+    feed(c, _write([IDS[0], IDS[2]], span="spn_w2"))
+    mixed = node_rb(c, t)[-1]
+    assert mixed["outcome"] == "rolled_back" and mixed["retired"] == [IDS[2]]
+    assert mixed["restored_by_operator"] == 1 and fake.retires()[-1]["predicate"] == {"ids": [IDS[2]]}
+    assert fake.memories[IDS[0]] is None and fake.memories[IDS[1]] is None
+    # And across a restart: the set is rebuilt from the signed undo record.
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
+    assert c2.app.state.plane.responses.memory.restored == set(IDS[:2])
+    feed(c2, _write(IDS[:2], span="spn_w3"))
+    assert node_rb(c2, t2)[-1]["why"] == ["restored_by_operator"] and len(fake.retires()) == 2

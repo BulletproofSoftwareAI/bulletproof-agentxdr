@@ -762,10 +762,26 @@ record (ids only, no content).
 
 **Only the ids the write itself names are retired**, never a time window or a
 source, so nothing a step did not name is swept in. The step must be a
-`memory_write` from an attributable identity (not `unknown`, not
+`memory_write` read from a feed this node pulls (the event-router log at
+`AGENTXDR_ROUTER_URL`), from an attributable identity (not `unknown`, not
 `unverified:*`). Otherwise the step records `skipped` with `why`:
 `not_a_write` (a `memory_read` that recalls a tainted write is evidence about
-that write, and alerts only), `unattributable_identity`, or `no_memory_ids`.
+that write, and alerts only), `not_from_a_feed`, `unattributable_identity`,
+`no_memory_ids`, or `restored_by_operator`.
+
+**Why only from a feed:** on `POST /v1/ingest/*` the writer, the origin and the
+memory ids are all whatever the ingest caller wrote, and the bridge retires by id
+alone, so any holder of an ingest token could retire any memories it can name.
+Such a step still raises `memory_poisoning` and alerts; it records `skipped` /
+`not_from_a_feed`. A pulled feed is one the operator configured, so the ids are
+trusted as far as that feed is.
+
+**Restored ids stay restored:** ids an operator restored with an undo are left
+out of any later rollback by this node (`restored_by_operator` counts them on the
+step; when none is left the step records `skipped` / `restored_by_operator`). A
+re-sent or repeated write is a new record, so a new request_id, and would
+otherwise hide them again. The set is rebuilt from the signed undo records at
+start.
 With those met, `rollback` acts only when all three hold: `AGENTXDR_MODE=enforce`,
 `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY`. Otherwise it records `not_acted` with
 `why` (`shadow`, `no_memory_link`) and makes no call, so a node with no memory
@@ -805,11 +821,14 @@ step-up: `{"step_up": {"token": "...", "reason": "..."}}`) restores the
 rollback's id set at the bridge (actor `agentxdr:<token name>`) and writes a
 signed `response` with action `undo`: outcome `undone` (with `restored`),
 `already_undone` (the bridge answered 404: it was undone elsewhere), or `failed`
-(recorded, and answered 502). Only a rollback this node recorded may be undone
-here (rebuilt from the ledger at start); others answer 409, as does a second
-undo (`already undone by this node`) or a node with no memory link. An undo
-also cancels an owed retry of that rollback, which would otherwise retire the
-restored memories again.
+(recorded, and answered 502). Every undo that reaches the bridge is signed. Only
+a rollback this node recorded may be undone here (rebuilt from the ledger at
+start); others answer 409, as does a second undo (`already undone by this node`)
+or a node with no memory link. Those 409 refusals call nothing and write no
+record. An undo also cancels any retry still owed for the step that started that
+rollback (matched by the rollback id and by that step, so an order rebuilt after
+a restart is cancelled too), which would otherwise retire the restored memories
+again.
 
 Limits: undo restores the id set the bridge recorded for that rollback, and a
 memory the bridge copied under a new id since is restored under that id (the

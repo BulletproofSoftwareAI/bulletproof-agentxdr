@@ -45,9 +45,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   15, `POST /memory/rollback`).
 - **Same fail stance as containment.** It acts only in enforce mode with
   `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY` set; otherwise `not_acted` (`shadow`,
-  `no_memory_link`) with no call. Only an attributable `memory_write` that names ids
-  acts (`skipped`: `not_a_write`, `unattributable_identity`, `no_memory_ids`); never
-  a time window or source.
+  `no_memory_link`) with no call. Only an attributable `memory_write` read from a feed
+  the node pulls (the event-router log) that names ids acts (`skipped`: `not_a_write`,
+  `not_from_a_feed`, `unattributable_identity`, `no_memory_ids`,
+  `restored_by_operator`); never a time window or source. A step posted to
+  `/v1/ingest/*` alerts but never rolls back, since its ids are the caller's word.
+  Ids an operator restored are never retired again by the node.
 - **Idempotent retries.** Every retire carries `request_id: agentxdr:<step record
   id>`. A network error, 5xx or `Partial` is owed and retried like an owed freeze
   (back-off, bounded, enforce only, rebuilt from the ledger), finishing a part-way

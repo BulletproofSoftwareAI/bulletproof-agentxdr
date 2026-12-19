@@ -355,7 +355,10 @@ class Plane:
                                identity_verified=(not inline and stored.emitter == BROKER_EMITTER),
                                mode=self.engine.mode(),
                                detections=detections, alerted=alerted,
-                               kind=stored.kind.value, memory_ids=stored.memory_ids or ())
+                               kind=stored.kind.value, memory_ids=stored.memory_ids or (),
+                               # A pulled feed is one the operator configured; on HTTP
+                               # ingest the memory ids are the caller's word.
+                               from_feed=not inline)
         # DEC-07: irreversible, financial, exfiltration and unlabeled tool calls
         # wait for a verdict in enforce mode. Shadow records what it would hold.
         disposition = decide(raw, (d["signal"] for d in detections), enforce=self.engine.mode() == "enforce",

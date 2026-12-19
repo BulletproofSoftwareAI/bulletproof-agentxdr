@@ -132,16 +132,20 @@ def test_a_rule_changed_under_the_same_version_shows_as_mismatch(recorded, tmp_p
     assert bad.recorded == ["runaway_loop"] and bad.replayed == []
 
 
-def test_a_step_recorded_under_another_catalog_version_is_not_compared(recorded, tmp_path):
-    cfg, public, _ = recorded
-    newer = tmp_path / "catalog.yaml"
-    text = CATALOG_PATH.read_text()
+def test_a_step_recorded_under_a_version_no_catalog_is_given_for_is_not_compared(tmp_path):
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    future = tmp_path / "catalog.yaml"
     version = Catalog.load().version
-    newer.write_text(text.replace(f"version: {version}\n", f"version: {version + 1}\n", 1))
-    report = replay_ledger(cfg.ledger_path, public, catalog=Catalog.load(newer))
-    assert not report.reproduced
-    differs = [s for s in report.steps if s.status == "catalog_differs"]
-    assert differs and all(s.recorded for s in differs)  # only steps that recorded detections
+    future.write_text(CATALOG_PATH.read_text().replace(f"version: {version}\n", "version: 99\n", 1))
+    plane.engine.catalog = Catalog.load(future)  # a node on a catalog this replay does not have
+    record_sessions(plane)
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    assert not report.reproduced and {s.status for s in report.steps} == {"catalog_differs"}
+    # Given that catalog, every step is compared, and reproduces.
+    assert replay_ledger(cfg.ledger_path, public, catalog=Catalog.load(future)).reproduced
 
 
 def test_without_restoring_recorded_findings_the_cascade_would_not_replay(recorded, monkeypatch):
@@ -447,7 +451,6 @@ def test_ledger_verify_gives_the_head(recorded):
     assert doc["intact"] is True and doc["head"] == {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
 
 
-
 # -- review round 2: the pin, tiers, record ids, the judge ---------------------------------
 
 def test_a_ledger_that_grew_after_its_pin_is_proven_up_to_it_and_exits_3(recorded, capsys):
@@ -547,7 +550,6 @@ def test_a_corrupt_node_key_is_an_error_not_a_crash(recorded, monkeypatch, capsy
     assert "cannot read this node's key" in capsys.readouterr().err
 
 
-
 # -- review round 3: records after an earlier pin, the export's head, parsing ---------------
 
 def test_a_cut_after_an_earlier_pin_never_exits_0(recorded, tmp_path):
@@ -561,6 +563,7 @@ def test_a_cut_after_an_earlier_pin_never_exits_0(recorded, tmp_path):
                      "--expect-head", f"{old['seq']}:{old['hash']}"]) == 3
     report = replay_rows(rows[:-3], public, expect_head=(old["seq"], old["hash"]))
     assert report.reproduced and report.head_pinned and report.unanchored == len(rows) - 3 - old["seq"] > 0
+    assert not report.anchored and report.to_dict()["anchored"] is False
 
 
 def test_the_export_names_the_head_it_ends_at_and_proves_its_copy(recorded, tmp_path):
@@ -591,3 +594,122 @@ def test_a_pin_before_seq_1_is_named_as_such(recorded):
     rows = load_ledger_rows(cfg.ledger_path)
     report = replay_rows(rows, public, expect_head=(0, rows[0]["hash"]))
     assert report.problems == ["the pinned head seq 0 is not a record (seqs start at 1)"]
+
+
+# -- review round 4: ledgers that span a catalog upgrade; delegation findings ---------------
+
+def _v1():
+    return Catalog.load(CATALOG_PATH.with_name("catalog.v1.yaml"))
+
+
+def test_a_ledger_that_spans_a_catalog_upgrade_replays_each_step_under_its_own_version(tmp_path, capsys):
+    # The reviewer's reproduction: a node upgraded from catalog v1 to v2.
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    rd = add_token(cfg.tokens_path, "x", ["auditor"])
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()  # before the upgrade
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    # A loop of delegations: v2 raises delegation_cycle on it; v1 has no such rule.
+    plane.ingest(ev(trace="t1", agent="b", delegated_by="a"))
+    plane.ingest(ev(trace="t1", agent="a", delegated_by="b"))
+    plane.engine.catalog = Catalog.load()  # after the upgrade
+    plane.ingest(ev(trace="t2", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    plane.ingest(ev(trace="t2", agent="d", delegated_by="c"))
+    plane.ingest(ev(trace="t2", agent="c", delegated_by="d"))
+    client = TestClient(app)
+    resp = client.get("/v1/ledger/export", headers={"Authorization": f"Bearer {rd}"})
+    copy = tmp_path / "copy.jsonl"
+    copy.write_text(resp.text)
+    public = client.get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(copy, public)
+    assert report.reproduced and report.catalog_versions == [1, 2], report.to_dict()
+    t = by_trace(report)
+    assert [s.replayed for s in t["t1"]] == [["exfiltration"], [], []]  # v1: no delegation rules
+    assert [s.replayed for s in t["t2"]] == [["exfiltration"], [], ["delegation_cycle"]]
+    assert cli_main(["replay", "--ledger", str(copy), "--public-key", public,
+                     "--expect-head", resp.headers["x-agentxdr-ledger-head"]]) == 0
+    assert "under catalog v1, v2" in capsys.readouterr().out
+    # Control: forcing every step under v2 (as before) fails on the v1 steps.
+    from agentxdr import replay as replay_mod
+
+    one = {2: Catalog.load()}
+    real = replay_mod.shipped_catalogs
+    try:
+        replay_mod.shipped_catalogs = lambda: dict(one)
+        assert not replay_ledger(copy, public).reproduced
+    finally:
+        replay_mod.shipped_catalogs = real
+
+
+def test_two_catalog_files_with_one_version_are_bad_input(recorded, tmp_path):
+    _cfg, public, export = recorded
+    a, b = tmp_path / "a.yaml", tmp_path / "b.yaml"
+    a.write_text(CATALOG_PATH.read_text())
+    b.write_text(CATALOG_PATH.read_text())
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--unpinned",
+                     "--catalog", str(a), "--catalog", str(b)]) == 2
+
+
+def test_the_report_says_whether_the_end_is_anchored(recorded, capsys):
+    cfg, public, export = recorded
+    rows = load_ledger_rows(export)
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--json"]) == 3
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["reproduced"] is True and doc["anchored"] is False
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public.upper(), "--json",
+                     "--expect-head", f"{rows[-1]['seq']}:{rows[-1]['hash']}"]) == 0
+    assert json.loads(capsys.readouterr().out)["anchored"] is True
+
+
+def test_a_failed_pin_is_not_reported_as_no_pin(recorded, capsys):
+    _cfg, public, export = recorded
+    rows = load_ledger_rows(export)
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public,
+                     "--expect-head", f"{rows[-1]['seq']}:{rows[-2]['hash']}"]) == 1
+    out = capsys.readouterr().out
+    assert "the pin given does not match this ledger" in out and "NOT pinned" not in out
+
+
+def test_delegation_findings_replay(tmp_path):
+    # Every C3.1 tier-2 delegation signal, recorded on a node and reproduced by a replay.
+    from agentxdr.models import Identity
+
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+
+    def step(agent, delegated_by=None, tool="search", scope=None, principal=None, trace="trc_d", second=None):
+        e = ev(trace=trace, agent=agent, tool=tool, delegated_by=delegated_by, second=second)
+        ident = Identity(agent_id=agent, token_id="tok_1", scope=scope, principal=principal,
+                         delegated_by=delegated_by)
+        return e.model_copy(update={"identity": ident})
+
+    plane.ingest(step("planner", scope="search", principal="alice@example.org"))
+    plane.ingest(step("worker", delegated_by="planner", tool="pay", scope="search pay"))  # scope escalation
+    plane.ingest(step("worker2", delegated_by="planner", principal="bob@example.org"))    # principal switch
+    plane.ingest(step("planner", delegated_by="worker"))                                  # cycle
+    for i in range(6):                                                                    # depth 6 > 4
+        plane.ingest(step(f"d{i + 1}", delegated_by=f"d{i}", trace="trc_deep"))
+    for i in range(10):                                                                   # fan-out 10
+        plane.ingest(step(f"w{i}", delegated_by="spawner", trace="trc_fan", second=1000 + i))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    raised = {sig for s in report.steps for sig in s.replayed}
+    assert {"delegation_scope_escalation", "delegation_principal_switch", "delegation_cycle",
+            "delegation_depth", "delegation_fan_out"} <= raised, report.to_dict()
+    assert report.reproduced, [s.to_dict() for s in report.steps if s.status != "reproduced"]
+
+
+def test_steps_before_the_first_detections_record_take_its_version(tmp_path):
+    # A v1 ledger that starts with steps raising nothing: under v2 they would be a cycle.
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t1", agent="b", delegated_by="a"))
+    plane.ingest(ev(trace="t1", agent="a", delegated_by="b"))
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    assert report.reproduced and report.catalog_versions == [1], report.to_dict()

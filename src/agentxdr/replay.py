@@ -19,9 +19,18 @@ What the ledger cannot reproduce, and how it is handled:
   tier-3 judge raised) cannot be re-derived. They are reported as ``recorded_only``,
   not compared. Such a finding's high severity still flags its agent in the replay,
   as it did on the node, so later cascade findings replay correctly.
-- **Catalog.** Detections carry the catalog version they were raised under. A step
-  recorded under another version is reported ``catalog_differs``, not compared;
-  replay with that catalog (``--catalog``) to compare it.
+- **Catalog.** Detections carry the catalog version they were raised under, and each
+  step is replayed under that version, so a ledger that spans a catalog upgrade
+  replays as it was recorded. A step that raised nothing has no version of its own:
+  it takes the version of the nearest detections record before it (or, before the
+  first, the first one). The installed catalog and the earlier ones shipped with it
+  (``detect/catalog.v<N>.yaml``) are available; ``catalog`` adds or replaces versions.
+  A step recorded under a version no catalog is given for is ``catalog_differs``,
+  not compared.
+- **Restarts.** In-memory state on the node (call rates, delegation state, the
+  in-memory graph) starts empty after a restart, which the ledger does not record. A
+  replay carries that state across, so a finding that a restart prevented shows as a
+  ``mismatch`` (never as a pass).
 - **Graph window.** The replay graph is in-memory with the node's default bounds. On a
   node that used a shared Memgraph, a cascade through sessions older than that window
   may not replay; it shows as a mismatch rather than being hidden.
@@ -45,10 +54,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Union
 
 from ._core.ledger import verify_rows
 from .detect import Catalog, Engine
+from .detect.catalog import DEFAULT_PATH as CATALOG_PATH
 from .detect.engine import RANK
 from .graph import InMemoryGraph
 from .models import AgentEvent
@@ -78,13 +88,21 @@ class StepResult:
 class ReplayReport:
     verified: bool
     broken_seq: Optional[int] = None
-    catalog_version: Optional[int] = None
+    catalog_version: Optional[int] = None  # the default: for steps before any detections record
+    catalog_versions: list[int] = field(default_factory=list)  # every version steps were replayed under
     steps_replayed: int = 0
     head: Optional[dict[str, Any]] = None  # the last record: {"seq", "hash"}
+    pin_checked: bool = False  # a pin was given
     head_pinned: bool = False  # the ledger holds the pinned record
     unanchored: int = 0  # records after the pinned one
     steps: list[StepResult] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+
+    @property
+    def anchored(self) -> bool:
+        """The ledger ends exactly at its pinned head. ``reproduced`` says nothing about
+        the end of the ledger: a copy cut short after its last step can reproduce."""
+        return self.head_pinned and self.unanchored == 0
 
     @property
     def reproduced(self) -> bool:
@@ -98,7 +116,8 @@ class ReplayReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {"verified": self.verified, "broken_seq": self.broken_seq, "reproduced": self.reproduced,
-                "catalog_version": self.catalog_version, "steps_replayed": self.steps_replayed,
+                "catalog_version": self.catalog_version, "catalog_versions": self.catalog_versions,
+                "anchored": self.anchored, "steps_replayed": self.steps_replayed,
                 "head": self.head, "head_pinned": self.head_pinned, "unanchored": self.unanchored,
                 "counts": self.counts(), "problems": self.problems, "steps": [s.to_dict() for s in self.steps]}
 
@@ -154,7 +173,8 @@ def _restores_flag(det: dict[str, Any]) -> bool:
 
 
 def parse_head(value: str) -> tuple[int, str]:
-    """``SEQ:HASH`` (as ``GET /v1/ledger/verify`` gives it) -> (seq, hash)."""
+    """``SEQ:HASH`` (as the export's ``X-AgentXDR-Ledger-Head`` gives it, or ``seq`` and
+    ``hash`` from ``GET /v1/ledger/verify``) -> (seq, hash)."""
     seq, sep, digest = value.partition(":")
     hexpart = digest[len("sha256:"):]
     if (not sep or not seq.isdigit() or int(seq) < 1 or not digest.startswith("sha256:")
@@ -163,23 +183,67 @@ def parse_head(value: str) -> tuple[int, str]:
     return int(seq), digest
 
 
+def shipped_catalogs() -> dict[int, Catalog]:
+    """The installed catalog and the earlier versions shipped beside it."""
+    out = {c.version: c for c in (Catalog.load(p) for p in sorted(CATALOG_PATH.parent.glob("catalog.v*.yaml")))}
+    installed = Catalog.load()
+    out[installed.version] = installed
+    return out
+
+
+def _catalogs(catalog: Union[Catalog, Iterable[Catalog], None]) -> tuple[dict[int, Catalog], int]:
+    """(catalogs by version, the default version). Given catalogs add to or replace the
+    shipped ones; a single one given is also the default."""
+    cats = shipped_catalogs()
+    default = Catalog.load().version
+    given = [catalog] if isinstance(catalog, Catalog) else list(catalog or [])
+    for c in given:
+        cats[c.version] = c
+    if given:
+        default = given[0].version if isinstance(catalog, Catalog) else max(c.version for c in given)
+    return cats, default
+
+
+def _step_versions(rows: list[dict[str, Any]], recorded: dict[str, dict[str, Any]], default: int) -> dict[str, int]:
+    """The catalog version each step is replayed under (see the module docstring)."""
+    def version(rec: dict[str, Any]) -> Optional[int]:
+        v = rec.get("catalog_version")
+        return v if type(v) is int else None
+
+    first = next((v for r in rows if r["kind"] == "agent_event" and r["record_id"] in recorded
+                  for v in [version(recorded[r["record_id"]])] if v is not None), default)
+    out: dict[str, int] = {}
+    current = first
+    for r in rows:
+        if r["kind"] != "agent_event":
+            continue
+        v = version(recorded.get(r["record_id"]) or {})
+        current = v if v is not None else current
+        out[r["record_id"]] = current
+    return out
+
+
 def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Optional[Iterable[str]] = None,
-                catalog: Optional[Catalog] = None, expect_head: Optional[tuple[int, str]] = None) -> ReplayReport:
+                catalog: Union[Catalog, Iterable[Catalog], None] = None,
+                expect_head: Optional[tuple[int, str]] = None) -> ReplayReport:
     """Verify a whole ledger (stored rows, from seq 1, in order), then replay it.
     ``traces``: the sessions to report on (all when None); every session is replayed.
+    ``catalog``: one or more catalogs to add to (or replace in) the shipped ones.
     ``expect_head``: the (seq, hash) of a record the ledger must hold."""
     rows = list(rows)
     broken = verify_rows(rows, public_hex)
     if broken is not None:
         return ReplayReport(verified=False, broken_seq=broken,
                             problems=[f"the ledger does not verify (first broken record: seq {broken}); not replayed"])
-    engine = Engine(catalog=catalog or Catalog.load(), graph=InMemoryGraph())
-    report = ReplayReport(verified=True, catalog_version=engine.catalog.version)
+    cats, default = _catalogs(catalog)
+    engine = Engine(catalog=cats[default], graph=InMemoryGraph())
+    report = ReplayReport(verified=True, catalog_version=default)
     if not rows:
         report.problems.append("the ledger is empty")
         return report
     report.head = {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
     if expect_head is not None:
+        report.pin_checked = True
         _check_pin(report, rows, expect_head)
     wanted = set(traces) if traces is not None else None
 
@@ -200,6 +264,8 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
                 report.problems.append(f"seq {r['seq']}: a second detections record for one step")
             else:
                 recorded[ref] = p
+    versions = _step_versions(rows, recorded, default)
+    used: set[int] = set()
     seen_traces: set[str] = set()
     for r in rows:
         if r["kind"] != "agent_event":
@@ -209,6 +275,10 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         except ValueError:
             report.problems.append(f"seq {r['seq']}: an agent_event record that does not parse as a step")
             continue
+        # Under the step's own catalog version when there is one (else the default, and
+        # the step is reported catalog_differs below).
+        engine.catalog = cats.get(versions[r["record_id"]], cats[default])
+        used.add(engine.catalog.version)
         engine.graph.add_event(event)
         evaluation = engine.evaluate(event, event)  # the stored event is all the ledger has
         report.steps_replayed += 1
@@ -220,6 +290,8 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         if any(_restores_flag(d) for d in rec_dets):
             engine.graph.flag_agent(event.identity.agent_id)
         step = _compare(r, event, rec, rec_dets, evaluation.detections, engine.catalog.version)
+        if versions[r["record_id"]] not in cats:
+            step.status = "catalog_differs"  # no catalog for the version this step ran under
         if wanted is not None and event.trace_id not in wanted:
             if step.status != "reproduced":
                 # Outside the report, but it shapes later findings (flags, rates, edges).
@@ -228,6 +300,7 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
             continue
         seen_traces.add(event.trace_id)
         report.steps.append(step)
+    report.catalog_versions = sorted(used)
     if wanted is not None:
         for t in sorted(wanted - seen_traces):
             report.problems.append(f"session {t[:80]!r} has no steps in this ledger")

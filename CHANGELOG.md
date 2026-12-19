@@ -14,8 +14,10 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   step's signals with its signed `detections` record.
 - **Outcomes:** a ledger with one altered record fails verification and is not
   replayed. Findings that needed plaintext (credential patterns, the judge) are
-  reported as `recorded_only`, and their flagging effect is replayed. Steps under
-  another catalog version are reported, not compared. Severity is compared as well as
+  reported as `recorded_only`, and their flagging effect is replayed. Each step is
+  replayed under the catalog version it was recorded under, so a ledger that spans an
+  upgrade replays. Catalog v1 ships as `detect/catalog.v1.yaml`, and `--catalog`
+  (repeatable) adds or replaces a version. Severity is compared as well as
   the signal. A `detections` record for no step, or a second one for a step, is a
   problem, as is a step outside `--trace` that does not reproduce.
 - **`--expect-head SEQ:HASH`** fails a ledger cut short before a pinned record, which

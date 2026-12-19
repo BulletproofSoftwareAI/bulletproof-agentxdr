@@ -110,7 +110,7 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
 
 
 def _replay(config: Config, ledger: str | None, public_key: str | None, traces: list[str] | None,
-            catalog: str | None, as_json: bool, expect_head: str | None = None, unpinned: bool = False) -> int:
+            catalog: list[str] | None, as_json: bool, expect_head: str | None = None, unpinned: bool = False) -> int:
     from .cases import load_ledger_rows
     from .detect import Catalog, CatalogError
     from cryptography.exceptions import UnsupportedAlgorithm
@@ -136,13 +136,16 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
     elif len(public_key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in public_key):
         print("error: --public-key: expected the node's Ed25519 public key, 64 hex characters", file=sys.stderr)
         return 2
+    public_key = public_key.lower()
     path = Path(ledger) if ledger else config.ledger_path
     if not path.exists():
         print("error: no ledger: pass --ledger (a ledger.db or a GET /v1/ledger/export file)", file=sys.stderr)
         return 2
     try:
         rows = load_ledger_rows(path)
-        cat = Catalog.load(catalog) if catalog else None
+        cat = [Catalog.load(c) for c in catalog or []]
+        if len({c.version for c in cat}) != len(cat):
+            raise ValueError("two --catalog files with one version")
     except (OSError, ValueError, RecursionError, CatalogError, sqlite3.Error) as err:
         print(f"error: cannot read the ledger or catalog: {type(err).__name__}", file=sys.stderr)
         return 2
@@ -157,7 +160,8 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
         print(f"ledger FAILED verification at seq {report.broken_seq}: not replayed", file=sys.stderr)
     else:
         c = report.counts()
-        print(f"ledger verified; replayed {report.steps_replayed} steps under catalog v{report.catalog_version}; "
+        under = ", ".join(f"v{v}" for v in report.catalog_versions) or f"v{report.catalog_version}"
+        print(f"ledger verified; replayed {report.steps_replayed} steps under catalog {under}; "
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
               f"{c['catalog_differs']} under another catalog")
         if report.head:
@@ -166,6 +170,8 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             elif report.head_pinned:
                 pin = (f"pinned at an earlier record; the last {report.unanchored} records are after the pin "
                        "and not anchored")
+            elif report.pin_checked:
+                pin = "the pin given does not match this ledger (see below)"
             else:
                 pin = ("NOT pinned: a copy with its last records removed would verify too. Pin a head kept "
                        "apart from this copy (the export's X-AgentXDR-Ledger-Head, GET /v1/ledger/verify on "
@@ -235,9 +241,12 @@ def main(argv: list[str] | None = None) -> int:
     p_replay.add_argument("--ledger", help="a ledger.db or a GET /v1/ledger/export file; default: this node's")
     p_replay.add_argument("--public-key", help="the node's Ed25519 public key (hex); default: this node's key")
     p_replay.add_argument("--trace", action="append", help="a session to report on (repeat; default: all)")
-    p_replay.add_argument("--catalog", help="replay under this catalog file (default: the installed one)")
+    p_replay.add_argument("--catalog", action="append",
+                          help="a catalog file to replay its version's steps under (repeat; default: the installed "
+                               "catalog and the earlier ones shipped with it)")
     p_replay.add_argument("--json", action="store_true", help="print the full report as JSON")
-    p_replay.add_argument("--expect-head", help="SEQ:HASH of a record the ledger must hold (head from GET /v1/ledger/verify)")
+    p_replay.add_argument("--expect-head", help="SEQ:HASH of a record the ledger must hold: the export's "
+                                                "X-AgentXDR-Ledger-Head (or seq:hash from GET /v1/ledger/verify)")
     p_replay.add_argument("--unpinned", action="store_true",
                           help="exit 0 without a pinned head (a ledger cut short at its end would pass)")
 

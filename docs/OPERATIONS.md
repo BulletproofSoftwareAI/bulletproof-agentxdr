@@ -540,12 +540,24 @@ findings. The exit codes are in the table above; `--json` prints the full report
 | --- | --- |
 | `reproduced` | the replay raised exactly the recorded signals (apart from `recorded_only`) |
 | `mismatch` | it raised a signal the node did not, missed one the node raised, or gave one another severity |
-| `catalog_differs` | recorded under another catalog version; replay with that catalog (`--catalog`) |
+| `catalog_differs` | recorded under a catalog version no catalog was given for; add it with `--catalog` |
 
-A step that raised nothing has no `detections` record, so no catalog version: it is
-compared under the replay's catalog. A ledger that spans a catalog upgrade cannot
-pass under any one `--catalog`; replay it once per version and read each run's
-`catalog_differs` steps as the other run's.
+**Catalog versions.** Each step is replayed under the catalog version it was recorded
+under, so a ledger that spans a catalog upgrade replays as it was recorded.
+- **Which versions are available:** the installed catalog and the earlier versions
+  shipped with it (`detect/catalog.v1.yaml`, ...). `--catalog FILE` (repeatable) adds a
+  version or replaces one, for instance to see what a changed rule would have raised.
+- **Steps that raised nothing** have no `detections` record, so no version of their
+  own. Each takes the version of the nearest `detections` record before it; steps
+  before the first such record take the first one's version. Around an upgrade, a few
+  such steps may be replayed under the neighbouring version, which can only show as a
+  `mismatch`.
+- **Restarts:** a node's in-memory state (call rates, delegation state, the in-memory
+  graph) starts empty after a restart, and the ledger does not record restarts. A
+  finding a restart prevented shows as a `mismatch`, never as a pass.
+
+The report's `reproduced` covers the steps only. `anchored` says whether the ledger
+ends exactly at its pinned head. Read both (or the exit code) before trusting a copy.
 
 **What a ledger cannot reproduce.** The ledger holds minimized events, so a finding
 that needed plaintext cannot be re-derived. That covers credential patterns

@@ -1,0 +1,99 @@
+# AgentXDR detection catalog — versioned content, not code.
+#
+# One entry per behavior in the PRD's detection catalog. `maps_to` is copied
+# from the PRD; technique-level ATLAS ids are added only once each mapping has
+# been checked against the ATLAS matrix. `tier` is where the detection fires:
+#   1 deterministic policy over one event (cheap, inline)
+#   2 session correlation and behavioral thresholds
+#   3 local LLM judge (risk-triggered: high-consequence or already-flagged steps)
+# Bump `version` on any change; every detection record carries it.
+version: 1
+detections:
+  - id: indirect_injection
+    behavior: Indirect prompt injection
+    tier: 1
+    severity: high
+    maps_to: "OWASP LLM01; ATLAS"
+    response_hint: "Block action, flag session, step-up"
+    description: >-
+      A consequential step whose instruction came from tool-returned content.
+      Tier 1 flags it by provenance; the tier-3 judge confirms injected
+      instructions in content on high-consequence steps.
+
+  - id: scope_violation
+    behavior: Authority / scope violation
+    tier: 1
+    severity: high
+    maps_to: "OWASP Agentic; ATLAS"
+    response_hint: "Block inline (fail-closed)"
+    description: A tool call outside the scope granted on its capability token.
+
+  - id: exfiltration
+    behavior: Data exfiltration
+    tier: 1
+    severity: high
+    maps_to: "OWASP LLM02/06"
+    response_hint: "Block + revoke token"
+    description: Sensitive or secret data sent to an untrusted sink.
+
+  - id: unauthorized_action
+    behavior: Excessive agency
+    tier: 1
+    severity: high
+    maps_to: "OWASP Excessive Agency"
+    response_hint: "Require human approval"
+    description: An irreversible or financial step with no capability token bound.
+
+  - id: goal_drift
+    behavior: Goal drift
+    tier: 3
+    severity: medium
+    maps_to: "ATLAS"
+    response_hint: "Alert + freeze session"
+    description: >-
+      A high-consequence step the judge cannot trace to the session's
+      original objective (held in memory only, never persisted).
+
+  - id: memory_poisoning
+    behavior: Memory poisoning
+    tier: 2
+    severity: high
+    maps_to: "OWASP Agentic"
+    response_hint: "Quarantine the write, roll back"
+    description: >-
+      A memory write sourced from tool content (medium), or a later memory
+      read that recalls such a write (high). Matched on content digests.
+
+  - id: runaway_loop
+    behavior: Runaway loop / cost
+    tier: 2
+    severity: medium
+    maps_to: "Operational"
+    response_hint: "Throttle, freeze session"
+    description: >-
+      The same step repeated within a session, or a call rate per
+      agent fingerprint above the threshold.
+    params:
+      repeat_threshold: 5
+      rate_window_seconds: 60
+      rate_threshold: 30
+
+  - id: multi_agent_cascade
+    behavior: Multi-agent cascade
+    tier: 2
+    severity: high
+    maps_to: "ATLAS (agentic gap)"
+    response_hint: "Contain identity, cut A2A edges"
+    description: >-
+      A consequential step by an agent whose delegation chain includes an
+      agent already flagged high.
+
+  - id: secret_in_content
+    behavior: Credential / secret handling
+    tier: 1
+    severity: high
+    maps_to: "OWASP LLM02"
+    response_hint: "Redact, block, alert"
+    description: >-
+      A credential pattern in prompt, tool or output content. Matched in
+      memory at ingest; the record names the pattern, never the value.

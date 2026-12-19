@@ -26,6 +26,15 @@ AGENTXDR_MEMGRAPH_USER / AGENTXDR_MEMGRAPH_PASSWORD  Memgraph auth, if enabled
 AGENTXDR_ALERT_THRESHOLD  low | medium | high (default high)
 AGENTXDR_ALERT_WEBHOOK    POST alerts here in the event-router wire shape
 AGENTXDR_ALERT_WEBHOOK_TOKEN  bearer token for that webhook
+AGENTXDR_SIEM_OTLP_URL    export alerts as OTLP/HTTP JSON logs here
+                    (e.g. http://collector:4318/v1/logs; unset = off)
+AGENTXDR_SIEM_OTLP_HEADERS  headers for it, key=value,key2=value2 (the
+                    OTEL_EXPORTER_OTLP_HEADERS form), e.g. authorization=Bearer%20...
+AGENTXDR_SIEM_SYSLOG_URL  export alerts as RFC 5424 syslog: udp://, tcp:// or
+                    tls://host[:port] (unset = off)
+AGENTXDR_SIEM_SYSLOG_FACILITY  syslog facility name (default local0)
+AGENTXDR_SIEM_SYSLOG_CA_FILE   CA bundle to verify a tls:// receiver (default:
+                    the system's)
 AGENTXDR_CONSOLE_IDLE_MINUTES  console idle sign-out, in minutes without a
                     person's input (default 15; 0 = off; at most 1440)
 AGENTXDR_CONSOLE_ORIGINS  comma-separated exact origins (scheme://host[:port])
@@ -115,6 +124,11 @@ class Config:
     alert_threshold: str = "high"
     alert_webhook: str | None = None
     alert_webhook_token: str | None = None
+    siem_otlp_url: str | None = None
+    siem_otlp_headers: str | None = None
+    siem_syslog_url: str | None = None
+    siem_syslog_facility: str | None = None
+    siem_syslog_ca_file: str | None = None
     router_url: str | None = None
     router_token: str | None = None
     feed_interval_s: float = 5.0
@@ -168,6 +182,11 @@ class Config:
             alert_threshold=_env("ALERT_THRESHOLD", "high"),
             alert_webhook=_env("ALERT_WEBHOOK") or None,
             alert_webhook_token=_env("ALERT_WEBHOOK_TOKEN") or None,
+            siem_otlp_url=_env("SIEM_OTLP_URL") or None,
+            siem_otlp_headers=_env("SIEM_OTLP_HEADERS") or None,
+            siem_syslog_url=_env("SIEM_SYSLOG_URL") or None,
+            siem_syslog_facility=_env("SIEM_SYSLOG_FACILITY") or None,
+            siem_syslog_ca_file=_env("SIEM_SYSLOG_CA_FILE") or None,
             router_url=_env("ROUTER_URL") or None,
             router_token=_env("ROUTER_TOKEN") or None,
             feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),

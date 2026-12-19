@@ -137,6 +137,47 @@ def select_case_rows(rows: Iterable[dict[str, Any]], case_id: str, trace_ids: It
     return out
 
 
+def _payload(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return json.loads(row["body"]).get("payload") or {}
+    except (TypeError, ValueError, AttributeError):
+        return {}
+
+
+def replay_case(rows: Iterable[dict[str, Any]], case_id: str) -> Optional[dict[str, Any]]:
+    """A case's state from its own ``case`` records (stored rows, any order), or None."""
+    cases: dict[str, dict[str, Any]] = {}
+    for r in sorted(rows, key=lambda r: r["seq"]):
+        if r["kind"] == CASE_KIND and (r["record_id"] == case_id or _payload(r).get("case_id") == case_id):
+            apply_case_record(cases, r["record_id"], r["ts"], _payload(r))
+    case = cases.get(case_id)
+    return case_summary(case) if case else None
+
+
+def gather_case(view: Any, case_id: str) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """A case's state and its timeline rows, read through the ledger indexes inside one
+    :meth:`Ledger.snapshot` (``view``), so both describe the same moment. (None, []) for
+    no such case. Work is bounded by the case's own records, never the whole ledger,
+    apart from verdicts (people's decisions on holds, which are few)."""
+    own = [r for r in view.where_in("case_id", [case_id]) + view.where_in("record_id", [case_id])
+           if r["kind"] == CASE_KIND]
+    case = replay_case(own, case_id)
+    if case is None:
+        return None, []
+    alert_rows = [r for r in view.where_in("record_id", case["alert_ids"]) if r["kind"] == "alert"]
+    traces = set(case["trace_ids"]) | {t for t in (_payload(r).get("trace_id") for r in alert_rows) if t}
+    trace_rows = view.where_in("trace_id", sorted(traces))
+    steps = [r["record_id"] for r in trace_rows if r["kind"] in STEP_KINDS]
+    alerts = set(case["alert_ids"]) | {r["record_id"] for r in trace_rows if r["kind"] == "alert"}
+    candidates = {r["seq"]: r for r in (own + alert_rows + trace_rows + view.where_in("detections_ref", steps)
+                                         + view.where_in("hold_ref", steps)
+                                         + view.where_in("triage_alert", sorted(alerts))
+                                         + view.of_kind("verdict"))}
+    rows = select_case_rows(sorted(candidates.values(), key=lambda r: r["seq"]), case_id, traces,
+                            case["alert_ids"])
+    return case, rows
+
+
 def timeline_entry(row: dict[str, Any]) -> dict[str, Any]:
     """A stored row as the console shows it: its place in the ledger and its payload."""
     try:
@@ -230,6 +271,12 @@ def verify_case_export(doc: Any, public_hex: str,
         v.problems.append(f"export record lists {p.get('record_count')} records; the export carries {len(records)}")
     if p.get("records_digest") != records_digest(records):
         v.problems.append("records do not match the export record's signed digest (one was altered, added or removed)")
+    # The case summary shown with the export must be what its own signed records say.
+    replayed = replay_case(records, case_id) if isinstance(case_id, str) else None
+    if replayed is None:
+        v.problems.append("the export carries no open record for this case")
+    elif doc.get("case") != replayed:
+        v.problems.append("the case summary does not match the case's own signed records")
     if ledger_rows is not None:
         v.against_ledger = True
         rows = [dict(r) for r in ledger_rows]

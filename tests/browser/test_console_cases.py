@@ -195,6 +195,13 @@ def test_analyst_works_a_case_from_alerts_at_1440(browser, live_node, artifacts)
     p.screenshot(path=str(artifacts / "cases-1440-analyst.png"), full_page=True)
     doc, _ = _export_and_verify(p, live_node, artifacts, "cases-1440")
     assert doc["case"]["title"] == "Secret upload by agent-x"
+    # A filter that hides the case leaves nothing to act on (review round 1).
+    p.click("#case-filter button:has-text('closed')")
+    p.wait_for_selector("#case-actions", state="hidden")
+    assert "Select a case." in p.inner_text("#case-notes")
+    p.click("#case-filter button:has-text('open')")
+    _wait_case_detail(p, "Secret upload by agent-x")
+    assert p.is_visible("#case-actions")
     p.click("#case-status")
     p.fill("#case-note-text", "contained and reviewed")
     p.click("#case-note-save")
@@ -244,4 +251,24 @@ def test_auditor_reads_and_exports_but_cannot_change_a_case(browser, live_node, 
     r = httpx.post(f"{live_node['base']}/v1/cases/{cid}/notes", json={"text": "x"},
                    headers={"Authorization": f"Bearer {live_node['tokens']['auditor']}"})
     assert r.status_code == 403
+    tab.close()
+
+
+def test_a_session_older_than_the_window_is_named_not_swapped(browser, live_node, artifacts):
+    # Push trc_beta out of the console's last-500-records window, then follow the case's link to it.
+    h = {"Authorization": f"Bearer {live_node['tokens']['ingest']}"}
+    with httpx.Client(base_url=live_node["base"], headers=h) as client:
+        for i in range(520):
+            assert client.post("/v1/ingest/otel", json=_span("trc_noise", f"spn_n{i}", "agent-z", exfil=False)).status_code == 200
+    tab = Page(browser, WIDTHS["desktop"], live_node)
+    p = tab.sign_in("auditor")
+    p.click("#case-filter button:has-text('all')")
+    p.click("#case-list .sitem:has-text('Session trc_beta')")
+    _wait_case_detail(p, "Session trc_beta")
+    p.click("#case-facts button:has-text('trc_beta')")
+    p.wait_for_selector("#view-sessions:not([hidden])")
+    head = p.inner_text("#session-head")
+    assert "trc_beta" in head and "not in the last 500" in head, head
+    assert p.locator("#timeline li").count() == 0
+    p.screenshot(path=str(artifacts / "sessions-1440-aged-out.png"), full_page=False)
     tab.close()

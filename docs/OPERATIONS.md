@@ -231,9 +231,18 @@ Take the public key from `/.well-known/agentxdr-node.json` (or run it on the nod
 where it reads the node key and `ledger.db` by default); the copy inside the export is
 not trusted. It exits 0 when every record's hash and the node's signature verify,
 the signed count and digest match the records carried (so a record altered, added
-or left out fails), and, with a ledger, that ledger is an intact chain holding each
-exported record at its sequence number. `--no-ledger` checks the export on its own.
-The same check is `agentxdr.cases.verify_case_export` in Python.
+or left out fails), the case summary in the file is what the case's own records
+say, and the ledger is an intact chain holding each exported record at its sequence
+number. Without a ledger it exits 2, unless `--no-ledger` asks for the export to be
+checked on its own (`--ledger` and `--no-ledger` are exclusive). The same check is
+`agentxdr.cases.verify_case_export` in Python.
+
+The case summary, notes and timeline of one `GET /v1/cases/{id}` answer, and the
+records of one export with the export record that lists them, are each read in one
+snapshot of the ledger: no other record lands in between. Case reads go through
+ledger indexes (on trace id, the step a detection or hold is about, a triage's
+alert, and a case record's case), created when the node starts; on a large existing
+ledger the first start after upgrading takes longer while they are built.
 
 Restart `agentxdr serve` after adding a token. `/health`,
 `/.well-known/agentxdr-node.json` and the `/console` page itself stay public; the
@@ -319,6 +328,10 @@ Unknown `gen_ai.*` attributes are digested by default. See `agentxdr/privacy.py`
 ```bash
 agentxdr verify-ledger   # exits non-zero and names the first broken seq if tampered
 ```
+
+Each record's hash and signature are checked, the chain of previous hashes, and that
+the stored columns repeating body fields (seq, record id, time, kind, previous hash)
+agree with the signed body, since the node selects records by those columns.
 
 ## Holds
 

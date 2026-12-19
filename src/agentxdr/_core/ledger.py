@@ -21,8 +21,9 @@ import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from .canonical import canonical_bytes, sha256_tagged, without
 from .crypto import SigningKey, verify
@@ -46,6 +47,10 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind, seq);
 CREATE INDEX IF NOT EXISTS records_check_span ON records(json_extract(body, '$.payload.span_id')) WHERE kind = 'check';
 CREATE INDEX IF NOT EXISTS records_hold_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'hold';
+CREATE INDEX IF NOT EXISTS records_trace ON records(json_extract(body, '$.payload.trace_id'));
+CREATE INDEX IF NOT EXISTS records_detections_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'detections';
+CREATE INDEX IF NOT EXISTS records_triage_alert ON records(json_extract(body, '$.payload.alert_id')) WHERE kind = 'triage';
+CREATE INDEX IF NOT EXISTS records_case ON records(json_extract(body, '$.payload.case_id')) WHERE kind = 'case';
 CREATE TRIGGER IF NOT EXISTS records_no_update
     BEFORE UPDATE ON records BEGIN
     SELECT RAISE(ABORT, 'ledger records are append-only');
@@ -73,35 +78,45 @@ class Ledger:
     def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append one record and return it (seq, hashes and signature filled)."""
         with self._lock:
-            row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
-            seq = (row["seq"] + 1) if row else 1
-            prev_hash = row["hash"] if row else GENESIS_HASH
-            record: dict[str, Any] = {
-                "seq": seq,
-                "record_id": new_id("rec"),
-                "ts": _now(),
-                "kind": kind,
-                "prev_hash": prev_hash,
-                "payload": payload,
-            }
-            record_hash = sha256_tagged(canonical_bytes(record))
-            signature = self._key.sign(canonical_bytes(record))
-            self._db.execute(
-                "INSERT INTO records (seq, record_id, ts, kind, body, prev_hash, hash, signature)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    seq,
-                    record["record_id"],
-                    record["ts"],
-                    kind,
-                    canonical_bytes(record).decode("utf-8"),
-                    prev_hash,
-                    record_hash,
-                    signature,
-                ),
-            )
-            self._db.commit()
-            return {**record, "hash": record_hash, "signature": signature}
+            return self._append_locked(kind, payload)
+
+    def _append_locked(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
+        seq = (row["seq"] + 1) if row else 1
+        prev_hash = row["hash"] if row else GENESIS_HASH
+        record: dict[str, Any] = {
+            "seq": seq,
+            "record_id": new_id("rec"),
+            "ts": _now(),
+            "kind": kind,
+            "prev_hash": prev_hash,
+            "payload": payload,
+        }
+        record_hash = sha256_tagged(canonical_bytes(record))
+        signature = self._key.sign(canonical_bytes(record))
+        self._db.execute(
+            "INSERT INTO records (seq, record_id, ts, kind, body, prev_hash, hash, signature)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                seq,
+                record["record_id"],
+                record["ts"],
+                kind,
+                canonical_bytes(record).decode("utf-8"),
+                prev_hash,
+                record_hash,
+                signature,
+            ),
+        )
+        self._db.commit()
+        return {**record, "hash": record_hash, "signature": signature}
+
+    @contextmanager
+    def snapshot(self) -> Iterator["LedgerView"]:
+        """Hold the ledger for several reads and appends that must see one state: no other
+        append lands in between. Keep the work inside short; ingest waits on it."""
+        with self._lock:
+            yield LedgerView(self)
 
     # One connection is shared by the server's worker threads, so reads take the
     # same lock as append and fetch their rows before releasing it: two cursors
@@ -149,14 +164,80 @@ class Ledger:
         return verify_rows(self, public_hex)
 
 
+#: Most bound values in one IN (...) list (SQLite's limit is higher; this keeps queries small).
+_IN_CHUNK = 500
+#: Expressions a :meth:`LedgerView.where_in` may match on; each has an index.
+_INDEXED = {
+    "trace_id": ("json_extract(body, '$.payload.trace_id')", None),
+    "detections_ref": ("json_extract(body, '$.payload.record_id')", "detections"),
+    "hold_ref": ("json_extract(body, '$.payload.record_id')", "hold"),
+    "triage_alert": ("json_extract(body, '$.payload.alert_id')", "triage"),
+    "case_id": ("json_extract(body, '$.payload.case_id')", "case"),
+    "record_id": ("record_id", None),
+}
+
+
+class LedgerView:
+    """Reads and appends inside :meth:`Ledger.snapshot` (the ledger lock is held)."""
+
+    def __init__(self, ledger: Ledger):
+        self._ledger = ledger
+
+    def where_in(self, index: str, values: Sequence[Any]) -> list[dict[str, Any]]:
+        """Rows whose indexed value (one of ``_INDEXED``) is in ``values``, as stored."""
+        expr, kind = _INDEXED[index]
+        out: list[dict[str, Any]] = []
+        vals = list(dict.fromkeys(values))
+        for i in range(0, len(vals), _IN_CHUNK):
+            chunk = vals[i:i + _IN_CHUNK]
+            marks = ",".join("?" * len(chunk))
+            sql = f"SELECT * FROM records WHERE {expr} IN ({marks})"
+            args: list[Any] = list(chunk)
+            if kind is not None:
+                sql = f"SELECT * FROM records WHERE kind = '{kind}' AND {expr} IN ({marks})"
+            out += [dict(r) for r in self._ledger._db.execute(sql, args).fetchall()]
+        return out
+
+    def exists(self, index: str, value: Any) -> bool:
+        """True when at least one row's indexed value equals ``value``."""
+        expr, kind = _INDEXED[index]
+        where = f"kind = '{kind}' AND {expr} = ?" if kind is not None else f"{expr} = ?"
+        return self._ledger._db.execute(f"SELECT 1 FROM records WHERE {where} LIMIT 1", (value,)).fetchone() is not None
+
+    def of_kind(self, kind: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._ledger._db.execute(
+            "SELECT * FROM records WHERE kind = ? ORDER BY seq", (kind,)).fetchall()]
+
+    def head(self) -> int:
+        row = self._ledger._db.execute("SELECT MAX(seq) FROM records").fetchone()
+        return int(row[0] or 0)
+
+    def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._ledger._append_locked(kind, payload)
+
+    def get(self, record_id: str) -> Optional[dict[str, Any]]:
+        row = self._ledger._db.execute("SELECT * FROM records WHERE record_id = ?", (record_id,)).fetchone()
+        return dict(row) if row else None
+
+
+#: Stored columns that repeat a field of the signed body; they must agree with it.
+STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
+
+
 def verify_row(row: Any, public_hex: str) -> bool:
-    """One stored row on its own: its hash covers its body and the node key signed it.
+    """One stored row on its own: its hash covers its body, the node key signed it, and
+    the stored columns that repeat body fields (seq, record_id, ts, kind, prev_hash)
+    agree with the signed body, since the node reads those columns (by kind, for one).
     ``row`` is a stored row (a mapping with ``body``, ``hash`` and ``signature``)."""
     try:
         record = json.loads(row["body"])
+        if not isinstance(record, dict):
+            return False
+        if any(record.get(f) != row[f] for f in STORED_FIELDS):
+            return False
         unsigned = without(record, "signature")
         data = canonical_bytes(unsigned)
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, IndexError):
         return False
     return sha256_tagged(data) == row["hash"] and verify(public_hex, data, row["signature"])
 

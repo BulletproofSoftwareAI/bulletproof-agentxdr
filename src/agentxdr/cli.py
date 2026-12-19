@@ -85,13 +85,17 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
         public_key = SigningKey.load(config.key_path).public_hex()
     rows = None
     if not no_ledger:
+        # Exit 0 always means "checked against a ledger" unless --no-ledger was asked for.
         path = Path(ledger) if ledger else config.ledger_path
-        if ledger or path.exists():
-            try:
-                rows = load_ledger_rows(path)
-            except (OSError, ValueError) as err:
-                print(f"error: cannot read the ledger: {type(err).__name__}", file=sys.stderr)
-                return 2
+        if not path.exists():
+            print("error: no ledger to check against: pass --ledger (the node's ledger.db or a "
+                  "GET /v1/ledger/export file), or --no-ledger to check the export on its own", file=sys.stderr)
+            return 2
+        try:
+            rows = load_ledger_rows(path)
+        except (OSError, ValueError) as err:
+            print(f"error: cannot read the ledger: {type(err).__name__}", file=sys.stderr)
+            return 2
     result = verify_case_export(doc, public_key, rows)
     where = "against the ledger" if result.against_ledger else "on its own (no ledger given)"
     if result.ok:
@@ -140,9 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     p_case = sub.add_parser("verify-case", help="verify a case export (GET /v1/cases/{id}/export)")
     p_case.add_argument("export", help="the exported case JSON file")
     p_case.add_argument("--public-key", help="the node's Ed25519 public key (hex); default: this node's key")
-    p_case.add_argument("--ledger", help="the node's ledger.db or a GET /v1/ledger/export file; "
-                                         "default: this node's ledger.db when present")
-    p_case.add_argument("--no-ledger", action="store_true", help="check the export on its own only")
+    against = p_case.add_mutually_exclusive_group()
+    against.add_argument("--ledger", help="the node's ledger.db or a GET /v1/ledger/export file; "
+                                          "default: this node's ledger.db (an error when it is absent)")
+    against.add_argument("--no-ledger", action="store_true",
+                         help="check the export on its own only (hashes, signatures, digest, summary)")
 
     args = parser.parse_args(argv)
     config = Config.from_env()

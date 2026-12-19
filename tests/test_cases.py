@@ -413,3 +413,151 @@ def test_export_fails_against_an_intact_ledger_that_holds_other_records(exported
     v = verify_case_export(doc, _public(c), rows)
     assert not v.ok and any("not the record the ledger holds" in p for p in v.problems), v.problems
     assert not any("ledger itself is broken" in p for p in v.problems)
+
+
+# --- review round 1 (independent review): regressions ------------------------------
+
+
+def test_export_whose_case_summary_was_changed_fails(exported):
+    c, _t, cfg, _cid, doc = exported
+    bad = copy.deepcopy(doc)
+    bad["case"]["status"] = "closed"
+    v = verify_case_export(bad, _public(c), _ledger(cfg))
+    assert not v.ok and any("summary" in p for p in v.problems), v.problems
+    bad = copy.deepcopy(doc)
+    bad["case"]["title"] = "Nothing to see"
+    assert not verify_case_export(bad, _public(c)).ok
+    # Negative control: the summary as exported is what the records say.
+    assert verify_case_export(doc, _public(c)).ok
+
+
+def test_ledger_verify_checks_stored_columns_against_the_signed_body(tmp_path):
+    # The node selects records by the stored kind; a stored kind that disagrees with the
+    # signed body is a broken ledger even though hash and signature still verify.
+    from agentxdr._core.crypto import SigningKey
+    from agentxdr._core.ledger import Ledger
+    k = SigningKey.generate()
+    ledger = Ledger(tmp_path / "l.db", k)
+    ledger.append("case", {"event": "note", "case_id": "rec_x", "text": "t"})
+    ledger.append("agent_event", {"n": 1})
+    assert ledger.verify(k.public_hex()) is None
+    raw = sqlite3.connect(str(tmp_path / "l.db"))
+    raw.execute("DROP TRIGGER records_no_update")
+    raw.execute("UPDATE records SET kind = 'agent_event' WHERE seq = 1")
+    raw.commit()
+    raw.close()
+    assert ledger.verify(k.public_hex()) == 1
+
+
+def test_export_is_atomic_with_concurrent_ingest(node):
+    # Every record of the case that precedes an export record is in that export.
+    import threading
+    c, t, _cfg = node
+    seed(c, t)
+    cid = open_case(c, t, trace_ids=["trc_a"])["case"]["case_id"]
+    plane = c.app.state.plane
+    caller = plane_token(c, "auditor")
+    stop = threading.Event()
+
+    def ingest():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            c.post("/v1/ingest/otel", json=_span("trc_a", f"spn_bg_{i}", exfil=False), headers=H(t["ingest"]))
+
+    th = threading.Thread(target=ingest)
+    th.start()
+    try:
+        exports = [plane.case_export(cid, caller) for _ in range(15)]
+    finally:
+        stop.set()
+        th.join()
+    final = c.get(f"/v1/cases/{cid}?limit=2000", headers=H(t["auditor"])).json()["timeline"]
+    for doc in exports:
+        cut = doc["export_record"]["seq"]
+        assert [r["seq"] for r in doc["records"]] == [e["seq"] for e in final if e["seq"] < cut]
+        assert verify_case_export(doc, _public(c), _ledger(_cfg)).ok
+
+
+def plane_token(c, name):
+    return next(e for e in c.app.state.tokens.entries if e.name == name)
+
+
+def test_case_detail_is_one_consistent_snapshot(node):
+    c, t, _ = node
+    seed(c, t)
+    cid = open_case(c, t, trace_ids=["trc_a"], note="one")["case"]["case_id"]
+    for i in range(3):
+        c.post(f"/v1/cases/{cid}/notes", json={"text": f"n{i}"}, headers=H(t["analyst"]))
+    d = c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()
+    assert d["case"]["notes"] == len(d["notes"]) == 4
+    case_events = [e for e in d["timeline"] if e["kind"] == "case"]
+    assert len(case_events) == 4
+
+
+def test_a_link_repeated_after_a_cut_short_escalation_repairs_it(node, monkeypatch):
+    c, t, _ = node
+    alerts = seed(c, t)
+    plane = c.app.state.plane
+    real = plane._escalate
+    monkeypatch.setattr(plane, "_escalate", lambda *a, **k: [])  # the process stopped before escalating
+    cid = open_case(c, t, trace_ids=["trc_a"])["case"]["case_id"]
+    c.post(f"/v1/cases/{cid}/links", json={"alert_ids": [alerts["trc_b"]]}, headers=H(t["analyst"]))
+    status = lambda: {a["alert_id"]: a["triage"]["status"]  # noqa: E731
+                      for a in c.get("/v1/alerts", headers=H(t["auditor"])).json()["alerts"]}
+    assert status()[alerts["trc_b"]] == "new"
+    monkeypatch.setattr(plane, "_escalate", real)
+    r = c.post(f"/v1/cases/{cid}/links", json={"alert_ids": [alerts["trc_b"]]}, headers=H(t["analyst"])).json()
+    assert r["recorded"] is None and [x["alert_id"] for x in r["escalated"]] == [alerts["trc_b"]]
+    assert status()[alerts["trc_b"]] == "escalated"
+
+
+def test_an_alert_on_two_cases_is_escalated_once(node):
+    c, t, _ = node
+    alerts = seed(c, t)
+    open_case(c, t, alert_ids=[alerts["trc_a"]])
+    second = open_case(c, t, who="operator", alert_ids=[alerts["trc_a"]])
+    assert second["escalated"] == []
+    triage = [json.loads(e["body"])["payload"] for e in c.get("/v1/feed?limit=1000", headers=H(t["auditor"])).json()["events"]
+              if e["kind"] == "triage"]
+    assert len([x for x in triage if x["alert_id"] == alerts["trc_a"]]) == 1
+
+
+def test_a_rejected_body_names_no_unknown_field(node):
+    c, t, _ = node
+    seed(c, t)
+    r = c.post("/v1/cases", json={"title": "x", "adr_field_name_is_input": 1}, headers=H(t["analyst"]))
+    assert r.status_code == 422 and "adr_field_name_is_input" not in r.text
+    cid = open_case(c, t, trace_ids=["trc_a"])["case"]["case_id"]
+    r = c.post(f"/v1/cases/{cid}/notes", json={"text": "x", "adr_other_name": 1}, headers=H(t["analyst"]))
+    assert r.status_code == 422 and "adr_other_name" not in r.text
+
+
+def test_case_reads_use_the_ledger_indexes(node):
+    # Case reads go through indexes, not a scan of every record (bounded work per request).
+    c, _t, cfg = node
+    db = sqlite3.connect(str(cfg.ledger_path))
+    plans = {
+        "trace_id": "SELECT * FROM records WHERE json_extract(body, '$.payload.trace_id') IN (?)",
+        "detections_ref": "SELECT * FROM records WHERE kind = 'detections' AND json_extract(body, '$.payload.record_id') IN (?)",
+        "triage_alert": "SELECT * FROM records WHERE kind = 'triage' AND json_extract(body, '$.payload.alert_id') IN (?)",
+        "case_id": "SELECT * FROM records WHERE kind = 'case' AND json_extract(body, '$.payload.case_id') IN (?)",
+    }
+    for name, sql in plans.items():
+        plan = " ".join(str(r[-1]) for r in db.execute("EXPLAIN QUERY PLAN " + sql, ("x",)))
+        assert "USING INDEX" in plan, (name, plan)
+    db.close()
+
+
+def test_cli_needs_a_ledger_or_an_explicit_no_ledger(exported, tmp_path, monkeypatch, capsys):
+    c, _t, cfg, _cid, doc = exported
+    f = tmp_path / "case.json"
+    f.write_text(json.dumps(doc))
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "empty"))
+    pub = _public(c)
+    assert cli_main(["verify-case", str(f), "--public-key", pub]) == 2
+    assert "--no-ledger" in capsys.readouterr().err
+    assert cli_main(["verify-case", str(f), "--public-key", pub, "--no-ledger"]) == 0
+    assert "on its own" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli_main(["verify-case", str(f), "--public-key", pub, "--no-ledger", "--ledger", str(cfg.ledger_path)])

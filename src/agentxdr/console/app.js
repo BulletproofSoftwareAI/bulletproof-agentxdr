@@ -45,7 +45,8 @@ const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
                 me: null, selected: new Set(), triageIds: null, releaseClass: null,
-                caseFilter: 'open', caseId: null, caseFrom: null, caseNoteMode: null };
+                caseFilter: 'open', caseId: null, caseShown: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
+                traceWanted: null };
 
 const $ = (id) => document.getElementById(id);
 
@@ -439,7 +440,8 @@ function renderSessions(d) {
   list.replaceChildren();
   $('session-count').textContent = `${d.sessions.length} session${d.sessions.length === 1 ? '' : 's'}`;
   if (!d.sessions.length) { list.append(el('div', 'empty', 'No agent events in the recent ledger.')); }
-  if (!state.trace || !d.sessions.some((s) => s.trace === state.trace)) state.trace = d.sessions.length ? d.sessions[0].trace : null;
+  const missing = state.traceWanted !== null && state.trace === state.traceWanted && !d.sessions.some((s) => s.trace === state.trace);
+  if (!missing && (!state.trace || !d.sessions.some((s) => s.trace === state.trace))) state.trace = d.sessions.length ? d.sessions[0].trace : null;
   for (const s of d.sessions) {
     const item = el('div', 'sitem');
     item.tabIndex = 0;
@@ -447,7 +449,7 @@ function renderSessions(d) {
     const t = el('div', 't');
     t.append(el('span', 'mono', s.trace), s.maxRank >= 0 ? sevPill(SEVERITIES[2 - s.maxRank]) : pill('clean', 'ok'));
     item.append(t, el('div', 's', `${s.steps.length} step${s.steps.length === 1 ? '' : 's'} · ${[...s.agents].join(', ') || 'unknown agent'} · ${shortTime(s.lastTs)}`));
-    const pick = () => { state.trace = s.trace; renderSessions(state.data); };
+    const pick = () => { state.trace = s.trace; state.traceWanted = null; renderSessions(state.data); };
     item.addEventListener('click', pick);
     item.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') pick(); });
     list.append(item);
@@ -456,6 +458,11 @@ function renderSessions(d) {
   const tl = $('timeline');
   tl.replaceChildren();
   const sess = d.sessions.find((s) => s.trace === state.trace);
+  if (!sess && missing) {
+    head.replaceChildren(el('span', 'label', 'Session'), el('code', null, state.trace),
+                         el('span', 'muted', `is not in the last ${FEED_LIMIT} ledger records; a case's timeline still has its records.`));
+    return;
+  }
   if (!sess) { head.replaceChildren(el('span', 'label', 'Timeline')); return; }
   const nDet = sess.steps.reduce((n, s) => n + s.detections.length, 0);
   head.replaceChildren(el('span', 'label', 'Session'), el('code', null, sess.trace),
@@ -681,13 +688,14 @@ function renderCases(d) {
   bar.replaceChildren();
   chipBar(bar, 'Cases', CASE_FILTERS, state.caseFilter,
           (s) => (s === 'all' ? d.cases.length : d.cases.filter((c) => c.status === s).length),
-          (s) => { state.caseFilter = s; renderCases(state.data); });
+          (s) => { state.caseFilter = s; renderCases(state.data); loadCase(); });
   $('case-new-bar').hidden = !can('case');
   const list = $('case-list');
   list.replaceChildren();
   const shown = d.cases.filter((c) => state.caseFilter === 'all' || c.status === state.caseFilter)
     .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
-  if (!d.cases.some((c) => c.case_id === state.caseId)) state.caseId = shown.length ? shown[0].case_id : null;
+  // The selection is always one of the cases shown, so a hidden case is never the one acted on.
+  if (!shown.some((c) => c.case_id === state.caseId)) state.caseId = shown.length ? shown[0].case_id : null;
   if (!shown.length) {
     list.append(el('div', 'empty', d.cases.length ? 'No cases match this filter.'
       : 'No cases yet. Open one from selected alerts, from a session, or with New case.'));
@@ -714,18 +722,21 @@ function selectCase(id) {
   loadCase();
 }
 
+// Load the selected case's detail. Until it arrives, the panel shows no case and offers no
+// action, so an action never applies to a case other than the one on screen.
 async function loadCase() {
   const id = state.caseId;
   const gen = state.gen;
-  if (!id) { renderCaseDetail(null); return; }
+  if (id !== state.caseShown) renderCaseDetail(null, id ? 'Loading the case…' : 'Select a case.');
+  if (!id) return;
   try {
     const d = await api(`/v1/cases/${encodeURIComponent(id)}?limit=${CASE_TIMELINE_LIMIT}`);
     if (gen !== state.gen || id !== state.caseId) return;
     renderCaseDetail(d);
   } catch (err) {
-    if (gen !== state.gen) return;
+    if (gen !== state.gen || id !== state.caseId) return;
     if (err instanceof AuthError) { signOut(err.message); return; }
-    $('case-msg').textContent = 'Could not load the case: ' + err.message;
+    renderCaseDetail(null, 'Could not load the case: ' + err.message);
   }
 }
 
@@ -799,7 +810,7 @@ function caseStep(e, catalog) {
   return li;
 }
 
-function renderCaseDetail(d) {
+function renderCaseDetail(d, message) {
   const head = $('case-head');
   const facts = $('case-facts');
   const notes = $('case-notes');
@@ -808,13 +819,15 @@ function renderCaseDetail(d) {
   notes.replaceChildren();
   tl.replaceChildren();
   if (!d) {
+    state.caseShown = null;
     head.replaceChildren(el('span', 'label', 'Case'));
     $('case-actions').hidden = true;
     $('case-timeline-head').textContent = 'Timeline';
-    notes.append(el('li', 'muted', 'Select a case.'));
+    notes.append(el('li', 'muted', message || 'Select a case.'));
     return;
   }
   const c = d.case;
+  state.caseShown = c.case_id;
   head.replaceChildren(el('span', 'label', 'Case'), el('strong', null, c.title),
                        pill(c.status, c.status === 'open' ? 'accent' : 'ok'), el('code', 'muted', c.case_id));
   $('case-actions').hidden = false;
@@ -904,8 +917,9 @@ const NOTE_MODES = {
 };
 
 function openCaseNote(mode) {
-  if (!state.caseId || !NOTE_MODES[mode]) return;
+  if (!state.caseShown || !NOTE_MODES[mode]) return;
   state.caseNoteMode = mode;
+  state.caseNoteFor = state.caseShown;
   $('case-note-title').textContent = NOTE_MODES[mode].title;
   $('case-note-label').textContent = NOTE_MODES[mode].label;
   $('case-note-save').textContent = NOTE_MODES[mode].save;
@@ -916,7 +930,7 @@ function openCaseNote(mode) {
 }
 
 async function submitCaseNote() {
-  const id = state.caseId;
+  const id = state.caseNoteFor;
   const mode = state.caseNoteMode;
   const text = $('case-note-text').value.trim();
   if (!id || !mode) return;
@@ -943,7 +957,7 @@ async function submitCaseNote() {
 
 // Download the case export (its records as stored, plus the signed export record). Any reader may.
 async function exportCase() {
-  const id = state.caseId;
+  const id = state.caseShown;
   if (!id) return;
   $('case-export').disabled = true;
   $('case-msg').textContent = '';
@@ -992,11 +1006,13 @@ function selectTab(name) {
   const base = window.location.pathname.replace(CASES_PATH, '').replace(/\/+$/, '');
   const want = name === 'cases' ? `${base}/cases` : base;
   if (want && want !== window.location.pathname) window.history.replaceState(null, '', want);
+  if (name === 'cases' && state.data) loadCase();
 }
 
 function openSession(trace) {
   if (!trace) return;
   state.trace = trace;
+  state.traceWanted = trace;
   renderSessions(state.data);
   selectTab('sessions');
 }
@@ -1009,6 +1025,9 @@ function resetSession() {
   state.releaseClass = null;
   state.caseFrom = null;
   state.caseNoteMode = null;
+  state.caseNoteFor = null;
+  state.caseShown = null;
+  state.traceWanted = null;
   clearStepUp();
   for (const id of ['triage-dialog', 'release-dialog', 'case-dialog', 'case-note-dialog']) if ($(id).open) $(id).close();
 }
@@ -1073,7 +1092,8 @@ async function load() {
   renderHealth(d);
   renderCases(d);
   if (first) selectTab(state.tab);
-  loadCase();
+  // The case detail is read only while the Cases view is open (and when it is opened).
+  else if (state.tab === 'cases') loadCase();
   $('foot').textContent = can('release')
     ? 'Operator: you can triage alerts, work cases and release classes this node contained (release asks for your token again and a reason). Every action is a signed ledger record.'
     : can('triage')
@@ -1107,7 +1127,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('case-cancel').addEventListener('click', () => $('case-dialog').close());
   $('case-note').addEventListener('click', () => openCaseNote('note'));
   $('case-status').addEventListener('click', () => {
-    const c = state.data && state.data.cases.find((x) => x.case_id === state.caseId);
+    const c = state.data && state.data.cases.find((x) => x.case_id === state.caseShown);
     openCaseNote(c && c.status === 'closed' ? 'reopen' : 'close');
   });
   $('case-note-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitCaseNote(); });

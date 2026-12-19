@@ -62,8 +62,8 @@ from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
 from .alerts import Alerter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
-from .cases import (CASE_KIND, EXPORT_FORMAT, STEP_KINDS, apply_case_record, case_summary, records_digest,
-                    select_case_rows, timeline_entry)
+from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
+                    timeline_entry)
 from .collector import Collector
 from .collector.feeds import FeedPuller
 from .respond.verdicts import BrokerVerdict
@@ -224,7 +224,9 @@ def parse_body(model: type[BaseModel], raw: Any) -> Any:
     try:
         return model.model_validate(raw)
     except ValidationError as err:
-        raise HTTPException(422, [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+        # An unknown field's name is the caller's input too: name none of them.
+        raise HTTPException(422, [{"loc": ["body"] if e["type"] == "extra_forbidden" else list(e["loc"]),
+                                   "msg": e["msg"], "type": e["type"]}
                                   for e in err.errors(include_input=False, include_url=False)]) from None
 
 
@@ -492,12 +494,14 @@ class Plane:
             rows = [a for a in rows if a["triage"]["status"] == status]
         return rows[-limit:]
 
-    def triage(self, alert_ids: list[str], status: str, note: str | None, caller: TokenEntry) -> list[dict[str, Any]]:
+    def triage(self, alert_ids: list[str], status: str, note: str | None, caller: TokenEntry,
+               skip_status: str | None = None) -> list[dict[str, Any]]:
         """Record a triage status on each alert: one signed ``triage`` record per alert.
 
         Every id must be an alert record, or nothing is written (KeyError names the
         first unknown). An alert whose latest triage already has this status and note
-        is not recorded again; its earlier record is returned with ``recorded: false``.
+        (or, with ``skip_status``, already has that status) is not recorded again; its
+        earlier record is returned with ``recorded: false``.
         """
         ids = list(dict.fromkeys(alert_ids))  # duplicates are triaged once
         with self._triage_lock:
@@ -508,7 +512,8 @@ class Plane:
             out = []
             for aid in ids:
                 prev = self._triage.get(aid)
-                if prev and prev["status"] == status and prev["note"] == note:
+                if prev and ((prev["status"] == status and prev["note"] == note)
+                             or (skip_status is not None and prev["status"] == skip_status)):
                     out.append({"alert_id": aid, "status": status, "record_id": prev["record_id"], "recorded": False})
                     continue
                 payload = {"alert_id": aid, "status": status, "note": note, "actor": caller.name,
@@ -536,13 +541,14 @@ class Plane:
 
     def _check_links(self, alert_ids: list[str], trace_ids: list[str]) -> None:
         """Every id names an alert record or a session this ledger has seen, or KeyError."""
-        for aid in alert_ids:
-            rec = self.ledger.get(aid)
-            if rec is None or rec["kind"] != "alert":
-                raise KeyError(f"alert {aid[:80]!r}")
-        for tid in trace_ids:
-            if not any(self.ledger.find(k, "$.payload.trace_id", tid) for k in STEP_KINDS):
-                raise KeyError(f"session {tid[:80]!r}")
+        with self.ledger.snapshot() as view:
+            for aid in alert_ids:
+                rec = view.get(aid)
+                if rec is None or rec["kind"] != "alert":
+                    raise KeyError(f"alert {aid[:80]!r}")
+            for tid in trace_ids:
+                if not view.exists("trace_id", tid):
+                    raise KeyError(f"session {tid[:80]!r}")
 
     def _case_append(self, payload: dict[str, Any]) -> dict[str, Any]:
         rec = self.ledger.append(CASE_KIND, payload)
@@ -551,10 +557,13 @@ class Plane:
         return rec
 
     def _escalate(self, case_id: str, alert_ids: list[str], caller: TokenEntry) -> list[dict[str, Any]]:
-        """Alerts put on a case become ``escalated`` (one triage record each, noting the case)."""
-        with self._triage_lock:
-            todo = [a for a in alert_ids if (self._triage.get(a) or {}).get("status") != "escalated"]
-        return self.triage(todo, "escalated", f"case {case_id}", caller) if todo else []
+        """Alerts put on a case become ``escalated`` (one triage record each, noting the case),
+        unless they already are: checked and written under the triage lock, so two cases
+        taking one alert at once escalate it once."""
+        if not alert_ids:
+            return []
+        return [t for t in self.triage(alert_ids, "escalated", f"case {case_id}", caller, skip_status="escalated")
+                if t["recorded"]]
 
     @staticmethod
     def _who(caller: TokenEntry) -> dict[str, Any]:
@@ -579,7 +588,9 @@ class Plane:
 
     def link_case(self, case_id: str, alert_ids: list[str], trace_ids: list[str],
                   caller: TokenEntry) -> dict[str, Any]:
-        """Add alerts or sessions to an open case; ids already on it are not recorded again."""
+        """Add alerts or sessions to an open case; ids already on it are not recorded again.
+        Every alert named is escalated if it is not already, so repeating a link repairs an
+        escalation a crash cut short."""
         with self._case_lock:
             case = self._open_case_or_raise(case_id)
             self._check_links(alert_ids, trace_ids)
@@ -590,7 +601,8 @@ class Plane:
                 recorded = self._case_append({"event": "link", "case_id": case_id, "alert_ids": new_a,
                                               "trace_ids": new_t, **self._who(caller)})["record_id"]
             case = case_summary(self._cases[case_id])
-        return {"case": case, "recorded": recorded, "escalated": self._escalate(case_id, new_a, caller)}
+        return {"case": case, "recorded": recorded,
+                "escalated": self._escalate(case_id, list(dict.fromkeys(alert_ids)), caller)}
 
     def note_case(self, case_id: str, text: str, caller: TokenEntry) -> dict[str, Any]:
         with self._case_lock:
@@ -608,20 +620,14 @@ class Plane:
                                      "previous_status": case["status"], "note": note, **self._who(caller)})
             return {"case": case_summary(self._cases[case_id]), "recorded": rec["record_id"]}
 
-    def _case_rows(self, case: dict[str, Any]) -> list[dict[str, Any]]:
-        traces = set(case["trace_ids"])
-        for aid in case["alert_ids"]:
-            rec = self.ledger.get(aid)
-            if rec is not None:
-                trace = json.loads(rec["body"])["payload"].get("trace_id")
-                if trace:
-                    traces.add(trace)
-        return select_case_rows((dict(r) for r in self.ledger), case["case_id"], traces, case["alert_ids"])
-
     def case_detail(self, case_id: str, limit: int) -> dict[str, Any]:
-        """A case, its notes, and its timeline (the newest ``limit`` records of it)."""
-        case = self.case(case_id)
-        entries = [timeline_entry(r) for r in self._case_rows(case)]
+        """A case, its notes, and its timeline (the newest ``limit`` records of it), all
+        from one snapshot of the ledger, so they agree with each other."""
+        with self.ledger.snapshot() as view:
+            case, rows = gather_case(view, case_id)
+        if case is None:
+            raise KeyError(case_id)
+        entries = [timeline_entry(r) for r in rows]
         notes = []
         for e in entries:
             p = e["payload"]
@@ -639,11 +645,19 @@ class Plane:
         """The case's records as stored, and a signed ``export`` record that lists them
         (count and digest). Verify with :func:`agentxdr.cases.verify_case_export`."""
         with self._case_lock:
-            case = case_summary(self._cases[case_id])
-            rows = self._case_rows(case)
-            rec = self._case_append({"event": "export", "case_id": case_id, "record_count": len(rows),
-                                     "records_digest": records_digest(rows), **self._who(caller)})
-            export_row = self.ledger.get(rec["record_id"])
+            # One snapshot: the rows, the summary and the export record that lists them, with
+            # no other append in between, so no record of the case can land before the export
+            # record without being in it.
+            with self.ledger.snapshot() as view:
+                case, rows = gather_case(view, case_id)
+                if case is None:
+                    raise KeyError(case_id)
+                payload = {"event": "export", "case_id": case_id, "record_count": len(rows),
+                           "records_digest": records_digest(rows), **self._who(caller)}
+                rec = view.append(CASE_KIND, payload)
+                export_row = view.get(rec["record_id"])
+            apply_case_record(self._cases, rec["record_id"], rec["ts"], payload)
+            self.engine.counters["case_export"] += 1
         node_public = self.key.public_hex()
         return {"format": EXPORT_FORMAT, "case_id": case_id, "case": case,
                 "node": {"component": "agentxdr", "version": __version__, "public_key": node_public},
@@ -882,7 +896,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.get("/v1/cases/{case_id}")
     def case_detail(case_id: str, limit: int = 500, _c: TokenEntry = reader) -> dict[str, Any]:
         known_case(case_id)
-        return plane.case_detail(case_id, max(1, min(limit, CASE_TIMELINE_MAX)))
+        return case_call(lambda: plane.case_detail(case_id, max(1, min(limit, CASE_TIMELINE_MAX))))
 
     @app.post("/v1/cases/{case_id}/notes")
     def case_note(case_id: str, body: dict, caller: TokenEntry = triager) -> dict[str, Any]:

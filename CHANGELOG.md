@@ -72,8 +72,9 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `export` record holding their count and the digest of their `[seq, hash]` list.
   `agentxdr verify-case <file> --public-key <hex> [--ledger <ledger.db or ledger export>]`
   (and `agentxdr.cases.verify_case_export`) checks every hash and signature, the
-  digest (a record altered, added or left out fails) and, with the ledger, that each
-  record is the one the intact chain holds at its seq.
+  digest (a record altered, added or left out fails), that the case summary in the file
+  matches the case's own records, and that each record is the one the intact chain
+  holds at its seq. With no ledger it exits 2 unless `--no-ledger` is given.
 - **Console Cases view**, also at `/console/cases`: case list with open/closed filter,
   case detail (alerts, sessions, notes, timeline with seq and hash), New case, Open case
   from selected alerts or from a session, notes, close and reopen (analyst, operator),
@@ -82,6 +83,14 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   else 429 with nothing recorded; alerts a case change names also count against the
   triage budget. Titles up to 200 characters, notes up to 4000, 200 alerts and 50
   sessions per request.
+- **Consistent reads, bounded work.** One case answer, and one export with its export
+  record, are each read in one ledger snapshot (`Ledger.snapshot()`), so no record lands
+  in between. Case reads use new ledger indexes (trace id, the step a detection is about,
+  a triage's alert, a case record's case), built at start.
+- **`verify-ledger` also checks stored columns** (seq, record id, time, kind, previous
+  hash) against the signed body; a row whose stored kind was changed now fails.
+- **422 answers name no unknown field.** An extra field's error is reported at `body`,
+  so its name (caller input) is not repeated; this also applies to the triage routes.
 - **Browser check.** `tests/browser/test_console_cases.py` drives `/console/cases` with
   Playwright at 1440 and 400 px against a node run as a plain process, verifies the
   downloaded export against the node's ledger, and checks an altered export fails. It

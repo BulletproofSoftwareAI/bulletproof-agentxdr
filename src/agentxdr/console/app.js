@@ -3,14 +3,16 @@
 // /v1/responses, /v1/playbooks). Its writes are POST /v1/console/signin and
 // /v1/console/signout (who used the console and why it ended), alert triage
 // (POST /v1/alerts/{id}/triage, POST /v1/alerts/triage; analyst or operator) and
-// release (POST /v1/release; operator, with step-up) and cases (C2.6: POST /v1/cases,
+// release (POST /v1/release; operator, with step-up), memory rollback undo (C2.4: POST
+// /v1/memory/rollbacks/{id}/undo; operator, with step-up; read from GET
+// /v1/memory/rollbacks) and cases (C2.6: POST /v1/cases,
 // /v1/cases/{id}/notes and /v1/cases/{id}/status; analyst or operator; GET
 // /v1/cases/{id}/export for any reader). Controls a role cannot use
 // are hidden or disabled; the node checks every request regardless. Every value
 // shown is caller- or ledger-supplied, so the DOM is built with textContent only,
 // never an HTML-parsing sink (the tests enforce this).
 //
-// Step-up: a release asks for the token again and a typed reason in a dialog; both
+// Step-up: a release or an undo asks for the token again and a typed reason in one dialog; both
 // go in that one request's body (step_up) and the inputs are cleared at once. The
 // re-entered token is never kept.
 //
@@ -44,7 +46,7 @@ const CASE_TIMELINE_LIMIT = 500;
 const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
-                me: null, selected: new Set(), triageIds: null, releaseClass: null,
+                me: null, selected: new Set(), triageIds: null, releaseClass: null, undoId: null,
                 caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
                 traceWanted: null };
 
@@ -553,7 +555,10 @@ function renderHolds(d) {
 }
 
 function stepText(s) {
-  const target = s.target && s.target.agent_class ? ` ${s.target.agent_class}` : '';
+  const t = s.target || {};
+  const target = t.agent_class ? ` ${t.agent_class}`
+    : t.rollback_id ? ` ${t.rollback_id}`
+      : Array.isArray(t.ids) ? ` ${plural(t.ids.length, 'memory id')}` : '';
   return `${s.action}${target}: ${s.outcome}${Array.isArray(s.why) && s.why.length ? ` (${s.why.join(', ')})` : ''}`;
 }
 
@@ -581,6 +586,7 @@ function renderResponses(d) {
     box.append(row);
   }
   if (classes.length && !can('release')) box.append(el('p', 'muted small', 'Release needs an operator token, with step-up.'));
+  renderRollbacks(d.rollbacks);
   const rows = $('response-rows');
   rows.replaceChildren();
   if (!r.responses.length) { emptyRow(rows, 5, 'No responses yet. A detection a playbook covers, or a release, appears here.'); return; }
@@ -599,6 +605,37 @@ function renderResponses(d) {
   }
 }
 
+// Memory rollbacks this node made and holds (C2.4); Undo restores what one retired.
+function renderRollbacks(m) {
+  const box = $('rollbacks');
+  box.replaceChildren();
+  if (!m.memory_link) {
+    box.append(el('p', 'muted', 'No memory link (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY): the rollback action does not act and nothing is rolled back.'));
+  }
+  if (m.memory_link && !m.held.length && !m.owed.length) box.append(el('p', 'muted', 'No memory rollback is held by this node.'));
+  for (const h of m.held) {
+    const row = el('div', 'crow');
+    row.append(el('code', null, h.rollback_id), pill(h.partial ? 'part-way' : `${plural(h.retired_count, 'memory id')} retired`, h.partial ? 'sev-medium' : 'sev-high'),
+               el('span', 'muted small', h.playbook || ''));
+    const b = el('button', 'danger', 'Undo…');
+    b.type = 'button';
+    if (can('release')) {
+      b.addEventListener('click', () => openUndo(h.rollback_id));
+    } else {
+      b.disabled = true;
+      b.title = 'Undo needs the operator role';
+    }
+    row.append(b);
+    box.append(row);
+  }
+  for (const o of m.owed) {
+    const row = el('div', 'crow');
+    row.append(el('code', null, o.request_id), pill('rollback owed', 'sev-medium'), el('span', 'muted small', plural(o.id_count, 'memory id')));
+    box.append(row);
+  }
+  if (m.held.length && !can('release')) box.append(el('p', 'muted small', 'Undo needs an operator token, with step-up.'));
+}
+
 function renderPlaybooks(d) {
   const p = d.playbooks;
   $('playbooks-head').textContent = `Playbooks version ${p.version} · containment link ${p.containment_link ? 'configured' : 'not configured (alert-only)'} · read-only`;
@@ -609,7 +646,7 @@ function renderPlaybooks(d) {
     const sig = el('td');
     for (const s of pb.signals || []) sig.append(el('code', null, s), document.createTextNode(' '));
     const acts = el('td');
-    for (const a of pb.actions || []) acts.append(pill(a, a === 'contain' ? 'sev-high' : ''), document.createTextNode(' '));
+    for (const a of pb.actions || []) acts.append(pill(a, a === 'contain' ? 'sev-high' : a === 'rollback' ? 'sev-medium' : ''), document.createTextNode(' '));
     const tr = el('tr');
     tr.append(el('td', 'mono', pb.id), sig, acts, el('td', 'muted', pb.description || ''));
     rows.append(tr);
@@ -618,7 +655,7 @@ function renderPlaybooks(d) {
 
 const HEALTH_KIND = { ok: 'ok', off: '', degraded: 'sev-medium', down: 'bad' };
 const HEALTH_LABEL = { ledger: 'Ledger', judge: 'Judge (tier 3)', broker_feed: 'Broker feed', router_feed: 'Event-router feed',
-                       containment: 'Containment link', alert_webhook: 'Alert webhook' };
+                       containment: 'Containment link', memory_rollback: 'Memory rollback link', alert_webhook: 'Alert webhook' };
 
 function renderHealth(d) {
   const h = d.health;
@@ -635,15 +672,30 @@ function renderHealth(d) {
   }
 }
 
-function openRelease(agentClass, owed) {
-  state.releaseClass = agentClass;
-  $('release-target').textContent = agentClass;
-  $('release-what').textContent = owed ? 'Cancel the freeze this node still owes for' : 'Unfreeze, at the broker,';
+function openStepUp(title, what, target, go) {
+  $('release-title').textContent = title;
+  $('release-what').textContent = what;
+  $('release-target').textContent = target;
+  $('release-go').textContent = go;
   $('release-token').value = '';
   $('release-reason').value = '';
   $('release-err').textContent = '';
   $('release-dialog').showModal();
   $('release-token').focus();
+}
+
+function openRelease(agentClass, owed) {
+  state.releaseClass = agentClass;
+  state.undoId = null;
+  openStepUp('Release, with step-up', owed ? 'Cancel the freeze this node still owes for' : 'Unfreeze, at the broker,',
+             agentClass, 'Release');
+}
+
+function openUndo(rollbackId) {
+  state.undoId = rollbackId;
+  state.releaseClass = null;
+  openStepUp('Undo a memory rollback, with step-up', 'Restore, at the memory bridge, the memories retired by rollback',
+             rollbackId, 'Undo');
 }
 
 function clearStepUp() {
@@ -653,10 +705,11 @@ function clearStepUp() {
 
 async function submitRelease() {
   const agentClass = state.releaseClass;
+  const rollbackId = state.undoId;
   // Read the step-up and clear the inputs at once: the token is never kept.
   const stepUp = { token: $('release-token').value, reason: $('release-reason').value.trim() };
   $('release-token').value = '';
-  if (!agentClass) return;
+  if (!agentClass && !rollbackId) return;
   if (!stepUp.token) { $('release-err').textContent = 'Re-enter your token.'; return; }
   if (stepUp.reason.length < REASON_MIN || stepUp.reason.length > REASON_MAX) {
     $('release-err').textContent = `Type a reason of ${REASON_MIN} to ${REASON_MAX} characters, and re-enter your token.`;
@@ -664,14 +717,16 @@ async function submitRelease() {
   }
   $('release-go').disabled = true;
   try {
-    const r = await act('/v1/release', { agent_class: agentClass, step_up: stepUp });
+    const r = rollbackId
+      ? await act(`/v1/memory/rollbacks/${encodeURIComponent(rollbackId)}/undo`, { step_up: stepUp })
+      : await act('/v1/release', { agent_class: agentClass, step_up: stepUp });
     clearStepUp();
     $('release-dialog').close();
-    $('responses-msg').textContent = `${r.agent_class}: ${r.outcome}.`;
+    $(rollbackId ? 'rollbacks-msg' : 'responses-msg').textContent = `${rollbackId || r.agent_class}: ${r.outcome}.`;
     load();
   } catch (err) {
     if (err instanceof AuthError) { clearStepUp(); $('release-dialog').close(); signOut(err.message); return; }
-    $('release-err').textContent = 'Not released: ' + err.message;
+    $('release-err').textContent = (rollbackId ? 'Not undone: ' : 'Not released: ') + err.message;
   } finally {
     stepUp.token = '';
     $('release-go').disabled = false;
@@ -1026,6 +1081,7 @@ function resetSession() {
   state.selected.clear();
   state.triageIds = null;
   state.releaseClass = null;
+  state.undoId = null;
   state.caseFrom = null;
   state.caseNoteMode = null;
   state.caseNoteFor = null;
@@ -1051,18 +1107,19 @@ async function load() {
   const gen = ++state.gen;
   let fresh;
   try {
-    const [health, stats, alerts, feed, catalog, verify, holds, verdicts, responses, playbooks, cases] = await Promise.all([
+    const [health, stats, alerts, feed, catalog, verify, holds, verdicts, responses, playbooks, cases, rollbacks] = await Promise.all([
       KIT.send('GET', '/health').then((r) => r.json()),
       api('/v1/stats'), api(`/v1/alerts?limit=${ALERT_LIMIT}`), api(`/v1/feed?limit=${FEED_LIMIT}`),
       api('/v1/catalog'), api('/v1/ledger/verify'), api(`/v1/holds?limit=${LIST_LIMIT}`),
       api(`/v1/verdicts?limit=${LIST_LIMIT}`), api(`/v1/responses?limit=${LIST_LIMIT}`), api('/v1/playbooks'),
-      api(`/v1/cases?limit=${LIST_LIMIT}`),
+      api(`/v1/cases?limit=${LIST_LIMIT}`), api('/v1/memory/rollbacks'),
     ]);
     const cat = new Map((catalog.detections || []).map((e) => [e.id, e]));
     fresh = { health, stats, verify, alerts: alerts.alerts || [], sessions: buildSessions(feed.events || []),
               catalog: cat, catalogVersion: catalog.version, holds: holds.holds || [], verdicts: verdicts.verdicts || [],
               responses: { responses: responses.responses || [], contained: responses.contained || [],
                            owed: responses.owed || [], containment_link: Boolean(responses.containment_link) },
+              rollbacks: { memory_link: Boolean(rollbacks.memory_link), held: rollbacks.held || [], owed: rollbacks.owed || [] },
               playbooks: { version: playbooks.version, containment_link: Boolean(playbooks.containment_link),
                            playbooks: playbooks.playbooks || [] },
               cases: (cases.cases || []).map((c) => ({ ...c, alert_ids: c.alert_ids || [], trace_ids: c.trace_ids || [] })) };
@@ -1099,7 +1156,7 @@ async function load() {
   // The case detail is read only while the Cases view is open (and when it is opened).
   else if (state.tab === 'cases') loadCase();
   $('foot').textContent = can('release')
-    ? 'Operator: you can triage alerts, work cases and release classes this node contained (release asks for your token again and a reason). Every action is a signed ledger record.'
+    ? 'Operator: you can triage alerts, work cases, release classes this node contained and undo its memory rollbacks (both ask for your token again and a reason). Every action is a signed ledger record.'
     : can('triage')
       ? 'Analyst: you can triage alerts and work cases; each change is a signed ledger record. Release needs an operator.'
       : 'Auditor: read-only view; you can export a case.';

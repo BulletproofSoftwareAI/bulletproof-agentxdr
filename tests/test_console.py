@@ -60,9 +60,11 @@ def test_console_writes_only_session_triage_release_and_cases():
     js = _strip_comments((CONSOLE / "app.js").read_text())
     posts = set(re.findall(r"api\('(/v1/[^']+)', 'POST'", js)) | set(re.findall(r"act\(['`](/v1/[^'`$]*)", js))
     posts |= set(re.findall(r"KIT\.send\('POST', '(/v1/[^']+)'", js))
-    # "/v1/cases/" is the template prefix of /v1/cases/{id}/notes and /v1/cases/{id}/status.
+    # "/v1/cases/" is the template prefix of /v1/cases/{id}/notes and /v1/cases/{id}/status;
+    # "/v1/memory/rollbacks/" of /v1/memory/rollbacks/{id}/undo (C2.4).
     assert posts == {"/v1/console/signin", "/v1/console/signout", "/v1/alerts/", "/v1/alerts/triage", "/v1/release",
-                     "/v1/cases", "/v1/cases/"}, posts
+                     "/v1/cases", "/v1/cases/", "/v1/memory/rollbacks/"}, posts
+    assert set(re.findall(r"act\(`/v1/memory/rollbacks/\$\{[^}]+\}/([a-z]+)`", js)) == {"undo"}
     assert set(re.findall(r"act\(`/v1/cases/\$\{[^}]+\}/([a-z]+)`", js)) == {"notes", "status"}
 
 

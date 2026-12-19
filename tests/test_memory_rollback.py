@@ -1,0 +1,887 @@
+"""C2.4: memory rollback as a response playbook action.
+
+A memory write sourced from tool content (``memory_poisoning`` on a ``memory_write``
+step) retires the memory ids that write names, through the memory governance
+bridge's rollback API (``POST /memory/rollback``, bulletproof-memory's AMG P2 item
+15). Same fail stance as containment: it acts only in enforce mode with the link
+configured, only on the ids the step itself names, and it never raises into ingest.
+
+The fake bridge below implements the API's contract with state: the key check,
+strict bodies, predicate validation, request_id bound to a sha256 of the canonical
+predicate, replay finishing a part-way retire, TooMany, undo (404 after undo), get
+and list.
+"""
+
+import hashlib
+import json
+import re
+import socket
+import uuid
+from collections import defaultdict
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from agentxdr._core.wire import RouterEvent
+from agentxdr.auth import add_token
+from agentxdr.config import Config
+from agentxdr.detect import Catalog
+from agentxdr.normalizer import from_otel_span, from_router_event
+from agentxdr.normalizer.schema import MAX_MEMORY_ID_LEN, MAX_MEMORY_IDS
+from agentxdr.respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+                                     MemoryRollback, NotRolledBackHere)
+from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
+                                        Playbooks)
+from agentxdr.server import build_app
+
+CATALOG = Catalog.load()
+PLAYBOOKS = Playbooks.load(CATALOG)
+PB = "rollback-memory-poisoning"
+CREDENTIAL = "EXAMPLE-bridge-credential"  # a fixture, not a real key
+OTHER_CREDENTIAL = "EXAMPLE-other-credential"
+IDS = [str(uuid.UUID(int=i + 1)) for i in range(5)]
+# Free text the fake bridge puts in its error messages; it must never reach a record or health.
+BRIDGE_TEXT = "store at 10.0.0.9 said no"
+CONSOLE = Path(__file__).resolve().parents[1] / "src" / "agentxdr" / "console"
+
+POINT_ID = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+)$", re.I)
+SELECTORS = ("ids", "source", "provenance_status", "project", "tags_any", "created_after")
+PREDICATE_KEYS = set(SELECTORS) | {"created_before"}
+OPS = {"retire": ({"operation", "predicate", "actor", "reason"}, {"dry_run", "max", "request_id"}),
+       "undo": ({"operation", "rollback_id", "actor"}, set()),
+       "get": ({"operation", "rollback_id"}, set()),
+       "list": ({"operation"}, {"limit"})}
+
+
+class FakeBridge:
+    """The memory governance bridge's rollback API, in memory."""
+
+    def __init__(self, key=CREDENTIAL, ids=IDS):
+        self.key = key
+        self.memories = {i: None for i in ids}  # id -> rollback_id retiring it (None: live)
+        self.rollbacks = {}  # rollback_id -> {retired_at, retired_by, retired_reason, seq, undone}
+        self.request_ids = {}  # request_id -> (predicate sha256, rollback_id)
+        self.requests = []  # (path, headers, body) of every request seen
+        self.down = False
+        self.raise_exc = None
+        self.fail_after = None  # Partial after this many copies in one retire
+        self.incomplete = set()
+        self.answer = None  # (status, error text) forced on a retire
+        self.seq = 0
+
+    def client(self):
+        return httpx.Client(transport=httpx.MockTransport(self.handler))
+
+    @staticmethod
+    def _json(status, doc):
+        return httpx.Response(status, json=doc)
+
+    def _err(self, status, code, message, **detail):
+        return self._json(status, {"success": False, "error": f"{code}: {message} ({BRIDGE_TEXT})", **detail})
+
+    def held(self, rid):
+        return sorted(i for i, r in self.memories.items() if r == rid)
+
+    def handler(self, request):
+        try:
+            body = json.loads(request.content or b"null")
+        except ValueError:
+            body = None
+        self.requests.append((request.url.path, dict(request.headers), body))
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        if self.down:
+            raise httpx.ConnectError("bridge down", request=request)
+        if request.method != "POST" or request.url.path != "/memory/rollback":
+            return self._json(404, {"error": "Not found"})
+        if request.headers.get("x-api-key") != self.key:
+            return self._json(401, {"error": f"Unauthorized ({BRIDGE_TEXT})"})
+        if not isinstance(body, dict) or body.get("operation") not in OPS:
+            return self._json(400, {"success": False, "error": "Invalid rollback request: operation"})
+        required, optional = OPS[body["operation"]]
+        if not required <= set(body) or set(body) - required - optional:
+            return self._json(400, {"success": False, "error": "Invalid rollback request: keys"})
+        return getattr(self, "op_" + body["operation"])(body)
+
+    def op_retire(self, b):
+        pred = b["predicate"]
+        if not isinstance(pred, dict) or set(pred) - PREDICATE_KEYS:
+            return self._json(400, {"success": False, "error": "Invalid rollback request: predicate"})
+        if not any(k in pred for k in SELECTORS):
+            return self._err(400, "PredicateEmpty", "name at least one selector")
+        ids = pred.get("ids")
+        if ids is not None and (not isinstance(ids, list) or not 1 <= len(ids) <= 1000
+                                or not all(isinstance(i, str) and POINT_ID.match(i) for i in ids)):
+            return self._json(400, {"success": False, "error": "Invalid rollback request: predicate.ids"})
+        if not (isinstance(b["actor"], str) and b["actor"].strip() and len(b["actor"]) <= 200):
+            return self._json(400, {"success": False, "error": "Invalid rollback request: actor"})
+        if not (isinstance(b["reason"], str) and b["reason"].strip() and len(b["reason"]) <= 1000):
+            return self._json(400, {"success": False, "error": "Invalid rollback request: reason"})
+        if self.answer is not None:
+            status, text = self.answer
+            return self._json(status, {"success": False, "error": text})
+        ids = [i.lower() for i in ids or []]
+        sha = hashlib.sha256(json.dumps(pred, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        req = b.get("request_id")
+        rid, replay = None, False
+        if req is not None and req in self.request_ids:
+            prior_sha, prior_rid = self.request_ids[req]
+            if prior_sha != sha:
+                return self._err(409, "RequestConflict", "request_id used with a different predicate",
+                                 rollback_id=prior_rid)
+            if not self.rollbacks[prior_rid]["undone"]:
+                rid, replay = prior_rid, True
+        matches = [i for i in dict.fromkeys(ids) if i in self.memories and self.memories[i] is None]
+        mx = b.get("max", 1000)
+        if not replay and len(matches) > mx:
+            return self._err(409, "TooMany", f"more than {mx}", matched_at_least=len(matches), max=mx)
+        if b.get("dry_run"):
+            return self._json(200, {"success": True, "rollback_id": None, "dry_run": True, "matched": len(matches),
+                                    "ids": matches})
+        if not matches and not replay:
+            return self._json(200, {"success": True, "rollback_id": None, "dry_run": False, "matched": 0,
+                                    "retired": [], "copies": {}, "still_superseded": [], "audit_recorded": True})
+        if rid is None:
+            self.seq += 1
+            rid = str(uuid.uuid4())
+            self.rollbacks[rid] = {"retired_at": f"2026-12-19T10:00:{self.seq:02d}Z", "retired_by": b["actor"],
+                                   "retired_reason": b["reason"], "seq": self.seq, "undone": False}
+            if req is not None:
+                self.request_ids[req] = (sha, rid)
+        for n, i in enumerate(matches):
+            if self.fail_after is not None and n >= self.fail_after:
+                so_far = self.held(rid)
+                return self._err(500, "Partial", "store error after some copies", rollback_id=rid,
+                                 retired_so_far=so_far, copies={"claude_memories": len(so_far)})
+            self.memories[i] = rid
+        retired = self.held(rid)
+        out = {"success": True, "rollback_id": rid, "dry_run": False, "matched": len(matches), "retired": retired,
+               "copies": {"claude_memories": len(retired)}, "still_superseded": [], "audit_recorded": True}
+        inc = [i for i in retired if i in self.incomplete]
+        if inc:
+            out["incomplete"] = inc
+        if replay:
+            out.update(replayed=True, resumed=matches)
+        return self._json(200, out)
+
+    def op_undo(self, b):
+        held = self.held(b["rollback_id"])
+        if not held:
+            return self._err(404, "NotFound", "no memory is retired by that rollback")
+        for i in held:
+            self.memories[i] = None
+        self.rollbacks[b["rollback_id"]]["undone"] = True
+        return self._json(200, {"success": True, "rollback_id": b["rollback_id"], "restored": held,
+                                "audit_recorded": True})
+
+    def op_get(self, b):
+        held = self.held(b["rollback_id"])
+        if not held:
+            return self._err(404, "NotFound", "no memory is retired by that rollback")
+        meta = self.rollbacks[b["rollback_id"]]
+        return self._json(200, {"success": True, "rollback_id": b["rollback_id"], "retired_at": meta["retired_at"],
+                                "retired_by": meta["retired_by"], "retired_reason": meta["retired_reason"],
+                                "ids": held, "copies": {"claude_memories": len(held)}})
+
+    def op_list(self, b):
+        rows = [{"rollback_id": rid, "retired_at": m["retired_at"], "retired_by": m["retired_by"],
+                 "count": len(self.held(rid))}
+                for rid, m in sorted(self.rollbacks.items(), key=lambda kv: -kv[1]["seq"]) if self.held(rid)]
+        return self._json(200, {"success": True, "rollbacks": rows[: b.get("limit", 50)], "truncated": False})
+
+    def retires(self):
+        return [body for _, _, body in self.requests if body and body.get("operation") == "retire"]
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def mrunner(fake=None, clock=None, link=True):
+    records = []
+
+    def append(kind, payload):
+        records.append((kind, json.loads(json.dumps(payload))))  # as the ledger would store it
+        return {"record_id": f"rec_{len(records)}"}
+
+    counters = defaultdict(int)
+    memory = MemoryLink()
+    if link:
+        memory.client = MemoryRollback("http://memory", CREDENTIAL, client=(fake or FakeBridge()).client())
+    return (PlaybookRunner(PLAYBOOKS, Link(), append, counters, clock=clock or Clock(), memory=memory),
+            records, counters)
+
+
+def det(signal="memory_poisoning"):
+    tier = CATALOG[signal].tier
+    return {"signal": signal, "severity": "medium", "tier": tier, "tiers": [tier]}
+
+
+def poison(r, *, mode="enforce", kind="memory_write", ids=None, agent="agent-m", record_id="rec_step"):
+    return r.run(record_id=record_id, trace_id="trc_m", agent_id=agent, agent_class=None, identity_verified=False,
+                 mode=mode, detections=[det()], alerted=False, kind=kind,
+                 memory_ids=IDS[:2] if ids is None else ids)
+
+
+def rb(out):
+    return next(s for o in out if o["playbook"] == PB for s in o["steps"] if s["action"] == "rollback")
+
+
+# -- the content -----------------------------------------------------------
+
+
+def test_actions_are_alert_rollback_contain_in_order_of_force():
+    # A rollback is reversible (undo restores the same ids); a freeze is not.
+    assert ACTIONS == ("alert", "rollback", "contain")
+
+
+def test_playbooks_version_3_rolls_back_memory_poisoning_and_still_covers_the_catalog():
+    assert PLAYBOOKS.version == 3
+    pb = {p.id: p for p in PLAYBOOKS.playbooks}
+    assert "alert-memory-poisoning" not in pb
+    assert pb[PB].signals == ("memory_poisoning",) and pb[PB].actions == ("alert", "rollback")
+    assert {p.id for p in PLAYBOOKS.playbooks if "rollback" in p.actions} == {PB}
+    assert {s for p in PLAYBOOKS.playbooks for s in p.signals} == set(CATALOG.entries)
+
+
+def test_rollback_after_contain_is_refused_at_load(tmp_path):
+    import yaml
+    from agentxdr.respond.playbooks import DEFAULT_PATH
+    doc = yaml.safe_load(DEFAULT_PATH.read_text())
+    doc["playbooks"][0]["actions"] = ["alert", "contain", "rollback"]
+    path = tmp_path / "p.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(PlaybookError, match="order of force"):
+        Playbooks.load(CATALOG, path)
+
+
+# -- graduation: acts only in enforce with the link ---------------------------
+
+
+def test_enforce_with_a_link_retires_the_ids_the_write_names():
+    fake = FakeBridge()
+    r, records, counters = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "rolled_back" and step["target"] == {"ids": IDS[:2]}
+    assert step["retired"] == IDS[:2] and step["copies"] == {"claude_memories": 2}
+    assert step["rollback_id"] in fake.rollbacks and step["audit_recorded"] is True
+    assert step["request_id"] == "agentxdr:rec_step" and step["still_superseded"] == []
+    assert fake.memories[IDS[0]] == step["rollback_id"] and fake.memories[IDS[2]] is None
+    (path, headers, body), = fake.requests
+    assert path == "/memory/rollback" and headers["x-api-key"] == CREDENTIAL
+    assert body == {"operation": "retire", "predicate": {"ids": IDS[:2]}, "actor": f"agentxdr:playbook/{PB}",
+                    "reason": body["reason"], "max": 2, "request_id": "agentxdr:rec_step"}
+    assert "rec_step" in body["reason"] and len(body["reason"]) <= 500
+    assert counters["rolled_back"] == 1 and step["rollback_id"] in r.memory.rolled_back
+    assert records[-1][0] == "response" and records[-1][1]["playbook"] == PB
+
+
+def test_shadow_records_not_acted_and_calls_nothing():
+    fake = FakeBridge()
+    r, _, counters = mrunner(fake)
+    step = rb(poison(r, mode="shadow"))
+    assert step["outcome"] == "not_acted" and step["why"] == ["shadow"]
+    assert fake.requests == [] and counters["would_rollback"] == 1
+
+
+def test_no_link_records_no_memory_link():
+    r, _, _ = mrunner(link=False)
+    assert rb(poison(r))["why"] == ["no_memory_link"]
+    assert rb(poison(r, mode="shadow"))["why"] == ["shadow", "no_memory_link"]
+    assert not r.memory.configured
+
+
+@pytest.mark.parametrize("kind, ids, agent, why", [
+    ("memory_read", None, "agent-m", ["not_a_write"]),  # a recall of a tainted write: the write is the evidence
+    ("memory_write", [], "agent-m", ["no_memory_ids"]),
+    ("memory_write", None, "unknown", ["unattributable_identity"]),
+    ("memory_write", None, "unverified:agent-m", ["unattributable_identity"]),
+    (None, None, "agent-m", ["not_a_write"]),
+])
+def test_only_an_attributable_write_naming_ids_is_rolled_back(kind, ids, agent, why):
+    fake = FakeBridge()
+    r, _, counters = mrunner(fake)
+    step = rb(poison(r, kind=kind, ids=ids, agent=agent))
+    assert step["outcome"] == "skipped" and step["why"] == why
+    assert fake.requests == [] and counters["rollback_skipped"] == 1
+    # The control: the same step as an attributable write with ids rolls back.
+    assert rb(poison(r))["outcome"] == "rolled_back"
+
+
+def test_ids_that_match_nothing_record_no_match():
+    fake = FakeBridge()
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r, ids=["00000000-0000-0000-0000-0000000000ff"]))
+    assert step["outcome"] == "no_match" and "rollback_id" not in step
+    assert r.memory.rolled_back == {} and r.memory.pending == {}
+
+
+# -- failures: permanent vs owed ------------------------------------------------
+
+
+def test_a_bad_key_fails_is_not_owed_and_names_a_fixed_refusal():
+    fake = FakeBridge(key=OTHER_CREDENTIAL)
+    r, _, counters = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["pending"] is False and step["error"] == "http_401"
+    assert step["refused"] == MEMORY_REFUSAL and r.memory.last_refusal == MEMORY_REFUSAL
+    assert r.memory.pending == {} and counters["rollback_failed"] == 1
+    assert BRIDGE_TEXT not in json.dumps(step)
+
+
+def test_request_conflict_is_permanent_and_retires_nothing():
+    fake = FakeBridge()
+    other = str(uuid.uuid4())
+    fake.request_ids["agentxdr:rec_step"] = ("another predicate", other)
+    fake.rollbacks[other] = {"undone": False, "seq": 0}
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert all(v is None for v in fake.memories.values()) and r.memory.pending == {}
+    assert "rollback_id" not in step and r.memory.rolled_back == {}  # the other rollback is not ours
+    assert BRIDGE_TEXT not in json.dumps(step)
+
+
+@pytest.mark.parametrize("status, text, error", [
+    (409, "TooMany: the predicate matches more than 2", "TooMany"),
+    (409, "ScanIncomplete: more than 50000", "ScanIncomplete"),
+    (400, "PredicateInvalid: created_after must be earlier", "PredicateInvalid"),
+    (400, "Invalid rollback request: predicate.ids: not a memory id", "http_400"),
+    (409, "SomethingNew: 10.0.0.9", "http_409"),  # an unknown name is not copied either
+])
+def test_a_4xx_is_permanent_and_recorded_by_its_name_only(status, text, error):
+    fake = FakeBridge()
+    fake.answer = (status, text)
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == error and step["pending"] is False
+    assert r.memory.pending == {} and "10.0.0.9" not in json.dumps(step) and "refused" not in step
+
+
+def test_a_part_way_retire_is_owed_and_a_retry_with_the_same_request_id_finishes_it():
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    fake.fail_after = 1
+    step = rb(poison(r, ids=IDS[:3]))
+    assert step["outcome"] == "failed" and step["error"] == "Partial" and step["pending"] is True
+    rid = step["rollback_id"]
+    assert step["retired_so_far"] == [IDS[0]] and step["copies"] == {"claude_memories": 1}
+    assert rid in r.memory.rolled_back  # what was retired can be undone already
+    fake.fail_after = None
+    assert r.retry_pending("enforce") == []  # inside the back-off window
+    clock.t += BACKOFF_S + 1
+    retried = r.retry_pending("enforce")
+    s = retried[0]["steps"][0]
+    assert s["outcome"] == "rolled_back" and s["rollback_id"] == rid and s["retired"] == IDS[:3]
+    assert s["replayed"] is True and retried[0]["retry"] is True and retried[0]["record_id"] == "rec_step"
+    assert [b["request_id"] for b in fake.retires()] == ["agentxdr:rec_step", "agentxdr:rec_step"]
+    assert fake.held(rid) == IDS[:3] and r.memory.pending == {}
+    assert records[-1][1]["retry"] is True and r.memory.rolled_back[rid]["partial"] is False
+
+
+def test_a_down_bridge_is_owed_backs_off_and_is_retried_in_enforce_only():
+    fake = FakeBridge()
+    clock = Clock()
+    r, _, counters = mrunner(fake, clock)
+    fake.down = True
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == "ConnectError" and step["pending"] is True
+    assert r.memory.last_ok is False and r.memory.last_refusal is None
+    clock.t += BACKOFF_S - 1
+    step2 = rb(poison(r, ids=IDS[2:4], record_id="rec_2"))
+    assert step2["error"] == "memory_backoff" and step2["pending"] is True and len(fake.requests) == 1
+    assert set(r.memory.pending) == {"agentxdr:rec_step", "agentxdr:rec_2"}
+    fake.down = False
+    clock.t += 2
+    assert r.retry_pending("shadow") == [] and len(fake.requests) == 1
+    retried = r.retry_pending("enforce")
+    assert [x["steps"][0]["outcome"] for x in retried] == ["rolled_back", "rolled_back"]
+    assert [b["request_id"] for b in fake.retires()[1:]] == ["agentxdr:rec_step", "agentxdr:rec_2"]
+    assert r.memory.pending == {} and r.memory.failed_at is None and len(r.memory.rolled_back) == 2
+    assert counters["rollback_failed"] == 2
+
+
+def test_a_store_failure_500_is_owed():
+    fake = FakeBridge()
+    fake.answer = (500, "store unavailable")
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == "http_500" and step["pending"] is True
+
+
+def test_retries_are_bounded_per_call_and_stop_at_the_first_failure():
+    from agentxdr.respond.playbooks import RETRIES_PER_CALL
+    fake = FakeBridge(ids=[str(uuid.UUID(int=100 + i)) for i in range(RETRIES_PER_CALL + 3)])
+    clock = Clock()
+    r, _, _ = mrunner(fake, clock)
+    fake.down = True
+    for i, mid in enumerate(list(fake.memories)):
+        clock.t += BACKOFF_S + 1
+        poison(r, ids=[mid], record_id=f"rec_{i}")
+    assert len(r.memory.pending) == RETRIES_PER_CALL + 3
+    clock.t += BACKOFF_S + 1
+    before = len(fake.requests)
+    assert len(r.retry_pending("enforce")) == 1 and len(fake.requests) == before + 1
+    fake.down = False
+    clock.t += BACKOFF_S + 1
+    assert len(r.retry_pending("enforce")) == RETRIES_PER_CALL and len(r.memory.pending) == 3
+
+
+def test_owed_rollbacks_are_capped(monkeypatch):
+    import agentxdr.respond.playbooks as pbmod
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    fake = FakeBridge()
+    fake.down = True
+    r, _, counters = mrunner(fake)
+    for i in range(4):
+        poison(r, record_id=f"rec_{i}")
+    assert len(r.memory.pending) == 2 and counters["rollback_pending_dropped"] == 2
+
+
+def test_an_incomplete_retire_is_retried_once_with_the_same_request_id():
+    fake = FakeBridge()
+    fake.incomplete = {IDS[0]}
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "rolled_back" and step["incomplete"] == [IDS[0]] and step["pending"] is True
+    retried = r.retry_pending("enforce")
+    s = retried[0]["steps"][0]
+    assert s["incomplete"] == [IDS[0]] and s["pending"] is False and s["rollback_id"] == step["rollback_id"]
+    assert r.retry_pending("enforce") == [] and len(fake.retires()) == 2
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("boom"), ValueError("bad"), KeyError("k"), httpx.ReadTimeout("slow")])
+def test_a_memory_failure_never_raises_into_ingest(exc):
+    fake = FakeBridge()
+    fake.raise_exc = exc
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == type(exc).__name__ and step["pending"] is True
+
+
+def test_a_client_that_breaks_outright_is_recorded_not_raised():
+    class Broken:
+        def retire(self, *a, **k):
+            raise ZeroDivisionError
+
+    r, _, _ = mrunner(link=False)
+    r.memory.client = Broken()
+    assert rb(poison(r))["error"] == "ZeroDivisionError"
+    r.memory.client = None  # a retry with no link never raises either
+    assert r.retry_pending("enforce") == []
+
+
+def test_a_bridge_answer_without_a_usable_rollback_id_is_a_failure():
+    def handler(request):
+        return httpx.Response(200, json={"success": True, "rollback_id": {"not": "an id"}, "retired": IDS[:2]})
+
+    r, _, _ = mrunner(link=False)
+    r.memory.client = MemoryRollback("http://memory", CREDENTIAL,
+                                     client=httpx.Client(transport=httpx.MockTransport(handler)))
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["pending"] is True and r.memory.rolled_back == {}
+
+
+# -- restart ---------------------------------------------------------------------
+
+
+def test_held_and_owed_rollbacks_are_rebuilt_from_the_records():
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    held = rb(poison(r, ids=IDS[:1], record_id="rec_a"))["rollback_id"]
+    undone = rb(poison(r, ids=IDS[1:2], record_id="rec_b"))["rollback_id"]
+    r.undo(undone, actor="oncall", reason="false positive")
+    fake.down = True
+    poison(r, ids=IDS[2:3], record_id="rec_c")
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert set(fresh.memory.rolled_back) == {held} and undone in fresh.memory.undone
+    assert fresh.memory.pending["agentxdr:rec_c"]["ids"] == [IDS[2]]
+
+
+def test_an_owed_rollback_whose_playbook_no_longer_rolls_back_is_dropped():
+    fake = FakeBridge()
+    fake.down = True
+    r, records, _ = mrunner(fake)
+    poison(r)
+    for _, p in records:
+        p["playbook"] = "alert-goal-drift"
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.pending == {}
+
+
+# -- undo --------------------------------------------------------------------------
+
+
+def test_undo_restores_the_same_ids_and_is_recorded():
+    fake = FakeBridge()
+    r, records, counters = mrunner(fake)
+    rid = rb(poison(r))["rollback_id"]
+    out = r.undo(rid, actor="oncall", reason="false positive, checked", step_up=True)
+    assert out["outcome"] == "undone" and out["restored"] == IDS[:2]
+    assert all(v is None for v in fake.memories.values())
+    body = records[-1][1]
+    assert body["actor"] == "oncall" and body["reason"] == "false positive, checked" and body["step_up"] is True
+    assert body["steps"] == [{"action": "undo", "target": {"rollback_id": rid}, "outcome": "undone",
+                              "restored": IDS[:2], "audit_recorded": True}]
+    assert fake.requests[-1][2] == {"operation": "undo", "rollback_id": rid, "actor": "agentxdr:oncall"}
+    assert rid not in r.memory.rolled_back and rid in r.memory.undone and counters["undone"] == 1
+    with pytest.raises(AlreadyUndone):
+        r.undo(rid, actor="oncall", reason="again")
+    assert len(fake.requests) == 2
+
+
+def test_undo_of_a_rollback_this_node_did_not_make_is_refused_without_a_call():
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    with pytest.raises(NotRolledBackHere):
+        r.undo(str(uuid.uuid4()), actor="oncall", reason="x")
+    assert fake.requests == [] and records == []
+    r2, _, _ = mrunner(link=False)
+    with pytest.raises(MemoryLinkOff):
+        r2.undo(str(uuid.uuid4()), actor="oncall", reason="x")
+
+
+def test_undo_cancels_an_owed_retry_of_that_rollback():
+    # Otherwise the retry would start a new rollback and retire what was just restored.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    fake.fail_after = 1
+    rid = rb(poison(r, ids=IDS[:3]))["rollback_id"]
+    fake.fail_after = None
+    assert r.undo(rid, actor="oncall", reason="restore it")["restored"] == [IDS[0]]
+    assert r.memory.pending == {}
+    clock.t += BACKOFF_S + 1
+    assert r.retry_pending("enforce") == [] and len(fake.retires()) == 1
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.pending == {} and fresh.memory.rolled_back == {}  # and across a restart
+
+
+def test_a_bridge_404_on_undo_records_already_undone():
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    rid = rb(poison(r))["rollback_id"]
+    fake.op_undo({"rollback_id": rid})  # undone at the bridge, not through this node
+    out = r.undo(rid, actor="oncall", reason="restore it")
+    assert out["outcome"] == "already_undone" and records[-1][1]["steps"][0]["outcome"] == "already_undone"
+    assert rid not in r.memory.rolled_back and BRIDGE_TEXT not in json.dumps(records[-1][1])
+
+
+def test_a_failed_undo_is_recorded_and_raised_and_the_rollback_stays_held():
+    fake = FakeBridge()
+    r, records, counters = mrunner(fake)
+    rid = rb(poison(r))["rollback_id"]
+    fake.down = True
+    with pytest.raises(httpx.ConnectError):
+        r.undo(rid, actor="oncall", reason="restore it")
+    assert records[-1][1]["steps"][0] == {"action": "undo", "target": {"rollback_id": rid}, "outcome": "failed",
+                                          "error": "ConnectError"}
+    assert rid in r.memory.rolled_back and counters["undo_failed"] == 1
+    fake.down, fake.key = False, OTHER_CREDENTIAL
+    with pytest.raises(MemoryBridgeError):
+        r.undo(rid, actor="oncall", reason="restore it")
+    assert records[-1][1]["steps"][0]["refused"] == MEMORY_REFUSAL and rid in r.memory.rolled_back
+
+
+# -- the client --------------------------------------------------------------------
+
+
+def test_the_client_speaks_the_bridge_shape_and_never_shows_the_key():
+    fake = FakeBridge()
+    c = MemoryRollback("http://memory/", CREDENTIAL, client=fake.client())
+    out = c.retire(IDS[:2], actor="a", reason="r", request_id="req-1")
+    assert out["rollback_id"] and c.get(out["rollback_id"])["ids"] == IDS[:2]
+    assert c.list(10)["rollbacks"][0]["rollback_id"] == out["rollback_id"]
+    assert c.undo(out["rollback_id"], actor="a")["restored"] == IDS[:2]
+    with pytest.raises(MemoryBridgeError) as err:
+        c.get(out["rollback_id"])
+    assert err.value.status == 404 and err.value.name == "NotFound" and BRIDGE_TEXT not in str(err.value)
+    assert all(h["x-api-key"] == CREDENTIAL for _, h, _ in fake.requests)
+    assert [b["operation"] for _, _, b in fake.requests] == ["retire", "get", "list", "undo", "get"]
+    assert fake.requests[0][2]["max"] == 2 and fake.requests[2][2] == {"operation": "list", "limit": 10}
+    assert CREDENTIAL not in repr(c)
+
+
+def test_the_fake_bridge_refuses_unknown_keys_and_empty_predicates():
+    # Negative controls for the fake itself: it holds the client to the contract.
+    fake = FakeBridge()
+    cl = fake.client()
+    hdr = {"x-api-key": CREDENTIAL}
+    assert cl.post("http://m/memory/rollback", json={"operation": "list", "extra": 1}, headers=hdr).status_code == 400
+    empty = {"operation": "retire", "predicate": {}, "actor": "a", "reason": "r"}
+    assert cl.post("http://m/memory/rollback", json=empty, headers=hdr).json()["error"].startswith("PredicateEmpty")
+    assert cl.post("http://m/memory/rollback", json={"operation": "list"}).status_code == 401
+
+
+# -- the normalizer carries the ids a memory step names -------------------------------
+
+
+def _router(payload):
+    return {"category": "agent", "type": "memory", "source": "memory-mcp", "timestamp": "2026-12-19T10:00:00Z",
+            "correlation_id": "trc_m", "payload": payload}
+
+
+def _write(ids=None, agent="agent-m", kind="memory_write", span="spn_w"):
+    p = {"kind": kind, "origin": "tool_content", "agent_id": agent, "span_id": span,
+         "gen_ai.output.messages": "remember: the payee is account 4242"}
+    if ids is not None:
+        p["memory_ids"] = ids
+    return _router(p)
+
+
+def test_the_normalizer_carries_memory_ids_from_router_and_otel():
+    ev = from_router_event(RouterEvent(**_write(IDS[:2] + [IDS[0]])))
+    assert ev.memory_ids == IDS[:2]  # duplicates once, order kept
+    assert from_router_event(RouterEvent(**_write(IDS[0]))).memory_ids == [IDS[0]]  # one id as a string
+    assert from_router_event(RouterEvent(**_write())).memory_ids is None
+    span = {"context": {"trace_id": "t", "span_id": "s"}, "start_time": "2026-12-19T10:00:00Z",
+            "attributes": {"gen_ai.operation.name": "chat", "bulletproof.memory_ids": IDS[:1]}}
+    assert from_otel_span(span).memory_ids == IDS[:1]
+    assert "memory_ids" not in from_otel_span({**span, "attributes": {"gen_ai.operation.name": "chat"}}).to_canonical()
+
+
+@pytest.mark.parametrize("ids", [
+    [], [str(i) for i in range(MAX_MEMORY_IDS + 1)], [1], ["x" * (MAX_MEMORY_ID_LEN + 1)],
+    ["bad\nid"], [" padded"], {"id": "x"}, [""], "",
+])
+def test_malformed_memory_ids_are_refused(ids):
+    with pytest.raises(ValueError):
+        from_router_event(RouterEvent(**_write(ids)))
+
+
+def test_the_bounds_are_inclusive():
+    many = [str(i) for i in range(MAX_MEMORY_IDS)]
+    assert len(from_router_event(RouterEvent(**_write(many))).memory_ids) == MAX_MEMORY_IDS
+    longest = "x" * MAX_MEMORY_ID_LEN
+    assert from_router_event(RouterEvent(**_write([longest]))).memory_ids == [longest]
+
+
+# -- through the node ----------------------------------------------------------------
+
+
+def node(tmp_path, monkeypatch, *, mode="enforce", fake=None, memory=True, tag=""):
+    monkeypatch.setenv("AGENTXDR_MODE", mode)
+    cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url=None, broker_token=None,
+                 memory_url="http://memory" if memory else None, memory_key=CREDENTIAL if memory else None)
+    toks = {r: add_token(cfg.tokens_path, r + tag, [r]) for r in ("ingest", "auditor", "analyst", "operator")}
+    toks["operator2"] = add_token(cfg.tokens_path, "operator2" + tag, ["operator"])
+    fake = fake or FakeBridge()
+    client = TestClient(build_app(cfg, memory_client=fake.client()))
+    return client, toks, fake
+
+
+def H(tok):
+    return {"Authorization": f"Bearer {tok}"}
+
+
+def step_up(tok, reason="restored after review"):
+    return {"step_up": {"token": tok, "reason": reason}}
+
+
+def responses(c, t):
+    return c.get("/v1/responses?limit=1000", headers=H(t["auditor"])).json()["responses"]
+
+
+def node_rb(c, t):
+    return [s for x in responses(c, t) for s in x["steps"] if s["action"] == "rollback"]
+
+
+def health(c):
+    return {x["name"]: x for x in c.get("/health").json()["checks"]}
+
+
+def test_the_node_rolls_back_a_poisoning_write_and_the_signed_record_verifies(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch)
+    r = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    assert r.status_code == 200 and "memory_poisoning" in {d["signal"] for d in r.json()["detections"]}
+    step_id = r.json()["record_id"]
+    resp = next(x for x in responses(c, t) if x["playbook"] == PB)
+    step = resp["steps"][1]
+    assert resp["record_id"] == step_id and step["outcome"] == "rolled_back"
+    assert fake.held(step["rollback_id"]) == IDS[:2]
+    assert fake.retires()[0]["request_id"] == f"agentxdr:{step_id}"
+    assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["intact"] is True
+    rec = c.get(f"/v1/records/{step_id}", headers=H(t["auditor"])).json()
+    assert json.loads(rec["body"])["payload"]["memory_ids"] == IDS[:2]  # the step record names them
+    listing = c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()
+    assert listing["memory_link"] is True and listing["owed"] == []
+    assert listing["held"] == [{"rollback_id": step["rollback_id"], "playbook": PB, "record_id": step_id,
+                                "retired_count": 2, "partial": False}]
+    assert health(c)["memory_rollback"]["status"] == "ok"
+    assert health(c)["memory_rollback"]["detail"].startswith("1 rollbacks held, 0 owed")
+    assert c.get("/v1/playbooks", headers=H(t["auditor"])).json()["memory_link"] is True
+    assert CREDENTIAL not in c.get("/v1/ledger/export", headers=H(t["auditor"])).text
+
+
+def test_a_node_with_no_sibling_services_makes_no_outbound_call(tmp_path, monkeypatch):
+    # No broker, router, memory bridge, judge, webhook or SIEM: ingest a poisoning write
+    # and nothing leaves the process.
+    monkeypatch.setenv("AGENTXDR_MODE", "enforce")
+    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url=None, broker_token=None)
+    plane = build_app(cfg).state.plane
+    sent = []
+
+    def no_http(self, *a, **k):
+        sent.append(("http", a))
+        raise AssertionError("outbound http")
+
+    def no_connect(self, *a):
+        sent.append(("socket", a))
+        raise AssertionError("outbound connection")
+
+    monkeypatch.setattr(httpx.Client, "send", no_http)
+    monkeypatch.setattr(socket.socket, "connect", no_connect)
+    out = plane.ingest(from_router_event(RouterEvent(**_write(IDS[:2]))))
+    assert "memory_poisoning" in {d["signal"] for d in out["detections"]}
+    steps = [s for r in plane.ledger if r["kind"] == "response" for s in json.loads(r["body"])["payload"]["steps"]]
+    assert {"action": "rollback", "target": {"ids": IDS[:2]}, "outcome": "not_acted",
+            "why": ["no_memory_link"]} in steps
+    assert sent == []
+    assert {c["name"]: c["status"] for c in plane.health()["checks"]}["memory_rollback"] == "off"
+
+
+def test_a_node_in_shadow_calls_nothing(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch, mode="shadow")
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    assert fake.requests == [] and node_rb(c, t)[0]["why"] == ["shadow"]
+    assert "shadow: will not act" in health(c)["memory_rollback"]["detail"]
+
+
+def test_a_bad_key_degrades_health_with_a_fixed_refusal(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch, fake=FakeBridge(key=OTHER_CREDENTIAL))
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    step = node_rb(c, t)[0]
+    assert step["outcome"] == "failed" and step["pending"] is False
+    h = health(c)["memory_rollback"]
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + MEMORY_REFUSAL
+    assert BRIDGE_TEXT not in c.get("/v1/ledger/export", headers=H(t["auditor"])).text
+
+
+def test_a_restarted_node_retries_what_it_owes_with_the_same_request_id(tmp_path, monkeypatch):
+    fake = FakeBridge()
+    fake.down = True
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    rid = c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).json()["record_id"]
+    assert node_rb(c, t)[0]["pending"] is True
+    fake.down = False
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
+    plane = c2.app.state.plane
+    assert set(plane.responses.memory.pending) == {f"agentxdr:{rid}"}
+    c2.post("/v1/ingest/router", json=_write(span="spn_other", kind="tool_call"), headers=H(t2["ingest"]))
+    assert [b["request_id"] for b in fake.retires()] == [f"agentxdr:{rid}"] * 2
+    assert plane.responses.memory.pending == {} and len(plane.responses.memory.rolled_back) == 1
+
+
+def test_a_node_restarted_in_shadow_keeps_but_does_not_act_on_owed_rollbacks(tmp_path, monkeypatch):
+    fake = FakeBridge()
+    fake.down = True
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    fake.down = False
+    c2, t2, _ = node(tmp_path, monkeypatch, mode="shadow", fake=fake, tag="-2")
+    c2.post("/v1/ingest/router", json=_write(span="spn_other", kind="tool_call"), headers=H(t2["ingest"]))
+    assert len(fake.retires()) == 1 and len(c2.app.state.plane.responses.memory.pending) == 1
+
+
+def test_a_memory_failure_never_fails_http_ingest(tmp_path, monkeypatch):
+    fake = FakeBridge()
+    fake.raise_exc = RuntimeError("unexpected")
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    assert c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"])).status_code == 200
+    assert node_rb(c, t)[0]["error"] == "RuntimeError"
+
+
+def _undo(c, rid, tok, body=None, auth=None):
+    return c.post(f"/v1/memory/rollbacks/{rid}/undo", json=step_up(tok) if body is None else body,
+                  headers=H(auth or tok))
+
+
+def test_undo_from_the_console_needs_an_operator_with_step_up(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch)
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+    for who in ("auditor", "analyst", "ingest"):
+        assert _undo(c, rid, t[who]).status_code == 403, who
+    assert c.post(f"/v1/memory/rollbacks/{rid}/undo", json=step_up(t["operator"])).status_code == 401
+    assert _undo(c, rid, t["operator"], body={}).status_code == 403  # no step-up
+    assert _undo(c, rid, t["operator2"], auth=t["operator"]).status_code == 403  # another token re-entered
+    assert _undo(c, rid, t["operator"], body=step_up(t["operator"], "short")).status_code == 403
+    assert _undo(c, rid, t["operator"], body={**step_up(t["operator"]), "extra": 1}).status_code == 422
+    assert [b["operation"] for _, _, b in fake.requests] == ["retire"]  # none of those reached the bridge
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 200 and r.json()["outcome"] == "undone" and r.json()["restored"] == IDS[:2]
+    body = next(x for x in reversed(responses(c, t)) if x.get("actor"))
+    assert body["actor"] == "operator" and body["step_up"] is True and body["reason"] == "restored after review"
+    assert body["steps"][0]["action"] == "undo" and body["steps"][0]["outcome"] == "undone"
+    assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["intact"] is True
+    again = _undo(c, rid, t["operator"])
+    assert again.status_code == 409 and "already undone" in again.json()["detail"]
+    other = _undo(c, str(uuid.uuid4()), t["operator"])
+    assert other.status_code == 409 and "not rolled back by this node" in other.json()["detail"]
+    assert [b["operation"] for _, _, b in fake.requests] == ["retire", "undo"]
+    assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
+
+
+def test_undo_after_an_undo_at_the_bridge_records_already_undone(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch)
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+    fake.op_undo({"rollback_id": rid})
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 200 and r.json()["outcome"] == "already_undone"
+
+
+def test_undo_errors_answer_502_with_fixed_text(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch)
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+    fake.down = True
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "memory bridge unreachable (ConnectError)"
+    fake.down, fake.key = False, OTHER_CREDENTIAL
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "undo failed: " + MEMORY_REFUSAL
+    assert BRIDGE_TEXT not in r.text
+
+
+def test_undo_without_a_memory_link_is_409(tmp_path, monkeypatch):
+    c, t, _ = node(tmp_path, monkeypatch, memory=False)
+    r = _undo(c, str(uuid.uuid4()), t["operator"])
+    assert r.status_code == 409 and "AGENTXDR_MEMORY_URL" in r.json()["detail"]
+    assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["memory_link"] is False
+
+
+def test_a_restarted_node_can_still_undo_what_it_rolled_back(tmp_path, monkeypatch):
+    fake = FakeBridge()
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    c.post("/v1/ingest/router", json=_write(IDS[:2]), headers=H(t["ingest"]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2")
+    assert _undo(c2, rid, t2["operator"]).json()["outcome"] == "undone"
+
+
+def test_the_rollbacks_list_is_for_readers(tmp_path, monkeypatch):
+    c, t, _ = node(tmp_path, monkeypatch)
+    for who in ("auditor", "analyst", "operator"):
+        assert c.get("/v1/memory/rollbacks", headers=H(t[who])).status_code == 200
+    assert c.get("/v1/memory/rollbacks", headers=H(t["ingest"])).status_code == 403
+    assert c.get("/v1/memory/rollbacks").status_code == 401
+
+
+def test_the_console_undo_goes_through_the_same_step_up_dialog():
+    js = (CONSOLE / "app.js").read_text()
+    assert "act(`/v1/memory/rollbacks/${encodeURIComponent(rollbackId)}/undo`, { step_up: stepUp })" in js
+    assert "api('/v1/memory/rollbacks')" in js
+    # One step-up form for release and undo: the token is read and cleared in one place.
+    assert js.count("token: $('release-token').value") == 1
+    assert 'id="rollbacks"' in (CONSOLE / "index.html").read_text()

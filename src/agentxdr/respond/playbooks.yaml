@@ -7,15 +7,23 @@
 #
 #   alert     record that the step was alerted on (or that its detections were
 #             below AGENTXDR_ALERT_THRESHOLD); runs in every deployment
+#   rollback  retire, at the memory governance bridge (POST /memory/rollback),
+#             exactly the memory ids a poisoned memory_write step names
+#             (bulletproof.memory_ids); never by time window or source. It is
+#             reversible: an operator's undo restores the same id set. Only
+#             acts in enforce mode with AGENTXDR_MEMORY_URL and
+#             AGENTXDR_MEMORY_KEY set; otherwise it is recorded as not acted.
 #   contain   freeze the caller's agent class at the authz broker
 #             (POST /v1/freeze). Only acts in enforce mode with
 #             AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN set;
 #             otherwise it is recorded as would_contain / not acted, so a
 #             standalone node is alert-only.
 #
-# The rest of the PRD's ladder (step-up, revoke, memory rollback, quarantine)
-# arrives with the tasks that build it (C2.5, C2.4); an action name this
-# version cannot run is refused when the file loads, never skipped silently.
+# Order of force: alert, rollback (reversible), contain (not). The rest of the
+# PRD's ladder (revoke, quarantine) arrives with the tasks that build it; an
+# action name this version cannot run is refused when the file loads, never
+# skipped silently. Human step-up (C2.5) is the broker's escalation, recorded
+# from its feed, not an action here.
 #
 # Every detection in the catalog must be covered by at least one playbook.
 # Bump `version` on any change; every response record carries it.
@@ -32,8 +40,10 @@
 # and goal_drift (PRD: "freeze session") are alert-only: a loop threshold or an
 # LLM judge verdict is not trusted to freeze an identity on its own. The
 # delegation-abuse rows (C3.1) are alert-only for the same reason as the cascade:
-# a delegation edge can be asserted by any ingest caller.
-version: 2
+# a delegation edge can be asserted by any ingest caller. memory_poisoning rolls
+# back (C2.4) only on the write itself: the ids that step names, from an
+# attributable writer; a recall of a tainted write (memory_read) alerts only.
+version: 3
 playbooks:
   - id: contain-exfiltration
     signals: [exfiltration]
@@ -65,10 +75,10 @@ playbooks:
     actions: [alert]
     description: Judge-raised; alert-only until judge verdicts are trusted to freeze.
 
-  - id: alert-memory-poisoning
+  - id: rollback-memory-poisoning
     signals: [memory_poisoning]
-    actions: [alert]
-    description: Rollback and quarantine arrive with C2.4.
+    actions: [alert, rollback]
+    description: A memory write sourced from tool content. Retire the memory ids that write names (undo restores them).
 
   - id: alert-runaway-loop
     signals: [runaway_loop]

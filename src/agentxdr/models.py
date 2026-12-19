@@ -88,6 +88,8 @@ class AgentEvent(BaseModel):
     sink_trust: Optional[SinkTrust] = Field(default=None, description="Trust of the destination this step sends data to")
     data_sensitivity: Optional[Sensitivity] = Field(default=None, description="Highest sensitivity of data the step handles")
     fingerprint: Optional[str] = Field(default=None, description="Agent/prompt/model fingerprint that keys behavioral baselines")
+    memory_ids: Optional[list[str]] = Field(
+        default=None, description="Ids of the memories a memory step wrote or read (bulletproof.memory_ids); ids only")
     attrs: dict[str, Any] = Field(default_factory=dict, description="Raw gen_ai.* attributes")
     emitter: str = Field(description="Who produced this record (never the agent itself)")
 

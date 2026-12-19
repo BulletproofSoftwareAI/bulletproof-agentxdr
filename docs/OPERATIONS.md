@@ -86,7 +86,9 @@ tool content off the host.
 
 Alerts can go to any SIEM that reads OpenTelemetry logs or syslog. Both exports are
 off until configured, and both can be on at once. A setting that does not parse stops
-the node at start, rather than leaving it to run without export.
+the node at start, rather than leaving it to run without export. That includes a bad
+URL or port, a header value that is not visible ASCII or that names a header the
+exporter sets itself (such as `content-type`), and a CA bundle that cannot be read.
 
 - **OTLP** (`AGENTXDR_SIEM_OTLP_URL`): one OTLP/HTTP JSON `ExportLogsServiceRequest` per
   alert, holding one log record. Resource `service.name=agentxdr`; scope
@@ -111,15 +113,25 @@ Exported alerts are exactly the signed `alert` records (`GET /v1/alerts`), so th
 (`GET /v1/ledger/export`). Nothing else is exported. Alerts carry ids, signals and
 digests, never prompt or tool content.
 
-Export is best effort from a bounded background queue (1000), like the webhook: it
-never holds up ingest.
-- **Counters** (`GET /v1/stats`): a full queue counts `siem_dropped`; sends count
-  `siem_otlp_sent` / `siem_otlp_failed` and `siem_syslog_sent` / `siem_syslog_failed`.
+Export is best effort, like the webhook. Each sink has its own bounded queue (1000)
+and thread, so export never holds up ingest, and a slow or down sink never holds up
+the other one.
+- **Counters** (`GET /v1/stats`): per sink, `siem_otlp_sent` / `_failed` / `_dropped`
+  and `siem_syslog_sent` / `_failed` / `_dropped`. `_dropped` counts alerts that
+  arrived while that sink's queue was full.
 - **Health:** a failed send makes `siem_otlp` or `siem_syslog` `degraded` in
   `/health` until the next success.
-- **Retries:** a failed send is not retried. A closed TCP or TLS stream is reopened
-  once before a send. The ledger stays the record of truth: page `GET /v1/alerts` to
+- **Retries:** a failed send is not retried. Before each send, a TCP or TLS stream the
+  receiver has closed is detected and reopened. A send on an open stream that fails
+  is tried once more on a new one.
+- **Backfill:** the ledger stays the record of truth. Page `GET /v1/alerts` to
   backfill a SIEM after an outage.
+- **Timestamps:** an export carries the alert record's time (when the node signed
+  it), not the time it was sent.
+- **Field safety:** `agent_id` and `trace_id` are the sender's own values. In syslog
+  structured data, their control characters are written as escapes, so a value cannot
+  start a new message. On UDP, an alert still too large without its detections has
+  its free-text ids cut to 256 characters (`truncated="detections,fields"`).
 
 ## Feeds
 

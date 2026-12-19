@@ -8,10 +8,11 @@ reads OTLP or syslog takes them from there; nothing here is specific to one prod
 
 Exported alerts are the ones the node already writes as signed ``alert`` records,
 and each carries that record's id, ``seq`` and ``hash``, so a SIEM entry can be
-checked against the node's ledger. Like the webhook, export is best effort from a
-bounded background queue: it never blocks ingest, and a full queue or a failed
-send is counted (``GET /v1/stats``) and shown in ``/healthz``, not retried forever.
-Content never leaves: alerts hold ids, signals and digests, never prompt or tool text.
+checked against the node's ledger. Like the webhook, export is best effort: each
+sink has its own bounded queue and thread, so it never blocks ingest and a slow or
+down sink never holds up the other. A full queue or a failed send is counted
+(``GET /v1/stats``) and shown in ``/health``, not retried. Content never leaves:
+alerts hold ids, signals and digests, never prompt or tool text.
 """
 
 from __future__ import annotations
@@ -20,15 +21,15 @@ import json
 import os
 import queue
 import re
-import select
 import socket
 import ssl
 import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Optional
-from urllib.parse import urlsplit
+from datetime import datetime
+from typing import Any, Callable, Optional
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -47,10 +48,17 @@ SYSLOG_DEFAULT_PORTS = {"udp": 514, "tcp": 601, "tls": 6514}
 #: Structured-data id. 32473 is the private enterprise number IANA reserves for
 #: examples (RFC 5612); a site with its own number can rewrite the id downstream.
 SD_ID = "agentxdr@32473"
-#: Largest UDP datagram sent; an alert over it goes without its detections list.
+#: Largest UDP datagram sent. An alert over it goes without its detections list and,
+#: if still over, with its free-text ids cut to ``UDP_FIELD_CHARS`` characters.
 UDP_MAX_BYTES = 8192
-_TRACE_HEX = re.compile(r"^[0-9a-f]{32}$")
-_HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+UDP_FIELD_CHARS = 256
+_TRACE_HEX = re.compile(r"[0-9a-f]{32}")
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+#: A header value: visible ASCII, inner spaces or tabs allowed, none at the ends.
+_HEADER_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?")
+#: Headers the exporter sets itself (OTLP/HTTP JSON needs its own content type).
+_RESERVED_HEADERS = {"content-type", "content-length", "host", "transfer-encoding", "connection"}
+_CONTROL = re.compile(r"[\x00-\x20\x7f]")
 
 
 class SiemConfigError(ValueError):
@@ -59,19 +67,23 @@ class SiemConfigError(ValueError):
 
 def parse_otlp_headers(value: Optional[str]) -> dict[str, str]:
     """``key=value,key2=value2`` (the ``OTEL_EXPORTER_OTLP_HEADERS`` form), values URL-decoded."""
-    from urllib.parse import unquote
-
     out: dict[str, str] = {}
     for item in (value or "").split(","):
         if not item.strip():
             continue
         key, sep, val = item.partition("=")
         key = key.strip()
-        if not sep or not _HEADER_NAME.match(key):
+        if not sep or not _HEADER_NAME.fullmatch(key):
             raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS must be key=value pairs separated by commas")
-        val = unquote(val.strip())
-        if any(c in val for c in "\r\n"):
-            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values cannot hold line breaks")
+        if key.lower() in _RESERVED_HEADERS or key.lower() in {k.lower() for k in out}:
+            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS names a header twice or one the exporter sets")
+        try:
+            val = unquote(val.strip(), errors="strict")
+        except UnicodeDecodeError as err:
+            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values must be ASCII") from err
+        if not _HEADER_VALUE.fullmatch(val):
+            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values must be visible ASCII "
+                                  "(no control characters or line breaks)")
         out[key] = val
     return out
 
@@ -79,9 +91,16 @@ def parse_otlp_headers(value: Optional[str]) -> dict[str, str]:
 def check_otlp_url(url: Optional[str]) -> Optional[str]:
     if not url:
         return None
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise SiemConfigError("AGENTXDR_SIEM_OTLP_URL must be an http(s) URL, e.g. http://collector:4318/v1/logs")
+    bad = SiemConfigError("AGENTXDR_SIEM_OTLP_URL must be an http(s) URL, e.g. http://collector:4318/v1/logs")
+    if _CONTROL.search(url):
+        raise bad
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as err:
+        raise bad from err
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0 or parts.username or parts.password:
+        raise bad
     return url
 
 
@@ -95,15 +114,18 @@ class SyslogTarget:
 def parse_syslog_url(url: Optional[str]) -> Optional[SyslogTarget]:
     if not url:
         return None
-    parts = urlsplit(url)
-    if parts.scheme not in SYSLOG_DEFAULT_PORTS or not parts.hostname or parts.path not in ("", "/") \
-            or parts.query or parts.fragment or parts.username or parts.password:
-        raise SiemConfigError("AGENTXDR_SIEM_SYSLOG_URL must be udp://, tcp:// or tls://host[:port]")
+    bad = SiemConfigError("AGENTXDR_SIEM_SYSLOG_URL must be udp://, tcp:// or tls://host[:port]")
+    if _CONTROL.search(url):
+        raise bad
     try:
-        port = parts.port or SYSLOG_DEFAULT_PORTS[parts.scheme]
+        parts = urlsplit(url)
+        port = parts.port
     except ValueError as err:
-        raise SiemConfigError("AGENTXDR_SIEM_SYSLOG_URL has a bad port") from err
-    return SyslogTarget(parts.scheme, parts.hostname, port)
+        raise bad from err
+    if parts.scheme not in SYSLOG_DEFAULT_PORTS or not parts.hostname or parts.path not in ("", "/") \
+            or parts.query or parts.fragment or parts.username or parts.password or port == 0:
+        raise bad
+    return SyslogTarget(parts.scheme, parts.hostname, port if port is not None else SYSLOG_DEFAULT_PORTS[parts.scheme])
 
 
 def parse_facility(value: Optional[str]) -> int:
@@ -113,6 +135,14 @@ def parse_facility(value: Optional[str]) -> int:
     return SYSLOG_FACILITIES[name]
 
 
+def tls_context(ca_file: Optional[str]) -> ssl.SSLContext:
+    """The context that verifies a ``tls://`` receiver (certificate and name), built once."""
+    try:
+        return ssl.create_default_context(cafile=ca_file)
+    except (OSError, ssl.SSLError, ValueError) as err:
+        raise SiemConfigError("AGENTXDR_SIEM_SYSLOG_CA_FILE is not a readable CA bundle") from err
+
+
 def _ascii_token(value: str, limit: int) -> str:
     """An RFC 5424 header field: printable US-ASCII without spaces, or the nil value."""
     out = "".join(c for c in value if 33 <= ord(c) <= 126)[:limit]
@@ -120,7 +150,18 @@ def _ascii_token(value: str, limit: int) -> str:
 
 
 def _sd_escape(value: Any) -> str:
-    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("]", "\\]")
+    """A PARAM-VALUE: control characters (a CR or LF would end the message for a
+    line-based receiver) written as JSON escapes, then '\\', '"' and ']' escaped."""
+    text = json.dumps(str(value), ensure_ascii=False)[1:-1]  # escapes controls, '"' and '\\'
+    return text.replace("]", "\\]")
+
+
+def _record_ns(ts: Any) -> int:
+    """The alert record's time (when the node signed it), in ns since the epoch."""
+    try:
+        return int(datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp() * 1_000_000) * 1000
+    except ValueError:
+        return time.time_ns()
 
 
 def _rfc3339(ts_ns: int) -> str:
@@ -134,7 +175,7 @@ def export_document(alert: dict[str, Any], record: dict[str, Any]) -> dict[str, 
             "ts": record["ts"], **alert}
 
 
-def otlp_body(doc: dict[str, Any], ts_ns: int, host: str) -> dict[str, Any]:
+def otlp_body(doc: dict[str, Any], host: str) -> dict[str, Any]:
     """One OTLP/HTTP JSON ``ExportLogsServiceRequest`` holding the alert as one log record."""
     def s(v: Any) -> dict[str, Any]:
         return {"stringValue": str(v)}
@@ -152,12 +193,13 @@ def otlp_body(doc: dict[str, Any], ts_ns: int, host: str) -> dict[str, Any]:
         {"key": "agentxdr.ledger.hash", "value": s(doc["ledger_hash"])},
     ]
     record: dict[str, Any] = {
-        "timeUnixNano": str(ts_ns), "observedTimeUnixNano": str(time.time_ns()),
+        "timeUnixNano": str(_record_ns(doc["ts"])), "observedTimeUnixNano": str(time.time_ns()),
         "severityNumber": OTLP_SEVERITY.get(doc["severity"], 9), "severityText": str(doc["severity"]).upper(),
         "body": s(json.dumps(doc, sort_keys=True, separators=(",", ":"))), "attributes": attrs,
     }
-    if _TRACE_HEX.match(str(doc["trace_id"])):
-        record["traceId"] = doc["trace_id"]
+    trace = str(doc["trace_id"])
+    if _TRACE_HEX.fullmatch(trace) and trace != "0" * 32:  # a valid W3C trace id only
+        record["traceId"] = trace
     return {"resourceLogs": [{
         "resource": {"attributes": [{"key": "service.name", "value": s("agentxdr")},
                                     {"key": "service.version", "value": s(__version__)},
@@ -166,34 +208,46 @@ def otlp_body(doc: dict[str, Any], ts_ns: int, host: str) -> dict[str, Any]:
     }]}
 
 
-def syslog_message(doc: dict[str, Any], ts_ns: int, host: str, facility: int,
-                   max_bytes: Optional[int] = None) -> bytes:
+def syslog_message(doc: dict[str, Any], host: str, facility: int, max_bytes: Optional[int] = None) -> bytes:
     """One RFC 5424 message: structured data with the alert's ids, and the alert as JSON.
-    With ``max_bytes``, an alert too large to fit drops its detections list (and says so)."""
+    With ``max_bytes`` (UDP), an alert too large to fit drops its detections list, then
+    cuts its free-text ids, and says what it dropped."""
     pri = facility * 8 + SYSLOG_SEVERITY.get(doc["severity"], 5)
-    header = (f"<{pri}>1 {_rfc3339(ts_ns)} {_ascii_token(host, 255)} agentxdr "
+    header = (f"<{pri}>1 {_rfc3339(_record_ns(doc['ts']))} {_ascii_token(host, 255)} agentxdr "
               f"{_ascii_token(str(os.getpid()), 128)} alert")
 
-    def build(body: dict[str, Any], truncated: bool) -> bytes:
-        params = {"alert_id": doc["alert_id"], "record_id": doc["record_id"], "trace_id": doc["trace_id"],
-                  "agent_id": doc["agent_id"], "severity": doc["severity"], "mode": doc["mode"],
-                  "signals": ",".join(doc["signals"]), "seq": doc["ledger_seq"], "hash": doc["ledger_hash"]}
+    def build(d: dict[str, Any], truncated: Optional[str]) -> bytes:
+        params = {"alert_id": d["alert_id"], "record_id": d["record_id"], "trace_id": d["trace_id"],
+                  "agent_id": d["agent_id"], "severity": d["severity"], "mode": d["mode"],
+                  "signals": ",".join(d["signals"]), "seq": d["ledger_seq"], "hash": d["ledger_hash"]}
         if truncated:
-            params["truncated"] = "detections"
+            params["truncated"] = truncated
         sd = "[" + SD_ID + "".join(f' {k}="{_sd_escape(v)}"' for k, v in params.items()) + "]"
-        msg = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        msg = json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return f"{header} {sd} ".encode("utf-8") + b"\xef\xbb\xbf" + msg.encode("utf-8")
 
-    out = build(doc, False)
-    if max_bytes is not None and len(out) > max_bytes:
-        out = build({k: v for k, v in doc.items() if k != "detections"}, True)
-    return out
+    out = build(doc, None)
+    if max_bytes is None or len(out) <= max_bytes:
+        return out
+    slim = {k: v for k, v in doc.items() if k != "detections"}
+    out = build(slim, "detections")
+    if len(out) <= max_bytes:
+        return out
+    cut = {k: (v[:UDP_FIELD_CHARS] if isinstance(v, str) and k not in ("ts", "ledger_hash") else v)
+           for k, v in slim.items()}
+    cut["signals"] = [str(x)[:64] for x in slim.get("signals", [])][:32]
+    out = build(cut, "detections,fields")
+    if len(out) <= max_bytes:
+        return out
+    # Ids full of characters that escape long: keep the node's own ids only.
+    return build({**cut, "trace_id": "-", "agent_id": "-", "record_id": str(cut["record_id"])[:64]},
+                 "detections,fields")
 
 
 class _SyslogSender:
-    def __init__(self, target: SyslogTarget, ca_file: Optional[str], timeout_s: float):
+    def __init__(self, target: SyslogTarget, ctx: Optional[ssl.SSLContext], timeout_s: float):
         self.target = target
-        self._ca_file = ca_file
+        self._ctx = ctx
         self._timeout = timeout_s
         self._sock: Optional[socket.socket] = None
 
@@ -207,35 +261,59 @@ class _SyslogSender:
     def _connect(self) -> socket.socket:
         t = self.target
         if t.transport == "udp":
-            info = socket.getaddrinfo(t.host, t.port, type=socket.SOCK_DGRAM)[0]
-            sock = socket.socket(info[0], socket.SOCK_DGRAM)
-            sock.settimeout(self._timeout)
-            sock.connect(info[4])
-            return sock
+            last: Optional[OSError] = None
+            for family, _type, proto, _name, addr in socket.getaddrinfo(t.host, t.port, type=socket.SOCK_DGRAM):
+                sock = socket.socket(family, socket.SOCK_DGRAM, proto)
+                try:
+                    sock.settimeout(self._timeout)
+                    sock.connect(addr)
+                    return sock
+                except OSError as err:
+                    sock.close()
+                    last = err
+            raise last or OSError("no address for the syslog receiver")
         sock = socket.create_connection((t.host, t.port), timeout=self._timeout)
         if t.transport == "tls":
-            ctx = ssl.create_default_context(cafile=self._ca_file)
-            sock = ctx.wrap_socket(sock, server_hostname=t.host)
+            assert self._ctx is not None
+            try:
+                sock = self._ctx.wrap_socket(sock, server_hostname=t.host)
+            except OSError:
+                sock.close()
+                raise
         return sock
 
     def _stale(self) -> bool:
-        """A syslog receiver never sends on the stream, so a readable stream means the far
-        end closed it (EOF, reset or TLS close). Writing to it would 'succeed' into the
-        local buffer and the message would be lost, so it is reopened first."""
-        if self._sock is None or self.target.transport == "udp":
+        """Whether the far end has closed the stream. A syslog receiver sends nothing
+        back, so a non-blocking read that returns EOF (or fails) means closed, and one
+        that would block means open. On TLS the read also takes in the receiver's
+        post-handshake messages (TLS 1.3 session tickets), which are not a close.
+        Writing to a closed stream would 'succeed' into the local buffer and lose the
+        message, so a closed stream is reopened first."""
+        sock = self._sock
+        if sock is None or self.target.transport == "udp":
             return False
         try:
-            readable, _, _ = select.select([self._sock], [], [], 0)
+            sock.setblocking(False)
+            try:
+                if isinstance(sock, ssl.SSLSocket):
+                    data = sock.recv(4096)
+                else:
+                    data = sock.recv(1, socket.MSG_PEEK)
+            finally:
+                sock.settimeout(self._timeout)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return False
         except (OSError, ValueError):
             return True
-        return bool(readable)
+        return data == b""
 
     def send(self, message: bytes) -> None:
         frame = message if self.target.transport == "udp" else str(len(message)).encode() + b" " + message
-        for attempt in (1, 2):  # a stream the far end closed is reopened once
+        if self._stale():
+            self.close()
+        reopened = self._sock is not None  # an open stream may still have died unseen: one more try
+        for attempt in (1, 2):
             try:
-                if self._stale():
-                    self.close()
                 if self._sock is None:
                     self._sock = self._connect()
                 if self.target.transport == "udp":
@@ -245,8 +323,61 @@ class _SyslogSender:
                 return
             except OSError:
                 self.close()
-                if attempt == 2 or self.target.transport == "udp":
+                if attempt == 2 or not reopened or self.target.transport == "udp":
                     raise
+
+
+class _Sink:
+    """One export destination with its own bounded queue and thread."""
+
+    def __init__(self, name: str, send: Callable[[dict[str, Any]], None], max_queue: int,
+                 count: Callable[[str], None]):
+        self.name = name
+        self.ok: Optional[bool] = None  # outcome of the last send (None: none yet)
+        self._send = send
+        self._count = count
+        self._q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=max_queue)
+        self._thread = threading.Thread(target=self._worker, name=f"agentxdr-siem-{name}", daemon=True)
+        self._thread.start()
+
+    def put(self, doc: dict[str, Any]) -> None:
+        try:
+            self._q.put_nowait(doc)
+        except queue.Full:
+            self._count(f"siem_{self.name}_dropped")
+
+    def _worker(self) -> None:
+        while True:
+            doc = self._q.get()
+            try:
+                if doc is None:
+                    return
+                try:
+                    self._send(doc)
+                    self._count(f"siem_{self.name}_sent")
+                    self.ok = True
+                except Exception:  # noqa: BLE001 - best effort; the reason is not kept (it may echo config)
+                    self._count(f"siem_{self.name}_failed")
+                    self.ok = False
+            finally:
+                self._q.task_done()
+
+    def join(self, timeout_s: float) -> None:
+        done = threading.Event()
+
+        def _join() -> None:
+            self._q.join()
+            done.set()
+
+        threading.Thread(target=_join, daemon=True).start()
+        done.wait(timeout_s)
+
+    def stop(self, timeout_s: float) -> None:
+        try:
+            self._q.put(None, timeout=timeout_s)
+        except queue.Full:
+            return
+        self._thread.join(timeout_s)
 
 
 class SiemExporter:
@@ -259,17 +390,18 @@ class SiemExporter:
         self.otlp_url = check_otlp_url(otlp_url)
         self.syslog = syslog
         self.counters: dict[str, int] = defaultdict(int)
-        #: Outcome of the last send per sink (None: none yet).
-        self.otlp_ok: Optional[bool] = None
-        self.syslog_ok: Optional[bool] = None
+        self._lock = threading.Lock()
         self._headers = {"Content-Type": "application/json", **(otlp_headers or {})}
         self._facility = syslog_facility
         self._host = hostname or socket.gethostname()
         self._client = client or (httpx.Client(timeout=timeout_s) if self.otlp_url else None)
-        self._syslog = _SyslogSender(syslog, syslog_ca_file, timeout_s) if syslog else None
-        self._q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max_queue)
-        if self.enabled:
-            threading.Thread(target=self._worker, name="agentxdr-siem", daemon=True).start()
+        ctx = tls_context(syslog_ca_file) if syslog and syslog.transport == "tls" else None
+        self._syslog = _SyslogSender(syslog, ctx, timeout_s) if syslog else None
+        self._sinks: dict[str, _Sink] = {}
+        if self.otlp_url:
+            self._sinks["otlp"] = _Sink("otlp", self._send_otlp, max_queue, self._count)
+        if self._syslog is not None:
+            self._sinks["syslog"] = _Sink("syslog", self._send_syslog, max_queue, self._count)
 
     @classmethod
     def from_config(cls, config: Any) -> "SiemExporter":
@@ -280,64 +412,65 @@ class SiemExporter:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.otlp_url or self.syslog)
+        return bool(self._sinks)
+
+    @property
+    def otlp_ok(self) -> Optional[bool]:
+        sink = self._sinks.get("otlp")
+        return sink.ok if sink else None
+
+    @property
+    def syslog_ok(self) -> Optional[bool]:
+        sink = self._sinks.get("syslog")
+        return sink.ok if sink else None
+
+    def _count(self, name: str) -> None:
+        with self._lock:
+            self.counters[name] += 1
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.counters)
 
     def emit(self, alert: dict[str, Any], record: dict[str, Any]) -> None:
-        """Queue one alert (``record``: its signed ledger record). A no-op when export is off."""
-        if not self.enabled:
+        """Queue one alert on each sink (``record``: its signed ledger record). A no-op when off."""
+        if not self._sinks:
             return
-        try:
-            self._q.put_nowait(export_document(alert, record))
-        except queue.Full:
-            self.counters["siem_dropped"] += 1
+        doc = export_document(alert, record)
+        for sink in self._sinks.values():
+            sink.put(doc)
 
-    def _worker(self) -> None:
-        while True:
-            doc = self._q.get()
-            ts_ns = time.time_ns()
-            try:
-                if self.otlp_url and self._client is not None:
-                    try:
-                        self._client.post(self.otlp_url, json=otlp_body(doc, ts_ns, self._host),
-                                          headers=self._headers).raise_for_status()
-                        self.counters["siem_otlp_sent"] += 1
-                        self.otlp_ok = True
-                    except Exception:  # noqa: BLE001 - best effort; the reason is not kept (it may echo headers)
-                        self.counters["siem_otlp_failed"] += 1
-                        self.otlp_ok = False
-                if self._syslog is not None:
-                    try:
-                        udp = self._syslog.target.transport == "udp"
-                        self._syslog.send(syslog_message(doc, ts_ns, self._host, self._facility,
-                                                         UDP_MAX_BYTES if udp else None))
-                        self.counters["siem_syslog_sent"] += 1
-                        self.syslog_ok = True
-                    except Exception:  # noqa: BLE001 - best effort
-                        self.counters["siem_syslog_failed"] += 1
-                        self.syslog_ok = False
-            finally:
-                self._q.task_done()
+    def _send_otlp(self, doc: dict[str, Any]) -> None:
+        assert self._client is not None and self.otlp_url is not None
+        self._client.post(self.otlp_url, json=otlp_body(doc, self._host), headers=self._headers).raise_for_status()
+
+    def _send_syslog(self, doc: dict[str, Any]) -> None:
+        assert self._syslog is not None
+        udp = self._syslog.target.transport == "udp"
+        self._syslog.send(syslog_message(doc, self._host, self._facility, UDP_MAX_BYTES if udp else None))
 
     def drain(self, timeout_s: float = 5.0) -> None:
         """Wait for queued exports (tests, shutdown)."""
-        done = threading.Event()
+        for sink in self._sinks.values():
+            sink.join(timeout_s)
 
-        def _join() -> None:
-            self._q.join()
-            done.set()
-
-        threading.Thread(target=_join, daemon=True).start()
-        done.wait(timeout_s)
+    def close(self, timeout_s: float = 5.0) -> None:
+        """Send what is queued (up to ``timeout_s`` per sink), then stop and close."""
+        for sink in self._sinks.values():
+            sink.stop(timeout_s)
+        if self._syslog is not None:
+            self._syslog.close()
+        if self._client is not None:
+            self._client.close()
 
     def health(self) -> list[dict[str, str]]:
         checks = []
-        for name, configured, ok, where in (
-                ("siem_otlp", bool(self.otlp_url), self.otlp_ok, "OTLP collector"),
-                ("siem_syslog", bool(self.syslog), self.syslog_ok, "syslog receiver")):
-            if not configured:
-                checks.append({"name": name, "status": "off", "detail": "not configured"})
-            elif ok is False:
-                checks.append({"name": name, "status": "degraded", "detail": f"last send to the {where} failed"})
+        for name, where in (("otlp", "OTLP collector"), ("syslog", "syslog receiver")):
+            sink = self._sinks.get(name)
+            if sink is None:
+                checks.append({"name": f"siem_{name}", "status": "off", "detail": "not configured"})
+            elif sink.ok is False:
+                checks.append({"name": f"siem_{name}", "status": "degraded", "detail": f"last send to the {where} failed"})
             else:
-                checks.append({"name": name, "status": "ok", "detail": "exporting"})
+                checks.append({"name": f"siem_{name}", "status": "ok", "detail": "exporting"})
         return checks

@@ -501,6 +501,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             yield
         finally:
             plane.feeds.stop()
+            plane.siem.close()
 
     app = FastAPI(title="AgentXDR", version=__version__, lifespan=lifespan)
     app.state.plane = plane
@@ -753,7 +754,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                 "judge": {"enabled": bool(plane.engine.judge and plane.engine.judge.enabled),
                           "model": plane.engine.judge.model if plane.engine.judge else None},
                 "alert_threshold": plane.alerter.threshold,
-                "counters": {**plane.engine.counters, **plane.alerter.counters, **plane.siem.counters},
+                "counters": {**plane.engine.counters, **plane.alerter.counters, **plane.siem.stats()},
                 "siem": {"otlp": bool(plane.siem.otlp_url),
                          "syslog": plane.siem.syslog.transport if plane.siem.syslog else None},
                 "feeds": plane.feeds.stats()}

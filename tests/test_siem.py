@@ -108,19 +108,25 @@ def read_frames(stream: bytes) -> list[bytes]:
 
 
 class StreamSink:
-    """TCP (or, with ``tls``, TLS) syslog receiver; records each connection's bytes."""
+    """TCP (or, with ``tls``, TLS) syslog receiver. Each connection's bytes are recorded
+    as they arrive; the connection stays open (as a real receiver's does) unless
+    ``close_after_first``, which hangs up after each complete message."""
 
     def __init__(self, tls_ctx: ssl.SSLContext | None = None, close_after_first=False):
-        self.connections: list[bytes] = []
+        self.connections: list[bytearray] = []
         outer = self
 
         class H(socketserver.BaseRequestHandler):
             def handle(self):
                 sock = self.request
                 if tls_ctx is not None:
-                    sock = tls_ctx.wrap_socket(sock, server_side=True)
-                buf = b""
-                sock.settimeout(2)
+                    try:
+                        sock = tls_ctx.wrap_socket(sock, server_side=True)
+                    except (OSError, ssl.SSLError):
+                        return
+                buf = bytearray()
+                outer.connections.append(buf)
+                sock.settimeout(20)
                 while True:
                     try:
                         chunk = sock.recv(65535)
@@ -129,9 +135,8 @@ class StreamSink:
                     if not chunk:
                         break
                     buf += chunk
-                    if close_after_first and read_frames_safe(buf):
+                    if close_after_first and complete_frames(bytes(buf)):
                         break
-                outer.connections.append(buf)
 
         self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         self.server.daemon_threads = True
@@ -139,18 +144,23 @@ class StreamSink:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def frames(self) -> list[bytes]:
-        return [f for c in self.connections for f in read_frames(c)]
+        return [f for c in list(self.connections) for f in complete_frames(bytes(c))]
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
 
 
-def read_frames_safe(buf: bytes) -> bool:
-    try:
-        return bool(read_frames(buf))
-    except AssertionError:
-        return False
+def complete_frames(buf: bytes) -> list[bytes]:
+    """The complete octet-counted frames at the start of a stream (a partial last one is left)."""
+    out = []
+    while True:
+        m = re.match(rb"^([1-9][0-9]*) ", buf)
+        if not m or len(buf) < m.end() + int(m.group(1)):
+            return out
+        n = int(m.group(1))
+        out.append(buf[m.end():m.end() + n])
+        buf = buf[m.end() + n:]
 
 
 RFC5424 = re.compile(rb"^<(\d{1,3})>1 (\S+) (\S+) agentxdr (\S+) alert (\[.*?[^\\]\]) \xef\xbb\xbf(.*)$", re.S)
@@ -271,22 +281,6 @@ def test_an_alert_reaches_the_collector_and_the_syslog_sink(tmp_path, collector,
     assert health["siem_otlp"]["status"] == "ok" and health["siem_syslog"]["status"] == "ok"
 
 
-@pytest.fixture(autouse=True)
-def _close_stream_connections(monkeypatch):
-    # TCP sinks only record a connection when it closes: make every exporter close its
-    # syslog stream after each send in these tests, so frames are visible at once.
-    from agentxdr import siem
-
-    real = siem._SyslogSender.send
-
-    def send_then_close(self, message):
-        real(self, message)
-        if self.target.transport != "udp":
-            self.close()
-
-    monkeypatch.setattr(siem._SyslogSender, "send", send_then_close)
-
-
 def test_with_export_off_nothing_is_sent(tmp_path, collector, udp, tcp):
     # The same stand-ins are listening; the node is not configured to export.
     app, client, ing, rd = node(tmp_path)
@@ -303,9 +297,8 @@ def test_with_export_off_nothing_is_sent(tmp_path, collector, udp, tcp):
     assert stats["siem"] == {"otlp": False, "syslog": None}
     health = {c["name"]: c["status"] for c in client.get("/health").json()["checks"]}
     assert health["siem_otlp"] == "off" and health["siem_syslog"] == "off"
-    # No exporter thread was started.
-    assert not [t for t in threading.enumerate() if t.name == "agentxdr-siem" and getattr(t, "_target", None)
-                and t._target.__self__ is plane.siem]
+    # No sink, so no exporter thread, client or socket.
+    assert plane.siem._sinks == {} and plane.siem._client is None and plane.siem._syslog is None
 
 
 def test_export_is_configured_from_the_environment(monkeypatch, tmp_path):
@@ -389,8 +382,8 @@ def test_a_full_queue_drops_and_counts(collector):
         exp.emit(alert, rec)
     gate.set()
     exp.drain()
-    assert exp.counters["siem_dropped"] >= 3
-    assert exp.counters["siem_otlp_sent"] + exp.counters["siem_dropped"] == 5
+    assert exp.counters["siem_otlp_dropped"] >= 3
+    assert exp.counters["siem_otlp_sent"] + exp.counters["siem_otlp_dropped"] == 5
 
 
 # -- message format -----------------------------------------------------------------
@@ -401,7 +394,7 @@ DOC = export_document({"record_id": "rec_s", "trace_id": "t", "agent_id": 'evil"
 
 
 def test_structured_data_is_escaped_and_the_header_is_one_token_per_field():
-    raw = syslog_message(DOC, time.time_ns(), "host with spaces\nand newline", 16)
+    raw = syslog_message(DOC, "host with spaces\nand newline", 16)
     msg = parse_syslog(raw)
     assert msg["host"] == "hostwithspacesandnewline"
     assert msg["params"]["agent_id"] == 'evil\\"\\] agent\\\\x'
@@ -411,12 +404,12 @@ def test_structured_data_is_escaped_and_the_header_is_one_token_per_field():
 
 def test_a_udp_message_too_large_drops_its_detections_and_says_so():
     big = {**DOC, "agent_id": "a", "detections": [{"signal": "x", "note": "n" * 200}] * 100}
-    small = syslog_message(big, time.time_ns(), "h", 16, UDP_MAX_BYTES)
+    small = syslog_message(big, "h", 16, UDP_MAX_BYTES)
     assert len(small) <= UDP_MAX_BYTES
     msg = parse_syslog(small)
     assert msg["params"]["truncated"] == "detections" and "detections" not in msg["body"]
     # Control: on a stream there is no limit, and nothing is dropped.
-    full = parse_syslog(syslog_message(big, time.time_ns(), "h", 16, None))
+    full = parse_syslog(syslog_message(big, "h", 16, None))
     assert "truncated" not in full["params"] and len(full["body"]["detections"]) == 100
 
 
@@ -461,11 +454,7 @@ def test_tls_receiver_gets_the_alert_and_an_untrusted_one_gets_nothing(tmp_path,
         sink.close()
 
 
-def test_a_tcp_stream_the_receiver_closed_is_reopened(monkeypatch):
-    from agentxdr import siem
-
-    # Undo the autouse close-after-send: this test needs the persistent stream.
-    monkeypatch.undo()
+def test_a_tcp_stream_the_receiver_closed_is_reopened():
     sink = StreamSink(close_after_first=True)  # the receiver hangs up after each message
     try:
         exp = SiemExporter(syslog=SyslogTarget("tcp", "127.0.0.1", sink.port))
@@ -481,7 +470,6 @@ def test_a_tcp_stream_the_receiver_closed_is_reopened(monkeypatch):
         assert exp.counters["siem_syslog_failed"] == 0
     finally:
         sink.close()
-        assert siem  # module imported for the monkeypatch target
 
 
 # -- the real process ----------------------------------------------------------------
@@ -525,3 +513,183 @@ def test_docs_list_every_setting():
     for name in ("AGENTXDR_SIEM_OTLP_URL", "AGENTXDR_SIEM_OTLP_HEADERS", "AGENTXDR_SIEM_SYSLOG_URL",
                  "AGENTXDR_SIEM_SYSLOG_FACILITY", "AGENTXDR_SIEM_SYSLOG_CA_FILE"):
         assert name in ops, name
+
+
+# -- independent review, round 1: regressions ------------------------------------------
+
+ALERT = {"record_id": "r", "trace_id": "t", "agent_id": "a", "mode": "shadow", "signals": ["x"],
+         "severity": "high", "detections": []}
+
+
+def _rec(i=1):
+    return {"record_id": f"rec_{i}", "seq": i, "hash": "sha256:00", "ts": "2026-12-10T00:00:00.123Z"}
+
+
+def test_a_caller_cannot_start_a_new_syslog_message():
+    # Reviewer's reproduction: CR/LF in agent_id or trace_id used to reach the wire raw.
+    forged = 'a\r\n<163>1 2026-12-10T00:00:00.000000Z forged agentxdr 1 alert [agentxdr@32473 alert_id="fake"] \ufeff{}'
+    doc = export_document({**ALERT, "trace_id": "t\r\ninj\x00", "agent_id": forged}, _rec())
+    for max_bytes in (None, UDP_MAX_BYTES):
+        raw = syslog_message(doc, "host", 16, max_bytes)
+        assert not any(c in raw for c in (b"\r", b"\n", b"\x00")), raw[:200]
+        msg = parse_syslog(raw)
+        assert msg["params"]["alert_id"] == "rec_1"
+        assert msg["body"]["agent_id"] == forged  # the JSON body still carries the exact value
+
+
+def test_one_slow_sink_never_costs_the_other_its_alerts(udp):
+    # Reviewer's reproduction: a timing-out collector used to fill a shared queue.
+    class Slow(httpx.BaseTransport):
+        def handle_request(self, request):
+            time.sleep(0.3)
+            raise httpx.ReadTimeout("timeout")
+
+    exp = SiemExporter(otlp_url="http://127.0.0.1:4318/v1/logs", syslog=SyslogTarget("udp", "127.0.0.1", udp.port),
+                       max_queue=5, client=httpx.Client(transport=Slow()))
+    for i in range(15):  # paced like ingest: the healthy sink keeps up, the slow one cannot
+        exp.emit(ALERT, _rec(i + 1))
+        time.sleep(0.03)
+    assert wait_for(lambda: len(udp.messages) == 15)
+    exp.drain(10)
+    c = exp.stats()
+    assert c["siem_syslog_sent"] == 15 and "siem_syslog_dropped" not in c
+    assert c["siem_otlp_dropped"] >= 1  # the slow one drops its own
+
+
+@pytest.mark.parametrize("trace,expected", [("a" * 32, "a" * 32), ("a" * 32 + "\n", None), ("0" * 32, None),
+                                            ("A" * 32, None), ("trc_x", None)])
+def test_trace_id_is_only_sent_when_it_is_a_valid_w3c_id(trace, expected):
+    from agentxdr.siem import otlp_body
+
+    log = otlp_body(export_document({**ALERT, "trace_id": trace}, _rec()), "h")["resourceLogs"][0]["scopeLogs"][0][
+        "logRecords"][0]
+    assert log.get("traceId") == expected
+    assert {a["key"]: a["value"]["stringValue"] for a in log["attributes"]
+            if "stringValue" in a["value"]}["agentxdr.trace_id"] == trace
+
+
+@pytest.mark.parametrize("field,value", [
+    ("siem_otlp_url", "http://127.0.0.1:99999/v1/logs"),
+    ("siem_otlp_url", "http://127.0.0.1:abc/v1/logs"),
+    ("siem_otlp_url", "http://127.0.0.1:0/v1/logs"),
+    ("siem_otlp_url", "http://127.0.0.1:4318/v1/logs\r\nX-Evil: 1"),
+    ("siem_otlp_url", "http://[::1/v1/logs"),
+    ("siem_otlp_url", "http://user:pw@collector/v1/logs"),
+    ("siem_otlp_headers", "k=a%00b"),
+    ("siem_otlp_headers", "k=a%0bb"),
+    ("siem_otlp_headers", "k=%20padded"),
+    ("siem_otlp_headers", "k=caf%C3%A9"),
+    ("siem_otlp_headers", "content-type=text/plain"),
+    ("siem_otlp_headers", "x-a=1,X-A=2"),
+    ("siem_syslog_url", "tcp://127.0.0.1:0"),
+    ("siem_syslog_url", "udp://[::1"),
+    ("siem_syslog_url", "tcp://127.0.0.1:514\n"),
+])
+def test_more_bad_settings_stop_the_node(tmp_path, field, value):
+    extra = {"siem_otlp_url": "http://127.0.0.1:4318/v1/logs"} if field == "siem_otlp_headers" else {}
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None, **{field: value}, **extra)
+    with pytest.raises(SiemConfigError):
+        build_app(cfg)
+
+
+def test_an_unreadable_ca_bundle_stops_the_node(tmp_path):
+    junk = tmp_path / "ca-bundle.txt"
+    junk.write_text("not a certificate")
+    for ca in (str(tmp_path / "missing.txt"), str(junk)):
+        cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None,
+                     siem_syslog_url="tls://127.0.0.1:6514", siem_syslog_ca_file=ca)
+        with pytest.raises(SiemConfigError):
+            build_app(cfg)
+
+
+def test_a_huge_id_still_fits_one_udp_datagram_and_is_delivered(udp):
+    big = {**ALERT, "agent_id": "A" * 5000, "trace_id": "\n" * 3000}
+    raw = syslog_message(export_document(big, _rec()), "h", 16, UDP_MAX_BYTES)
+    assert len(raw) <= UDP_MAX_BYTES
+    msg = parse_syslog(raw)
+    assert msg["params"]["truncated"] == "detections,fields"
+    assert msg["params"]["agent_id"] == "A" * 256 and msg["body"]["agent_id"] == "A" * 256
+    exp = SiemExporter(syslog=SyslogTarget("udp", "127.0.0.1", udp.port))
+    exp.emit(big, _rec())
+    exp.drain()
+    assert wait_for(lambda: len(udp.messages) == 1) and exp.stats()["siem_syslog_sent"] == 1
+
+
+def _tls_receiver(tmp_path):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    k = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=1))
+            .not_valid_after(now + dt.timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(k, hashes.SHA256()))
+    cert_file, key_file = tmp_path / "rx-cert.txt", tmp_path / "rx-k.txt"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)  # TLS 1.3 by default: sends session tickets
+    ctx.load_cert_chain(cert_file, key_file)
+    return ctx, cert_file
+
+
+@pytest.mark.parametrize("transport", ["tcp", "tls"])
+def test_a_healthy_stream_is_kept_for_many_alerts(tmp_path, transport):
+    # TLS 1.3 session tickets used to make every stream look closed (one connection per alert).
+    ctx, cert_file = _tls_receiver(tmp_path) if transport == "tls" else (None, None)
+    sink = StreamSink(tls_ctx=ctx)
+    try:
+        exp = SiemExporter(syslog=SyslogTarget(transport, "localhost" if ctx else "127.0.0.1", sink.port),
+                           syslog_ca_file=str(cert_file) if cert_file else None)
+        for i in range(5):
+            exp.emit(ALERT, _rec(i + 1))
+            exp.drain()
+            time.sleep(0.05)
+        assert wait_for(lambda: len(sink.frames()) == 5)
+        assert len(sink.connections) == 1 and exp.stats()["siem_syslog_sent"] == 5
+        exp.close()
+    finally:
+        sink.close()
+
+
+def test_a_down_receiver_is_tried_once_per_alert():
+    from agentxdr.siem import _SyslogSender
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    sender = _SyslogSender(SyslogTarget("tcp", "127.0.0.1", port), None, 1.0)
+    calls = []
+    real = sender._connect
+    sender._connect = lambda: (calls.append(1), real())[1]
+    with pytest.raises(OSError):
+        sender.send(b"x")
+    assert len(calls) == 1
+
+
+def test_exports_carry_the_alert_records_time():
+    from agentxdr.siem import otlp_body
+
+    doc = export_document(ALERT, _rec())
+    log = otlp_body(doc, "h")["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+    assert log["timeUnixNano"] == str(int(dt.datetime(2026, 12, 10, 0, 0, 0, 123000, dt.timezone.utc)
+                                          .timestamp() * 1_000_000) * 1000)
+    assert int(log["observedTimeUnixNano"]) > int(log["timeUnixNano"])
+    assert syslog_message(doc, "h", 16).split(b" ")[1] == b"2026-12-10T00:00:00.123000Z"
+
+
+def test_shutdown_sends_what_is_queued_and_closes(collector, tmp_path):
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None,
+                 siem_otlp_url=collector.url)
+    ing = add_token(cfg.tokens_path, "c", ["ingest"])
+    app = build_app(cfg)
+    with TestClient(app) as client:  # runs the lifespan
+        client.post("/v1/ingest/otel", json=_span("spn_1"), headers={"Authorization": f"Bearer {ing}"})
+    assert len(collector.posts) == 1
+    assert not app.state.plane.siem._sinks["otlp"]._thread.is_alive()

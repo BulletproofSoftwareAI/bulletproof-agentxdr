@@ -5,7 +5,8 @@ pass through unchanged on `attrs`. Identity, provenance and consequence are
 lifted from the suite's own extension attributes (`bulletproof.*`) when the
 emitter sets them, and default conservatively when it does not: a missing
 origin is ``unknown`` and a missing consequence stays unset (unlabeled), never
-``read_only``. An unknown origin or consequence value is refused.
+``read_only``. An unknown origin or consequence value is refused, as is a
+malformed ``bulletproof.memory_ids`` (the ids a memory step names).
 """
 
 from __future__ import annotations
@@ -32,6 +33,10 @@ BROKER_UNBOUND_DETAILS = (
 # caller's, so the step is filed under unverified:<instance>.
 BROKER_INSTANCE_OWNED_DETAIL = "agent_instance is bound to another identity"
 UNVERIFIED_PREFIX = "unverified:"
+# Bounds on `bulletproof.memory_ids` (the ids a memory step names). 1000 is also the
+# most ids one memory rollback takes.
+MAX_MEMORY_IDS = 1000
+MAX_MEMORY_ID_LEN = 128
 
 
 def broker_attributable(record: dict[str, Any]) -> bool:
@@ -87,6 +92,28 @@ def _consequence(value: Any) -> Consequence | None:
     return None if value is None else Consequence(value)
 
 
+def _memory_ids(value: Any) -> list[str] | None:
+    """``bulletproof.memory_ids``: the ids of the memories a memory step wrote or read.
+
+    One id as a string, or a list of 1 to MAX_MEMORY_IDS ids; each a printable string
+    of at most MAX_MEMORY_ID_LEN characters with no surrounding spaces. Duplicates are
+    kept once, in order. Anything else is refused (the caller's error), like an
+    unknown origin: a memory rollback retires exactly these ids, so a list that was
+    cut or cleaned up here would retire something other than what the step named.
+    """
+    if value is None:
+        return None
+    ids = [value] if isinstance(value, str) else value
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_MEMORY_IDS:
+        raise ValueError(f"bulletproof.memory_ids: one id or a list of 1 to {MAX_MEMORY_IDS} ids")
+    for i in ids:
+        if (not isinstance(i, str) or not 1 <= len(i) <= MAX_MEMORY_ID_LEN or not i.isprintable()
+                or i != i.strip()):
+            raise ValueError(f"bulletproof.memory_ids: each id is a printable string of 1 to "
+                             f"{MAX_MEMORY_ID_LEN} characters")
+    return list(dict.fromkeys(ids))
+
+
 def _extensions(attrs: dict[str, Any]) -> dict[str, Any]:
     """The suite's `bulletproof.*` detection fields; unknown values become None."""
     model = attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")
@@ -97,6 +124,7 @@ def _extensions(attrs: dict[str, Any]) -> dict[str, Any]:
         "sink_trust": _enum_or_none(SinkTrust, attrs.get("bulletproof.sink_trust")),
         "data_sensitivity": _enum_or_none(Sensitivity, attrs.get("bulletproof.data_sensitivity")),
         "fingerprint": fingerprint,
+        "memory_ids": _memory_ids(attrs.get("bulletproof.memory_ids")),
     }
 
 

@@ -14,6 +14,16 @@ AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
                     but its unfreeze needs a step-up AgentXDR cannot send, so release
                     fails; operator on 0.3.1 and older. Unset = alert-only; with it,
                     the broker URL and enforce mode, playbooks can freeze an agent
+AGENTXDR_MEMORY_URL    the memory governance bridge base url (its POST
+                    /memory/rollback, from bulletproof-memory) for the rollback
+                    playbook action (unset = rollback off)
+AGENTXDR_MEMORY_KEY    the bridge's x-api-key, an admin credential at the bridge.
+                    Unset = rollback off; with it, the memory URL and enforce
+                    mode, playbooks can retire the memory ids a poisoned write names
+AGENTXDR_MEMORY_ROLLBACK  experimental turns the memory rollback on (it is
+                    experimental); any other value or unset = off: the rollback
+                    action records not_acted and no retire, owed retry or undo
+                    reaches the bridge (existing records still replay)
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
@@ -133,6 +143,9 @@ class Config:
     router_token: str | None = None
     feed_interval_s: float = 5.0
     broker_contain_token: str | None = None
+    memory_url: str | None = None
+    memory_key: str | None = field(default=None, repr=False)  # an admin credential at the bridge
+    memory_rollback: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental only; off by default
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
     export_min_interval_s: float = 10.0
@@ -191,6 +204,9 @@ class Config:
             router_token=_env("ROUTER_TOKEN") or None,
             feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),
             broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
+            memory_url=_env("MEMORY_URL") or None,
+            memory_key=_env("MEMORY_KEY") or None,
+            memory_rollback=_env("MEMORY_ROLLBACK") == "experimental",
             console_idle_s=parse_idle_minutes(_env("CONSOLE_IDLE_MINUTES")),
             console_origins=parse_origins(_env("CONSOLE_ORIGINS")),
         )

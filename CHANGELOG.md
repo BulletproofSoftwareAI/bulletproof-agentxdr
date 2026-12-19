@@ -35,6 +35,37 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   unless `--unpinned` is passed. An empty ledger never passes, and bad input
   (including a malformed key or pin) exits 2.
 
+### Added (Phase 2: memory rollback, C2.4)
+
+- **Playbook action `rollback`** (playbooks version 3; actions in order of force are
+  now `alert`, `rollback`, `contain`). `alert-memory-poisoning` becomes
+  `rollback-memory-poisoning` (`[alert, rollback]`): a memory write sourced from tool
+  content retires, at the memory governance bridge, exactly the memory ids that write
+  names. The API is bulletproof-memory's rollback (OWASP Agent Memory Guard P2 item
+  15, `POST /memory/rollback`).
+- **Same fail stance as containment.** It acts only in enforce mode with
+  `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY` set; otherwise `not_acted` (`shadow`,
+  `no_memory_link`) with no call. Only an attributable `memory_write` read from a feed
+  the node pulls (the event-router log) that names ids acts (`skipped`: `not_a_write`,
+  `not_from_a_feed`, `unattributable_identity`, `no_memory_ids`,
+  `restored_by_operator`); never a time window or source. A step posted to
+  `/v1/ingest/*` alerts but never rolls back, since its ids are the caller's word.
+  Ids an operator restored are never retired again by the node.
+- **Idempotent retries.** Every retire carries `request_id: agentxdr:<step record
+  id>`. A network error, 5xx or `Partial` is owed and retried like an owed freeze
+  (back-off, bounded, enforce only, rebuilt from the ledger), finishing a part-way
+  rollback under the same `rollback_id`. A 4xx (`TooMany`, `ScanIncomplete`,
+  `RequestConflict`, invalid, refused key) is permanent. Records name the bridge's
+  error, never its text; a refused key shows a fixed message in health check
+  `memory_rollback`.
+- **Undo from the console.** `GET /v1/memory/rollbacks` lists this node's held
+  rollbacks and owed retires; `POST /v1/memory/rollbacks/{id}/undo` (operator, with
+  step-up) restores one and records `undone` or `already_undone`. The Responses view
+  shows them with an Undo button that uses the release step-up dialog.
+- **`bulletproof.memory_ids`** (OTel attribute, or `memory_ids` in an event-router
+  payload): the ids a memory step wrote, 1 to 1000 printable strings of up to 128
+  characters, kept on the step's record; a malformed list is refused at ingest.
+
 ### Added (Phase 3: A2A and delegation-graph detections, C3.1)
 
 - **Six delegation detections** (catalog version 2): `delegation_scope_escalation`

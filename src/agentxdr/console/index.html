@@ -12,7 +12,7 @@
 <body>
   <section class="signin" id="signin" hidden>
     <h1>AgentXDR console</h1>
-    <p>Sign in with an auditor (read), analyst (read, triage and cases) or operator (read, triage, cases and release) token. It is kept in this page's memory only: reloading the page signs you out.</p>
+    <p>Sign in with an auditor (read), analyst (read, triage and cases) or operator (read, triage, cases, release and rollback undo) token. It is kept in this page's memory only: reloading the page signs you out.</p>
     <form id="auth">
       <label for="token">Token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" required />
@@ -125,6 +125,10 @@
       <div class="panel">
         <div class="toolbar"><span class="label">Contained by this node now</span><span class="muted" id="responses-msg" role="status"></span></div>
         <div class="contained" id="contained"></div>
+      </div>
+      <div class="panel gap">
+        <div class="toolbar"><span class="label">Memory rollbacks held by this node</span><span class="muted" id="rollbacks-msg" role="status"></span></div>
+        <div class="contained" id="rollbacks"></div>
       </div>
       <div class="panel gap">
         <div class="toolbar"><span class="label">Responses</span></div>

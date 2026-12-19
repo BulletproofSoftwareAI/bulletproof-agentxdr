@@ -103,8 +103,9 @@ def test_bad_content_is_refused_at_load(tmp_path, mutate, message):
         Playbooks.load(CATALOG, path)
 
 
-def test_known_actions_are_alert_then_contain():
-    assert ACTIONS == ("alert", "contain")
+def test_known_actions_are_alert_rollback_then_contain():
+    # C2.4 added rollback, reversible, so before contain in order of force.
+    assert ACTIONS == ("alert", "rollback", "contain")
 
 
 # -- each playbook: a firing test and a non-firing control -----------------

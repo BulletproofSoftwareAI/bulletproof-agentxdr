@@ -26,7 +26,11 @@ What the ledger cannot reproduce, and how it is handled:
   first, the first one). The installed catalog and the earlier ones shipped with it
   (``detect/catalog.v<N>.yaml``) are available; ``catalog`` adds or replaces versions.
   A step recorded under a version no catalog is given for is ``catalog_differs``,
-  not compared.
+  not compared. Since such a step's version is inferred, it is also replayed (on a
+  copy of the state) under every other available version it could have run under:
+  any between the records on either side of it, assuming a node's catalog version
+  only rises. If any of them gives another result, the ledger cannot tell which was
+  in force, and the step is ``catalog_ambiguous`` (not a pass).
 - **Restarts.** In-memory state on the node (call rates, delegation state, the
   in-memory graph) starts empty after a restart, which the ledger does not record. A
   replay carries that state across, so a finding that a restart prevented shows as a
@@ -51,6 +55,7 @@ writes one per step that raised anything); one that does not is a problem.
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,7 +83,8 @@ class StepResult:
     recorded: list[str]
     replayed: list[str]
     recorded_only: list[str] = field(default_factory=list)
-    status: str = "reproduced"  # reproduced | mismatch | catalog_differs
+    status: str = "reproduced"  # reproduced | mismatch | catalog_differs | catalog_ambiguous
+    ambiguous_under: list[int] = field(default_factory=list)  # versions that would give another result
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -90,6 +96,7 @@ class ReplayReport:
     broken_seq: Optional[int] = None
     catalog_version: Optional[int] = None  # the default: for steps before any detections record
     catalog_versions: list[int] = field(default_factory=list)  # every version steps were replayed under
+    catalogs_given: list[int] = field(default_factory=list)  # versions the caller added or replaced
     steps_replayed: int = 0
     head: Optional[dict[str, Any]] = None  # the last record: {"seq", "hash"}
     pin_checked: bool = False  # a pin was given
@@ -109,7 +116,7 @@ class ReplayReport:
         return self.verified and not self.problems and all(s.status == "reproduced" for s in self.steps)
 
     def counts(self) -> dict[str, int]:
-        out = {"reproduced": 0, "mismatch": 0, "catalog_differs": 0}
+        out = {"reproduced": 0, "mismatch": 0, "catalog_differs": 0, "catalog_ambiguous": 0}
         for s in self.steps:
             out[s.status] += 1
         return out
@@ -117,6 +124,7 @@ class ReplayReport:
     def to_dict(self) -> dict[str, Any]:
         return {"verified": self.verified, "broken_seq": self.broken_seq, "reproduced": self.reproduced,
                 "catalog_version": self.catalog_version, "catalog_versions": self.catalog_versions,
+                "catalogs_given": self.catalogs_given, "pin_checked": self.pin_checked,
                 "anchored": self.anchored, "steps_replayed": self.steps_replayed,
                 "head": self.head, "head_pinned": self.head_pinned, "unanchored": self.unanchored,
                 "counts": self.counts(), "problems": self.problems, "steps": [s.to_dict() for s in self.steps]}
@@ -184,31 +192,63 @@ def parse_head(value: str) -> tuple[int, str]:
 
 
 def shipped_catalogs() -> dict[int, Catalog]:
-    """The installed catalog and the earlier versions shipped beside it."""
-    out = {c.version: c for c in (Catalog.load(p) for p in sorted(CATALOG_PATH.parent.glob("catalog.v*.yaml")))}
+    """The installed catalog and the earlier versions shipped beside it
+    (``catalog.v<N>.yaml``, whose ``version`` must be N)."""
+    out: dict[int, Catalog] = {}
+    for path in sorted(CATALOG_PATH.parent.glob("catalog.v*.yaml")):
+        c = Catalog.load(path)
+        if path.name != f"catalog.v{c.version}.yaml":
+            raise ValueError(f"{path.name} holds catalog version {c.version}")
+        out[c.version] = c
     installed = Catalog.load()
     out[installed.version] = installed
     return out
 
 
-def _catalogs(catalog: Union[Catalog, Iterable[Catalog], None]) -> tuple[dict[int, Catalog], int]:
-    """(catalogs by version, the default version). Given catalogs add to or replace the
-    shipped ones; a single one given is also the default."""
+def _catalogs(catalog: Union[Catalog, Iterable[Catalog], None]) -> tuple[dict[int, Catalog], int, list[int]]:
+    """(catalogs by version, the default version, the versions given). Given catalogs
+    add to or replace the shipped ones; the default is the newest available."""
     cats = shipped_catalogs()
-    default = Catalog.load().version
     given = [catalog] if isinstance(catalog, Catalog) else list(catalog or [])
     for c in given:
         cats[c.version] = c
-    if given:
-        default = given[0].version if isinstance(catalog, Catalog) else max(c.version for c in given)
-    return cats, default
+    return cats, max(cats), sorted(c.version for c in given)
+
+
+def _version(rec: dict[str, Any]) -> Optional[int]:
+    v = rec.get("catalog_version")
+    return v if type(v) is int else None
+
+
+def _candidates(rows: list[dict[str, Any]], recorded: dict[str, dict[str, Any]],
+                available: Iterable[int]) -> dict[str, list[int]]:
+    """For each step without a version of its own: every available version it could
+    have run under (between the versions of the records either side, or the oldest /
+    newest available past the first / last record)."""
+    avail = sorted(available)
+    steps = [r["record_id"] for r in rows if r["kind"] == "agent_event"]
+    known = [_version(recorded.get(rid) or {}) for rid in steps]
+    before: list[Optional[int]] = []
+    last: Optional[int] = None
+    for v in known:
+        before.append(last)
+        last = v if v is not None else last
+    out: dict[str, list[int]] = {}
+    nxt: Optional[int] = None
+    for i in range(len(steps) - 1, -1, -1):
+        if known[i] is not None:
+            nxt = known[i]
+            continue
+        lo = before[i] if before[i] is not None else avail[0]
+        hi = nxt if nxt is not None else avail[-1]
+        lo, hi = min(lo, hi), max(lo, hi)
+        out[steps[i]] = [v for v in avail if lo <= v <= hi]
+    return out
 
 
 def _step_versions(rows: list[dict[str, Any]], recorded: dict[str, dict[str, Any]], default: int) -> dict[str, int]:
     """The catalog version each step is replayed under (see the module docstring)."""
-    def version(rec: dict[str, Any]) -> Optional[int]:
-        v = rec.get("catalog_version")
-        return v if type(v) is int else None
+    version = _version
 
     first = next((v for r in rows if r["kind"] == "agent_event" and r["record_id"] in recorded
                   for v in [version(recorded[r["record_id"]])] if v is not None), default)
@@ -235,9 +275,9 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
     if broken is not None:
         return ReplayReport(verified=False, broken_seq=broken,
                             problems=[f"the ledger does not verify (first broken record: seq {broken}); not replayed"])
-    cats, default = _catalogs(catalog)
+    cats, default, given = _catalogs(catalog)
     engine = Engine(catalog=cats[default], graph=InMemoryGraph())
-    report = ReplayReport(verified=True, catalog_version=default)
+    report = ReplayReport(verified=True, catalog_version=default, catalogs_given=given)
     if not rows:
         report.problems.append("the ledger is empty")
         return report
@@ -265,6 +305,8 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
             else:
                 recorded[ref] = p
     versions = _step_versions(rows, recorded, default)
+    candidates = _candidates(rows, recorded, cats)
+    shared = {id(c): c for c in cats.values()}  # never copied with the engine
     used: set[int] = set()
     seen_traces: set[str] = set()
     for r in rows:
@@ -278,7 +320,15 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         # Under the step's own catalog version when there is one (else the default, and
         # the step is reported catalog_differs below).
         engine.catalog = cats.get(versions[r["record_id"]], cats[default])
-        used.add(engine.catalog.version)
+        if versions[r["record_id"]] in cats:
+            used.add(engine.catalog.version)
+        others = []
+        for v in candidates.get(r["record_id"], ()):
+            if v != engine.catalog.version:
+                twin = copy.deepcopy(engine, dict(shared))  # this step only, from the same state
+                twin.catalog = cats[v]
+                twin.graph.add_event(event)
+                others.append((v, {d.signal: d.severity for d in twin.evaluate(event, event).detections}))
         engine.graph.add_event(event)
         evaluation = engine.evaluate(event, event)  # the stored event is all the ledger has
         report.steps_replayed += 1
@@ -292,6 +342,10 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         step = _compare(r, event, rec, rec_dets, evaluation.detections, engine.catalog.version)
         if versions[r["record_id"]] not in cats:
             step.status = "catalog_differs"  # no catalog for the version this step ran under
+        mine = {d.signal: d.severity for d in evaluation.detections}
+        step.ambiguous_under = [v for v, theirs in others if theirs != mine]
+        if step.ambiguous_under and step.status == "reproduced":
+            step.status = "catalog_ambiguous"  # the ledger cannot say which version ran it
         if wanted is not None and event.trace_id not in wanted:
             if step.status != "reproduced":
                 # Outside the report, but it shapes later findings (flags, rates, edges).
@@ -328,7 +382,7 @@ def _compare(r: dict[str, Any], event: AgentEvent, rec: dict[str, Any], rec_dets
     step = StepResult(seq=r["seq"], record_id=r["record_id"], trace_id=event.trace_id,
                       agent_id=event.identity.agent_id, recorded=sorted({d["signal"] for d in rec_dets}),
                       replayed=sorted(replayed))
-    if rec_dets and rec.get("catalog_version") != catalog_version:
+    if rec_dets and _version(rec) != catalog_version:
         step.status = "catalog_differs"
         return step
     comparable = {d["signal"]: d for d in rec_dets if _comparable(d)}

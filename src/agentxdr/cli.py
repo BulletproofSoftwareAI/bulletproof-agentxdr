@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import sys
@@ -144,6 +145,7 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
     try:
         rows = load_ledger_rows(path)
         cat = [Catalog.load(c) for c in catalog or []]
+        given = [(c, hashlib.sha256(Path(c).read_bytes()).hexdigest()) for c in catalog or []]
         if len({c.version for c in cat}) != len(cat):
             raise ValueError("two --catalog files with one version")
     except (OSError, ValueError, RecursionError, CatalogError, sqlite3.Error) as err:
@@ -163,7 +165,9 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
         under = ", ".join(f"v{v}" for v in report.catalog_versions) or f"v{report.catalog_version}"
         print(f"ledger verified; replayed {report.steps_replayed} steps under catalog {under}; "
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
-              f"{c['catalog_differs']} under another catalog")
+              f"{c['catalog_differs']} under another catalog, {c['catalog_ambiguous']} ambiguous between catalogs")
+        for (path_, digest), cv in zip(given, cat):
+            print(f"  catalog given: {path_} (v{cv.version}, sha256:{digest})")
         if report.head:
             if report.head_pinned and not report.unanchored:
                 pin = "pinned"
@@ -179,7 +183,8 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             print(f"  head: {report.head['seq']}:{report.head['hash']} ({pin})")
         for st in report.steps:
             if st.status != "reproduced":
-                print(f"  seq {st.seq} {st.status}: recorded {st.recorded} replayed {st.replayed}")
+                extra = f"; another result under catalog {st.ambiguous_under}" if st.ambiguous_under else ""
+                print(f"  seq {st.seq} {st.status}: recorded {st.recorded} replayed {st.replayed}{extra}")
             elif st.recorded_only:
                 print(f"  seq {st.seq} reproduced; plaintext-only, not re-derived: {st.recorded_only}")
         for problem in report.problems:

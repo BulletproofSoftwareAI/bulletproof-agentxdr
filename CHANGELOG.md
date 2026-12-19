@@ -17,7 +17,10 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   reported as `recorded_only`, and their flagging effect is replayed. Each step is
   replayed under the catalog version it was recorded under, so a ledger that spans an
   upgrade replays. Catalog v1 ships as `detect/catalog.v1.yaml`, and `--catalog`
-  (repeatable) adds or replaces a version. Severity is compared as well as
+  (repeatable) adds or replaces a version. A step whose version the ledger cannot tell
+  (it raised nothing near an upgrade) is replayed under each version it could have
+  run under. If those disagree, it is `catalog_ambiguous`, not a pass. Severity is
+  compared as well as
   the signal. A `detections` record for no step, or a second one for a step, is a
   problem, as is a step outside `--trace` that does not reproduce.
 - **`--expect-head SEQ:HASH`** fails a ledger cut short before a pinned record, which

@@ -89,7 +89,7 @@ def test_replay_reproduces_every_recorded_detection(recorded):
     cfg, public, _ = recorded
     report = replay_ledger(cfg.ledger_path, public)
     assert report.verified and report.reproduced, report.to_dict()
-    assert report.counts() == {"reproduced": 13, "mismatch": 0, "catalog_differs": 0}
+    assert report.counts() == {"reproduced": 13, "mismatch": 0, "catalog_differs": 0, "catalog_ambiguous": 0}
     t = by_trace(report)
     attack = [s.replayed for s in t["trc_attack"]]
     assert attack[0] == ["indirect_injection"] and attack[1] == ["exfiltration"]
@@ -144,6 +144,7 @@ def test_a_step_recorded_under_a_version_no_catalog_is_given_for_is_not_compared
     public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
     report = replay_ledger(cfg.ledger_path, public)
     assert not report.reproduced and {s.status for s in report.steps} == {"catalog_differs"}
+    assert report.catalog_versions == []  # nothing was replayed under its own version
     # Given that catalog, every step is compared, and reproduces.
     assert replay_ledger(cfg.ledger_path, public, catalog=Catalog.load(future)).reproduced
 
@@ -613,6 +614,8 @@ def test_a_ledger_that_spans_a_catalog_upgrade_replays_each_step_under_its_own_v
     # A loop of delegations: v2 raises delegation_cycle on it; v1 has no such rule.
     plane.ingest(ev(trace="t1", agent="b", delegated_by="a"))
     plane.ingest(ev(trace="t1", agent="a", delegated_by="b"))
+    # A v1 record after the loop too, so the ledger shows the loop ran under v1.
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload2", content="g"))
     plane.engine.catalog = Catalog.load()  # after the upgrade
     plane.ingest(ev(trace="t2", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
     plane.ingest(ev(trace="t2", agent="d", delegated_by="c"))
@@ -625,7 +628,7 @@ def test_a_ledger_that_spans_a_catalog_upgrade_replays_each_step_under_its_own_v
     report = replay_ledger(copy, public)
     assert report.reproduced and report.catalog_versions == [1, 2], report.to_dict()
     t = by_trace(report)
-    assert [s.replayed for s in t["t1"]] == [["exfiltration"], [], []]  # v1: no delegation rules
+    assert [s.replayed for s in t["t1"]] == [["exfiltration"], [], [], ["exfiltration"]]  # v1: no delegation rules
     assert [s.replayed for s in t["t2"]] == [["exfiltration"], [], ["delegation_cycle"]]
     assert cli_main(["replay", "--ledger", str(copy), "--public-key", public,
                      "--expect-head", resp.headers["x-agentxdr-ledger-head"]]) == 0
@@ -713,3 +716,72 @@ def test_steps_before_the_first_detections_record_take_its_version(tmp_path):
     public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
     report = replay_ledger(cfg.ledger_path, public)
     assert report.reproduced and report.catalog_versions == [1], report.to_dict()
+
+
+def test_a_step_whose_catalog_version_the_ledger_cannot_tell_is_not_a_pass(tmp_path, capsys):
+    # Round 5's reproduction: steps between a v1 record and a v2 record that raised
+    # nothing. Under v2 the loop is a cycle; under v1 it is nothing. Either history fits.
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    rd = add_token(cfg.tokens_path, "x", ["auditor"])
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    plane.ingest(ev(trace="t2", agent="b", delegated_by="a"))
+    plane.ingest(ev(trace="t2", agent="a", delegated_by="b"))
+    plane.engine.catalog = Catalog.load()
+    plane.ingest(ev(trace="t3", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    client = TestClient(app)
+    resp = client.get("/v1/ledger/export", headers={"Authorization": f"Bearer {rd}"})
+    copy = tmp_path / "copy.jsonl"
+    copy.write_text(resp.text)
+    public = client.get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(copy, public)
+    assert not report.reproduced
+    [amb] = [s for s in report.steps if s.status == "catalog_ambiguous"]
+    assert amb.trace_id == "t2" and amb.replayed == [] and amb.ambiguous_under == [2]
+    assert cli_main(["replay", "--ledger", str(copy), "--public-key", public,
+                     "--expect-head", resp.headers["x-agentxdr-ledger-head"]]) == 1
+    assert "catalog_ambiguous" in capsys.readouterr().out
+    # The step before it (same versions either side) is not ambiguous.
+    assert [s.status for s in by_trace(report)["t2"]] == ["reproduced", "catalog_ambiguous"]
+
+
+def test_given_catalogs_are_named_and_the_default_stays_the_newest(recorded, tmp_path, capsys):
+    import hashlib
+
+    from agentxdr.replay import _catalogs
+
+    _cfg, public, export = recorded
+    v1 = tmp_path / "my_v1.yaml"
+    v1.write_text(CATALOG_PATH.with_name("catalog.v1.yaml").read_text())
+    cats, default, given = _catalogs([Catalog.load(v1)])
+    assert default == Catalog.load().version and given == [1]  # replacing v1 does not make it the default
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--unpinned",
+                     "--catalog", str(v1)]) == 0
+    digest = hashlib.sha256(v1.read_bytes()).hexdigest()
+    assert f"catalog given: {v1} (v1, sha256:{digest})" in capsys.readouterr().out
+
+
+def test_a_mislabelled_shipped_catalog_is_refused(tmp_path, monkeypatch):
+    from agentxdr import replay as replay_mod
+
+    (tmp_path / "catalog.yaml").write_text(CATALOG_PATH.read_text())
+    (tmp_path / "catalog.v1.yaml").write_text(CATALOG_PATH.read_text())  # says v2 inside
+    monkeypatch.setattr(replay_mod, "CATALOG_PATH", tmp_path / "catalog.yaml")
+    with pytest.raises(ValueError, match="holds catalog version"):
+        replay_mod.shipped_catalogs()
+
+
+def test_steps_after_the_last_record_are_checked_against_newer_catalogs(tmp_path):
+    # The node may have been upgraded after its last detections record.
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    plane.ingest(ev(trace="t2", agent="b", delegated_by="a"))
+    plane.ingest(ev(trace="t2", agent="a", delegated_by="b"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    assert [s.status for s in by_trace(report)["t2"]] == ["reproduced", "catalog_ambiguous"]

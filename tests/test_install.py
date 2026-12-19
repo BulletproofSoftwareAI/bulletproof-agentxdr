@@ -32,6 +32,18 @@ def test_compose_publishes_on_loopback_only_and_drops_privileges():
     assert "read_only: true" in compose and "cap_drop: [ALL]" in compose and "no-new-privileges:true" in compose
 
 
+def test_compose_passes_the_memory_link_settings_into_the_service():
+    # Compose reads .env for interpolation only: a setting reaches the service only when
+    # its environment names it (docs/OPERATIONS.md tells operators to set these in .env).
+    import yaml
+    script = (ROOT / "install.sh").read_text()
+    embedded = script.split("cat > compose.yaml <<'COMPOSE'\n", 1)[1].split("\nCOMPOSE\n", 1)[0]
+    for text in ((ROOT / "compose.yaml").read_text(), embedded):
+        env = yaml.safe_load(text)["services"]["agentxdr"]["environment"]
+        for var in ("AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY"):
+            assert env[var] == f"${{{var}:-}}"
+
+
 def test_image_base_is_pinned_by_digest_and_runs_unprivileged():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert re.search(r"^FROM \S+@sha256:[0-9a-f]{64}$", dockerfile, re.M)

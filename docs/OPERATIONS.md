@@ -780,8 +780,18 @@ trusted as far as that feed is.
 out of any later rollback by this node (`restored_by_operator` counts them on the
 step; when none is left the step records `skipped` / `restored_by_operator`). A
 re-sent or repeated write is a new record, so a new request_id, and would
-otherwise hide them again. The set is rebuilt from the signed undo records at
-start.
+otherwise hide them again. This covers retires already owed when the undo came
+(a retry sends only the ids not restored, and an owed retire with none left is
+dropped and recorded `skipped`). The bridge may already have bound the owed
+request_id to the wider id set, so a narrowed retry never reuses it: the rest
+goes under `agentxdr:<step record id>~<digest of the ids>`, and the record names
+the request_id it `replaces`. It also covers an undo answered `already_undone`,
+including one whose earlier answer was lost (the ids that rollback held count as
+restored). The step's `target.ids` is the id set sent to the bridge, so a retry
+after a restart sends the same request. Ids are compared in the bridge's spelling
+(lower-case UUIDs, integers without leading zeros). The check, the retire and its
+record are one step under the memory lock, so an undo lands wholly before or
+after them. The set is rebuilt from the signed records at start.
 With those met, `rollback` acts only when all three hold: `AGENTXDR_MODE=enforce`,
 `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY`. Otherwise it records `not_acted` with
 `why` (`shadow`, `no_memory_link`) and makes no call, so a node with no memory
@@ -796,7 +806,7 @@ predicate, so every retry of one incident continues the same rollback.
 | --- | --- | --- |
 | `rolled_back` | the bridge retired the ids | `rollback_id`, `retired`, `copies`, `still_superseded`, `audit_recorded`; `replayed` on a retry; `incomplete` (owed once more, same request_id) when the bridge found copies still live |
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
-| `failed`, `pending: true` | a network error, a timeout, a 5xx, or `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`) | owed, retried with the same request_id |
+| `failed`, `pending: true` | a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
 | `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), or a refused key (`http_401`, with `refused`) | permanent; the bridge retired nothing |
 
 The record names the bridge's error (`error`: one of its error names, or

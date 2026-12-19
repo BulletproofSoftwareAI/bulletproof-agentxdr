@@ -1015,12 +1015,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def memory_rollbacks(_c: TokenEntry = reader) -> dict[str, Any]:
         """Memory rollbacks this node made and has not undone (what undo can restore here), and
         retires still owed after a bridge failure; rebuilt from the ledger at start (C2.4)."""
-        m = plane.responses.memory
-        return {"memory_link": m.configured,
-                "held": [{"rollback_id": rid, **info} for rid, info in m.rolled_back.items()],
+        held, owed = plane.responses.memory_snapshot()
+        return {"memory_link": plane.responses.memory.configured,
+                "held": [{"rollback_id": rid, **info} for rid, info in held.items()],
                 "owed": [{"request_id": req, "playbook": o["playbook"], "record_id": o["record_id"],
                           "id_count": len(o["ids"]), "rollback_id": o.get("rollback_id")}
-                         for req, o in m.pending.items()]}
+                         for req, o in owed.items()]}
 
     @app.post("/v1/memory/rollbacks/{rollback_id}/undo")
     def undo_rollback(rollback_id: str, body: dict, caller: TokenEntry = operator) -> dict[str, Any]:

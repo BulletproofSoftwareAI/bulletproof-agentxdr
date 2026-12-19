@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import socket
+import threading
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -988,3 +989,288 @@ def test_ids_an_operator_restored_are_not_retired_again(tmp_path, monkeypatch):
     assert c2.app.state.plane.responses.memory.restored == set(IDS[:2])
     feed(c2, _write(IDS[:2], span="spn_w3"))
     assert node_rb(c2, t2)[-1]["why"] == ["restored_by_operator"] and len(fake.retires()) == 2
+
+
+# -- round 2 of review: owed retries, spellings, and undos done elsewhere -------------
+
+
+def test_a_retire_owed_before_an_undo_does_not_hide_the_restored_ids():
+    # MAJOR-1: the re-sent write was owed (bridge blip) when the operator undid the first
+    # rollback; its retry must not hide the restored ids again, nor after a restart.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    rid = rb(poison(r, record_id="rec_a"))["rollback_id"]
+    fake.down = True
+    assert rb(poison(r, record_id="rec_b"))["pending"] is True
+    fake.down = False
+    assert r.undo(rid, actor="oncall", reason="restore it")["restored"] == IDS[:2]
+    sent = len(fake.retires())
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    step = retry["steps"][0]
+    assert step["outcome"] == "skipped" and step["why"] == ["restored_by_operator"] and step["pending"] is False
+    assert step["restored_by_operator"] == 2 and step["target"] == {"ids": []}
+    assert len(fake.retires()) == sent and r.memory.pending == {}
+    assert all(fake.memories[i] is None for i in IDS[:2])
+    fresh, _, _ = mrunner(fake, clock)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.pending == {} and fresh.memory.restored == set(IDS[:2])
+
+
+def test_an_owed_retire_unsent_in_the_back_off_window_skips_restored_ids_too():
+    fake = FakeBridge()
+    clock = Clock()
+    r, _, _ = mrunner(fake, clock)
+    rid = rb(poison(r, record_id="rec_a"))["rollback_id"]
+    fake.down = True
+    poison(r, record_id="rec_x", ids=IDS[4:5])  # an unrelated failure backs the link off
+    fake.down = False
+    assert rb(poison(r, record_id="rec_b"))["error"] == "memory_backoff"
+    r.undo(rid, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    steps = [o["steps"][0] for o in r.retry_pending("enforce")]
+    assert {s["request_id"]: s["outcome"] for s in steps} == {"agentxdr:rec_x": "rolled_back",
+                                                               "agentxdr:rec_b": "skipped"}
+    assert all(fake.memories[i] is None for i in IDS[:2]) and fake.memories[IDS[4]] is not None
+
+
+def test_a_narrowed_retry_goes_under_a_request_id_of_its_own():
+    # P1-2: the bridge bound rec_b's request_id to the wider predicate (a part-way retire).
+    # Re-sent as it was, it would hide the restored id again; narrowed under the same
+    # request_id it would be refused (RequestConflict). The rest goes under a new one.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    first = rb(poison(r, record_id="rec_a", ids=IDS[:1]))["rollback_id"]
+    fake.fail_after = 0
+    part = rb(poison(r, record_id="rec_b", ids=[IDS[0], IDS[2], IDS[3]]))
+    assert part["error"] == "Partial" and part["pending"] is True and fake.held(part["rollback_id"]) == []
+    fake.fail_after = None
+    r.undo(first, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    retry = r.retry_pending("enforce")[0]["steps"][0]
+    assert retry["target"] == {"ids": [IDS[2], IDS[3]]} and retry["restored_by_operator"] == 1
+    assert retry["outcome"] == "rolled_back" and retry["replaces"] == "agentxdr:rec_b"
+    assert retry["request_id"].startswith("agentxdr:rec_b~") and retry["request_id"] != "agentxdr:rec_b"
+    assert [b["request_id"] for b in fake.retires()].count("agentxdr:rec_b") == 1  # never re-sent
+    assert fake.retires()[-1]["predicate"] == {"ids": [IDS[2], IDS[3]]}
+    assert fake.memories[IDS[0]] is None and fake.held(retry["rollback_id"]) == [IDS[2], IDS[3]]
+    assert r.memory.pending == {}
+    fresh, _, _ = mrunner(fake, clock)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.pending == {}  # the order it replaced is not rebuilt after a restart
+    from agentxdr.respond.playbooks import reissued_request_id
+    assert reissued_request_id("agentxdr:rec_b", [IDS[3], IDS[2]]) == retry["request_id"]
+    assert len(reissued_request_id("x" * 200, IDS)) <= 200
+
+
+def test_restored_ids_are_compared_in_the_bridges_spelling():
+    from agentxdr.respond.memory import canonical_id
+
+    assert canonical_id("AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEE1") == "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
+    assert canonical_id("042") == "42" and canonical_id("0") == "0"
+    r, _, _ = mrunner(FakeBridge())
+    r.memory.remember_restored(["aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1", "42"])
+    step = rb(poison(r, ids=["AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEE1", "042"]))
+    assert step["outcome"] == "skipped" and step["why"] == ["restored_by_operator"]
+    # P1-4 end to end: the bridge lower-cases what it retires and restores; the same
+    # write re-sent in upper case must not retire the restored memory again.
+    lower = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
+    fake = FakeBridge(ids=[lower])
+    r, records, _ = mrunner(fake)
+    rid = rb(poison(r, record_id="rec_a", ids=[lower.upper()]))["rollback_id"]
+    assert r.undo(rid, actor="oncall", reason="restore it")["restored"] == [lower]
+    again = rb(poison(r, record_id="rec_b", ids=[lower.upper()]))
+    assert again["why"] == ["restored_by_operator"] and fake.memories[lower] is None and len(fake.retires()) == 1
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert rb(poison(fresh, record_id="rec_c", ids=[lower.upper()]))["why"] == ["restored_by_operator"]
+
+
+def test_an_undo_already_done_elsewhere_still_keeps_those_ids_restored():
+    # MINOR-2: undone at the bridge directly, then Undo here answers already_undone.
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    rid = rb(poison(r, record_id="rec_a"))["rollback_id"]
+    r.memory.client.undo(rid, actor="someone-at-the-bridge")
+    assert r.undo(rid, actor="oncall", reason="restore it")["outcome"] == "already_undone"
+    again = rb(poison(r, record_id="rec_b"))
+    assert again["outcome"] == "skipped" and again["why"] == ["restored_by_operator"]
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.restored == set(IDS[:2]) and fresh.memory.held_ids == {}
+
+
+# -- round 2 of review (Codex): predicates, ordering, lost answers, malformed answers --
+
+
+def test_a_retire_owed_across_a_restart_sends_the_predicate_it_first_sent():
+    # P1-1: the record names the ids sent, not the ids the write named, so the retry
+    # after a restart is the same request (a replay at the bridge, never a RequestConflict).
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    first = rb(poison(r, record_id="rec_a", ids=IDS[:1]))["rollback_id"]
+    r.undo(first, actor="oncall", reason="restore it")
+    fake.fail_after = 0  # bound at the bridge, nothing retired yet
+    part = rb(poison(r, record_id="rec_b", ids=[IDS[0], IDS[2]]))
+    assert part["target"] == {"ids": [IDS[2]]} and part["restored_by_operator"] == 1 and part["pending"] is True
+    assert fake.retires()[-1]["predicate"] == {"ids": [IDS[2]]}
+    fake.fail_after = None
+    fresh, _, _ = mrunner(fake, clock)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.pending["agentxdr:rec_b"]["ids"] == [IDS[2]]
+    [retry] = fresh.retry_pending("enforce")
+    s = retry["steps"][0]
+    assert s["request_id"] == "agentxdr:rec_b" and s["outcome"] == "rolled_back" and s["replayed"] is True
+    assert fake.retires()[-1]["predicate"] == {"ids": [IDS[2]]} and fake.memories[IDS[0]] is None
+
+
+def _undo_thread(r, rid):
+    th = threading.Thread(target=r.undo, args=(rid,), kwargs={"actor": "oncall", "reason": "restore it"})
+    th.start()
+    th.join(0.3)
+    return th
+
+
+def test_an_undo_waits_for_a_rollback_in_flight_and_its_ids_stay_restored(monkeypatch):
+    # P1-3: an undo landing between the restored-ids check and the retire would be
+    # reversed by that retire at once.
+    import agentxdr.respond.playbooks as pbmod
+    fake = FakeBridge()
+    r, _, _ = mrunner(fake)
+    rid = rb(poison(r, record_id="rec_a"))["rollback_id"]
+    checked, gate = threading.Event(), threading.Event()
+    real = pbmod.attributable
+
+    def slow(agent_id):  # runs after the restored-ids check, before the retire
+        if threading.current_thread().name == "feed":
+            checked.set()
+            gate.wait(5)
+        return real(agent_id)
+
+    monkeypatch.setattr(pbmod, "attributable", slow)
+    feeder = threading.Thread(target=poison, args=(r,), kwargs={"record_id": "rec_b"}, name="feed")
+    feeder.start()
+    assert checked.wait(5)
+    undo = _undo_thread(r, rid)
+    assert undo.is_alive()  # it waits for the rollback in flight
+    gate.set()
+    feeder.join(5)
+    undo.join(5)
+    assert all(fake.memories[i] is None for i in IDS[:2])
+
+
+def test_an_undo_cannot_be_recorded_before_the_rollback_it_undoes():
+    # P1-3: an undo recorded first would make a restart rebuild the rollback as held.
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    appending, gate = threading.Event(), threading.Event()
+    real = r._append
+
+    def slow(kind, payload):
+        if threading.current_thread().name == "feed":
+            appending.set()
+            gate.wait(5)
+        return real(kind, payload)
+
+    r._append = slow
+    feeder = threading.Thread(target=poison, args=(r,), name="feed")
+    feeder.start()
+    assert appending.wait(5)
+    [rid] = r.memory.rolled_back  # retired at the bridge, not recorded yet
+    undo = _undo_thread(r, rid)
+    assert undo.is_alive()
+    gate.set()
+    feeder.join(5)
+    undo.join(5)
+    assert [s["action"] for _, p in records for s in p["steps"] if s["action"] != "alert"] == ["rollback", "undo"]
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.rolled_back == {} and rid in fresh.memory.undone
+
+
+def test_an_undo_whose_answer_was_lost_still_keeps_those_ids_restored():
+    # P1-5: the bridge restored, the answer timed out, the next undo answers NotFound.
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    lost = {"armed": True}
+
+    def handler(request):
+        resp = fake.handler(request)
+        if lost["armed"] and json.loads(request.content)["operation"] == "undo":
+            lost["armed"] = False
+            raise httpx.ReadTimeout("answer lost", request=request)
+        return resp
+
+    r.memory.client = MemoryRollback("http://memory", CREDENTIAL,
+                                     client=httpx.Client(transport=httpx.MockTransport(handler)))
+    rid = rb(poison(r, record_id="rec_a"))["rollback_id"]
+    with pytest.raises(httpx.ReadTimeout):
+        r.undo(rid, actor="oncall", reason="restore it")
+    assert all(fake.memories[i] is None for i in IDS[:2]) and rid in r.memory.rolled_back
+    assert r.undo(rid, actor="oncall", reason="restore it")["outcome"] == "already_undone"
+    assert r.memory.restored == set(IDS[:2])
+    assert rb(poison(r, record_id="rec_b"))["why"] == ["restored_by_operator"] and len(fake.retires()) == 1
+    fresh, _, _ = mrunner(fake)
+    fresh.restore(p for kind, p in records if kind == "response")
+    assert fresh.memory.restored == set(IDS[:2])
+
+
+def _answering(r, retire=None, undo=None, fake=None):
+    def handler(request):
+        op = json.loads(request.content)["operation"]
+        answer = retire if op == "retire" else undo
+        return httpx.Response(200, json=answer) if answer is not None else fake.handler(request)
+
+    r.memory.client = MemoryRollback("http://memory", CREDENTIAL,
+                                     client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.parametrize("answer", [{}, {"success": True}, {"rollback_id": None}, {"rollback_id": None, "matched": 2},
+                                    {"rollback_id": None, "matched": False}, {"rollback_id": IDS[0]}])
+def test_a_malformed_retire_answer_leaves_the_retire_owed(answer):
+    # P2-7: a 200 that is neither a rollback nor the bridge's explicit no-match.
+    r, _, _ = mrunner(link=False)
+    _answering(r, retire=answer)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["error"] == "ValueError" and step["pending"] is True
+    assert set(r.memory.pending) == {"agentxdr:rec_step"} and r.memory.rolled_back == {}
+
+
+def test_the_bridges_no_match_answer_is_still_a_no_match():
+    r, _, _ = mrunner(link=False)
+    _answering(r, retire={"success": True, "rollback_id": None, "dry_run": False, "matched": 0, "retired": [],
+                          "copies": {}})
+    assert rb(poison(r))["outcome"] == "no_match" and r.memory.pending == {}
+
+
+@pytest.mark.parametrize("answer", [{}, {"success": True, "rollback_id": "x"}, {"restored": "x"},
+                                    {"restored": [], "incomplete": "x"}])
+def test_a_malformed_undo_answer_leaves_the_rollback_held(answer):
+    fake = FakeBridge()
+    r, records, _ = mrunner(fake)
+    rid = rb(poison(r))["rollback_id"]
+    _answering(r, undo=answer, fake=fake)
+    with pytest.raises(ValueError):
+        r.undo(rid, actor="oncall", reason="restore it")
+    assert rid in r.memory.rolled_back and rid not in r.memory.undone and r.memory.restored == set()
+    assert records[-1][1]["steps"][0]["outcome"] == "failed"
+    _answering(r, fake=fake)
+    assert r.undo(rid, actor="oncall", reason="restore it")["outcome"] == "undone"
+
+
+def test_the_rollbacks_list_is_a_snapshot_taken_under_the_memory_lock(tmp_path, monkeypatch):
+    # P2-8: the feed and undo threads change both collections; the listing copies them together.
+    c, t, _ = node(tmp_path, monkeypatch)
+    feed(c, _write(IDS[:2]))
+    runner = c.app.state.plane.responses
+    got = []
+    with runner._mlock:
+        th = threading.Thread(target=lambda: got.append(c.get("/v1/memory/rollbacks", headers=H(t["auditor"]))))
+        th.start()
+        th.join(0.3)
+        assert th.is_alive() and got == []
+    th.join(5)
+    assert got[0].status_code == 200 and len(got[0].json()["held"]) == 1

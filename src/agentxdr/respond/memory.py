@@ -66,6 +66,12 @@ class MemoryBridgeError(Exception):
         return self.status in (401, 403)
 
 
+def canonical_id(value: str) -> str:
+    """The bridge's one spelling of an id (its ``canonicalId``): a decimal integer without
+    leading zeros, otherwise lower case (UUIDs). Ids are compared in this form."""
+    return str(int(value)) if value.isascii() and value.isdigit() else value.lower()
+
+
 def clean_id(value: Any) -> Optional[str]:
     """A printable id of at most MAX_ID_LEN characters, or None."""
     if isinstance(value, str) and 0 < len(value) <= MAX_ID_LEN and value.isprintable():
@@ -132,13 +138,30 @@ class MemoryRollback:
         return doc
 
     def retire(self, ids: Sequence[str], *, actor: str, reason: str, request_id: str) -> dict[str, Any]:
-        """Retire exactly these ids (at most ``len(ids)`` matches). Safe to repeat with the same request_id."""
-        return self._call({"operation": "retire", "predicate": {"ids": list(ids)}, "actor": actor,
-                           "reason": reason, "max": len(ids), "request_id": request_id})
+        """Retire exactly these ids (at most ``len(ids)`` matches). Safe to repeat with the same request_id.
+
+        A 200 must be a rollback (a ``rollback_id`` and its ``retired`` list) or the bridge's
+        explicit no-match (``rollback_id`` null, ``matched`` 0); anything else raises, so the
+        retire stays owed rather than being taken as done."""
+        doc = self._call({"operation": "retire", "predicate": {"ids": list(ids)}, "actor": actor,
+                          "reason": reason, "max": len(ids), "request_id": request_id})
+        rid = doc.get("rollback_id")
+        if rid is None and not ("rollback_id" in doc and doc.get("matched") == 0
+                                and not isinstance(doc.get("matched"), bool)):
+            raise ValueError("memory bridge answered a retire with neither a rollback nor a no-match")
+        if rid is not None and not isinstance(doc.get("retired"), list):
+            raise ValueError("memory bridge answered a rollback with no retired list")
+        return doc
 
     def undo(self, rollback_id: str, *, actor: str) -> dict[str, Any]:
-        """Restore the id set one retire took. 404 (NotFound): unknown, or already undone."""
-        return self._call({"operation": "undo", "rollback_id": rollback_id, "actor": actor})
+        """Restore the id set one retire took. 404 (NotFound): unknown, or already undone.
+
+        A 200 must carry the ``restored`` list (and ``incomplete``, when present, a list);
+        anything else raises, so the rollback stays held and can be undone again."""
+        doc = self._call({"operation": "undo", "rollback_id": rollback_id, "actor": actor})
+        if not isinstance(doc.get("restored"), list) or not isinstance(doc.get("incomplete", []), list):
+            raise ValueError("memory bridge answered an undo with no restored list")
+        return doc
 
     def get(self, rollback_id: str) -> dict[str, Any]:
         """retired_at, retired_by, retired_reason, the ids still retired, and copies."""

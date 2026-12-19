@@ -56,11 +56,14 @@ def test_console_calls_only_existing_endpoints(tmp_path):
     assert not any("ingest" in p or "check" in p for p in called)
 
 
-def test_console_writes_only_session_triage_and_release():
+def test_console_writes_only_session_triage_release_and_cases():
     js = _strip_comments((CONSOLE / "app.js").read_text())
     posts = set(re.findall(r"api\('(/v1/[^']+)', 'POST'", js)) | set(re.findall(r"act\(['`](/v1/[^'`$]*)", js))
     posts |= set(re.findall(r"KIT\.send\('POST', '(/v1/[^']+)'", js))
-    assert posts == {"/v1/console/signin", "/v1/console/signout", "/v1/alerts/", "/v1/alerts/triage", "/v1/release"}, posts
+    # "/v1/cases/" is the template prefix of /v1/cases/{id}/notes and /v1/cases/{id}/status.
+    assert posts == {"/v1/console/signin", "/v1/console/signout", "/v1/alerts/", "/v1/alerts/triage", "/v1/release",
+                     "/v1/cases", "/v1/cases/"}, posts
+    assert set(re.findall(r"act\(`/v1/cases/\$\{[^}]+\}/([a-z]+)`", js)) == {"notes", "status"}
 
 
 def test_release_sends_step_up_and_never_keeps_the_token():

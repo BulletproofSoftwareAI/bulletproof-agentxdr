@@ -16,6 +16,30 @@ jobs:
         run: |
           pip wheel --no-deps -w dist .
           python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); missing = [f for f in ('agentxdr/detect/catalog.yaml', 'agentxdr/respond/playbooks.yaml') if f not in names]; sys.exit(f'missing from wheel: {missing}' if missing else 0)"
+  # C2.6 done check: Playwright drives /console/cases at 1440 and 400 px against a node
+  # run as a plain process, and the downloaded case export verifies against its ledger.
+  # The test job above has no Playwright and skips this module; here a missing browser
+  # fails. Playwright and greenlet are pinned to releases past the 14-day cooldown.
+  console-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e . pytest "playwright==1.65.3" "greenlet==3.5.6"
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -q tests/browser
+        env:
+          AGENTXDR_BROWSER_REQUIRED: "1"
+          AGENTXDR_BROWSER_ARTIFACTS: browser-artifacts
+      - name: screenshots and case exports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: console-cases-browser
+          path: browser-artifacts/
+          if-no-files-found: error
   # C2.2/C2.5: containment and verdicts end to end against the broker, pinned by
   # commit: the released v0.3.1, and main at the commit that adds the responder
   # role and instance ownership (tests that need those skip on v0.3.1). The test

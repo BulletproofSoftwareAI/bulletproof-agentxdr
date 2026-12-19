@@ -56,6 +56,49 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   Alerts tab shows triage status, filters by it, and has per-alert triage and bulk acknowledge.
   Still textContent only, under the same CSP; the token is still in page memory only.
 
+### Added (admin consoles plan, Phase 2: C2.6 case management)
+
+- **Cases.** `POST /v1/cases` (analyst or operator) opens a case from alerts and/or
+  sessions; `POST /v1/cases/{id}/notes`, `/links` and `/status` add notes, link more
+  alerts or sessions, and close or reopen it; `GET /v1/cases` and `GET /v1/cases/{id}`
+  (any reader) list cases and show one with its notes and timeline. Every change is a
+  signed `case` record; cases are rebuilt from the ledger at start. Alerts put on a
+  case are triaged `escalated` with the case named in the note.
+- **Case timeline** built from the ledger on request: the steps, hold checks,
+  detections, alerts, holds, responses and verdicts of the case's sessions, the triage
+  of its alerts, and the case's own records, in ledger order.
+- **Case export that verifies.** `GET /v1/cases/{id}/export` (any reader; one per token
+  every 10 seconds; recorded) returns the case's records as stored plus a signed
+  `export` record holding their count and the digest of their `[seq, hash]` list.
+  `agentxdr verify-case <file> --public-key <hex> [--ledger <ledger.db or ledger export>]`
+  (and `agentxdr.cases.verify_case_export`) checks every hash and signature, the
+  digest (a record altered, added or left out fails), that the case summary in the file
+  matches the case's own records, and that each record is the one the intact chain
+  holds at its seq. With no ledger it exits 2 unless `--no-ledger` is given.
+- **Console Cases view**, also at `/console/cases`: case list with open/closed filter,
+  case detail (alerts, sessions, notes, timeline with seq and hash), New case, Open case
+  from selected alerts or from a session, notes, close and reopen (analyst, operator),
+  and Export for every reader. Still textContent only, under the same CSP.
+- **Limits.** Case changes: 120 per token per minute (`Config.case_writes_per_minute`),
+  else 429 with nothing recorded; alerts a case change names also count against the
+  triage budget. Titles up to 200 characters, notes up to 4000, 200 alerts and 50
+  sessions per request.
+- **Consistent reads, bounded work.** One case answer, and one export with its export
+  record, are each read in one ledger snapshot (`Ledger.snapshot()`), so no record lands
+  in between. Case reads use new ledger indexes (trace id, the step a detection is about,
+  a triage's alert, a case record's case), built at start.
+- **`verify-ledger` also checks stored columns** (seq, record id, time, kind, previous
+  hash) against the signed body; a row whose stored kind was changed now fails. Each
+  stored body must also be exactly the signed bytes: a body with a repeated key (read
+  differently by SQLite and by Python), extra space or an added field now fails, in
+  `verify-ledger`, `verify-case` and the case export check.
+- **422 answers name no unknown field.** An extra field's error is reported at `body`,
+  so its name (caller input) is not repeated; this also applies to the triage routes.
+- **Browser check.** `tests/browser/test_console_cases.py` drives `/console/cases` with
+  Playwright at 1440 and 400 px against a node run as a plain process, verifies the
+  downloaded export against the node's ledger, and checks an altered export fails. It
+  is skipped without Playwright; the CI job `console-browser` installs it and requires it.
+
 ### Security (admin consoles plan, Phase 1)
 
 - **Step-up on release.** `POST /v1/release` needs

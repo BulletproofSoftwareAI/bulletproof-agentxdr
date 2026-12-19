@@ -43,6 +43,8 @@ from urllib.parse import urlsplit
 DEFAULT_CONSOLE_IDLE_S = 15 * 60
 #: Alerts one token may triage per minute (a bulk request counts each alert it names).
 DEFAULT_TRIAGE_PER_MINUTE = 400
+#: Case writes (open, note, link, status) one token may make per minute.
+DEFAULT_CASE_WRITES_PER_MINUTE = 120
 
 
 def parse_idle_minutes(value: str | None) -> int:
@@ -123,6 +125,9 @@ class Config:
     # Alerts one token may triage per minute (each alert in a bulk request counts; 0 = no
     # limit). 400 is two full console bulk actions (200 each) a minute; no env var.
     triage_per_minute: int = DEFAULT_TRIAGE_PER_MINUTE
+    # Case writes (open, note, link, status) one token may make per minute (0 = no limit);
+    # alerts a case write names also count against triage_per_minute. No env var.
+    case_writes_per_minute: int = DEFAULT_CASE_WRITES_PER_MINUTE
 
     @property
     def feeds_path(self) -> Path:

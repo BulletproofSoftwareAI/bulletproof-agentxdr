@@ -637,3 +637,73 @@ def test_signout_names_no_unknown_field(node):
     c, t, _ = node
     r = c.post("/v1/console/signout", json={"cause": "user", "adr_secret_field": 1}, headers=H(t["auditor"]))
     assert r.status_code == 422 and "adr_secret_field" not in r.text
+
+
+# --- review round 3 (independent review): regressions ------------------------------
+
+
+def _note_seq(cfg, text):
+    raw = sqlite3.connect(str(cfg.ledger_path))
+    seq, body = raw.execute("SELECT seq, body FROM records WHERE kind = 'case' AND body LIKE ?",
+                            (f"%{text}%",)).fetchone()
+    raw.close()
+    return seq, body
+
+
+def test_a_body_with_a_repeated_key_breaks_the_ledger(exported, tmp_path):
+    # Reviewer's reproduction: SQLite's json_extract reads the first of two repeated keys
+    # and Python the last, so a prepended "payload" hid a note from the case while the
+    # ledger still verified. The body must now be exactly the signed bytes.
+    c, t, cfg, cid, doc = exported
+    seq, body = _note_seq(cfg, "paste site")
+    assert c.get(f"/v1/cases/{cid}", headers=H(t["auditor"])).json()["case"]["notes"] == 2
+    raw = sqlite3.connect(str(cfg.ledger_path))
+    raw.execute("DROP TRIGGER records_no_update")
+    raw.execute("UPDATE records SET body = ? WHERE seq = ?", ('{"payload":{"case_id":"__hidden__"},' + body[1:], seq))
+    raw.commit()
+    raw.close()
+    assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["first_broken_seq"] == seq
+    export_file = tmp_path / "case.json"
+    export_file.write_text(json.dumps(doc))
+    assert cli_main(["verify-case", str(export_file), "--public-key", _public(c), "--ledger", str(cfg.ledger_path)]) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda b: '{"payload":{"forged":1},' + b[1:],  # repeated key, read first by some parsers
+    lambda b: b[:-1] + ',"signature":"ed25519:x"}',  # an added field
+    lambda b: b.replace(":", ": ", 1),  # same JSON, different bytes
+])
+def test_an_export_body_must_be_the_signed_bytes(exported, change):
+    c, _t, cfg, _cid, doc = exported
+    i = next(i for i, r in enumerate(doc["records"]) if "paste site" in r["body"])
+    bad = copy.deepcopy(doc)
+    bad["records"][i]["body"] = change(bad["records"][i]["body"])
+    assert json.loads(bad["records"][i]["body"]) is not None
+    assert not verify_case_export(bad, _public(c)).ok
+    assert not verify_case_export(bad, _public(c), _ledger(cfg)).ok
+    assert verify_case_export(doc, _public(c), _ledger(cfg)).ok  # control
+
+
+@pytest.mark.parametrize("line", ['"not a row"', "123", "null", "[1, 2, 3]", '{"seq": 1}', "{}",
+                                  '{"seq": [1], "hash": "sha256:00"}'])
+def test_a_malformed_ledger_file_fails_and_never_crashes(exported, tmp_path, line):
+    c, _t, _cfg, _cid, doc = exported
+    export_file = tmp_path / "case.json"
+    export_file.write_text(json.dumps(doc))
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(line + "\n")
+    assert cli_main(["verify-case", str(export_file), "--public-key", _public(c), "--ledger", str(bad)]) == 1
+    assert not verify_case_export(doc, _public(c), json.loads("[" + line + "]")).ok
+
+
+@pytest.mark.parametrize("name", ["my#ledger.db", "a?b.db", "100%.db"])
+def test_a_ledger_path_with_uri_characters_opens_read_only(exported, tmp_path, name):
+    import shutil
+
+    c, _t, cfg, _cid, doc = exported
+    d = tmp_path / "copies"
+    d.mkdir()
+    shutil.copy(cfg.ledger_path, d / name)
+    before = sorted(p.name for p in d.iterdir())
+    assert verify_case_export(doc, _public(c), load_ledger_rows(d / name)).ok
+    assert sorted(p.name for p in d.iterdir()) == before  # nothing created beside it

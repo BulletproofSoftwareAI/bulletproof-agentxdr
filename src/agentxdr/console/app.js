@@ -820,6 +820,7 @@ function renderCaseDetail(d, message) {
   tl.replaceChildren();
   if (!d) {
     state.caseShown = null;
+    state.caseShownStatus = null;
     head.replaceChildren(el('span', 'label', 'Case'));
     $('case-actions').hidden = true;
     $('case-timeline-head').textContent = 'Timeline';
@@ -945,7 +946,8 @@ async function submitCaseNote() {
       await act(`/v1/cases/${encodeURIComponent(id)}/status`, { status: mode === 'close' ? 'closed' : 'open', ...(text ? { note: text } : {}) });
     }
     $('case-note-dialog').close();
-    if (mode === 'close') state.caseFilter = 'all';
+    // Keep the case in view whatever the filter, so the message is about the case shown.
+    if (mode !== 'note' && state.caseFilter !== 'all') state.caseFilter = 'all';
     await load();
     $('case-msg').textContent = mode === 'note' ? 'Note added.' : mode === 'close' ? 'Case closed.' : 'Case reopened.';
   } catch (err) {

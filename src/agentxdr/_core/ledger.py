@@ -4,7 +4,7 @@ A compact adaptation of the broker's `ledger.py` (same record format and
 guarantees), used by the collector to persist every normalized agent-event as
 a tamper-evident record. Each record carries ``seq`` and ``prev_hash``
 (``sha256:`` of the previous full record, signature included) and is signed
-with the node's Ed25519 key over its canonical form without ``signature``.
+with the node's Ed25519 key over its canonical form, which is stored as the body.
 Deleting, reordering or editing any record breaks the chain; ``verify`` names
 the first broken ``seq``. SQLite triggers refuse UPDATE and DELETE as a second
 line of defence.
@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
-from .canonical import canonical_bytes, sha256_tagged, without
+from .canonical import canonical_bytes, sha256_tagged
 from .crypto import SigningKey, verify
 from .ids import new_id
 
@@ -231,21 +231,31 @@ STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
 
 
 def verify_row(row: Any, public_hex: str) -> bool:
-    """One stored row on its own: its hash covers its body, the node key signed it, and
-    the stored columns that repeat body fields (seq, record_id, ts, kind, prev_hash)
-    agree with the signed body, since the node reads those columns (by kind, for one).
-    ``row`` is a stored row (a mapping with ``body``, ``hash`` and ``signature``)."""
+    """One stored row on its own: its body is exactly the signed bytes, its hash covers
+    them, the node key signed them, and the stored columns that repeat body fields (seq,
+    record_id, ts, kind, prev_hash) agree with the body, since the node reads those
+    columns (by kind, for one). ``row`` is a stored row (a mapping with ``body``,
+    ``hash`` and ``signature``).
+
+    The body must be byte for byte the canonical JSON that was signed, not merely
+    parse to it: a body with a repeated key, extra space or an added field parses to
+    the signed record in Python (last key wins) but reads differently in SQLite's
+    ``json_extract`` (first key wins), which the node's indexes use."""
     try:
-        record = json.loads(row["body"])
+        body = row["body"]
+        if not isinstance(body, str):
+            return False
+        record = json.loads(body)
         if not isinstance(record, dict):
+            return False
+        data = canonical_bytes(record)
+        if body.encode("utf-8") != data:
             return False
         # Same value and same JSON type (True is not 1): compared as canonical JSON.
         if any(canonical_bytes(record.get(f)) != canonical_bytes(row[f]) for f in STORED_FIELDS):
             return False
-        unsigned = without(record, "signature")
-        data = canonical_bytes(unsigned)
         digest, signature = row["hash"], row["signature"]
-    except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, UnicodeEncodeError):
         return False
     if not isinstance(digest, str) or not isinstance(signature, str):
         return False

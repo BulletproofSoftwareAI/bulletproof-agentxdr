@@ -208,6 +208,16 @@ def test_analyst_works_a_case_from_alerts_at_1440(browser, live_node, artifacts)
     p.wait_for_function("() => document.querySelector('#case-status').textContent === 'Reopen case'")
     assert p.is_disabled("#case-note")
     p.screenshot(path=str(artifacts / "cases-1440-closed.png"), full_page=True)
+    # Reopened under the 'closed' filter: the case stays in view, with its message
+    # (review round 3: the filter used to hide it and the message landed on another).
+    p.click("#case-filter button:has-text('closed')")
+    _wait_case_detail(p, "Secret upload by agent-x")
+    p.click("#case-status")
+    p.fill("#case-note-text", "new evidence")
+    p.click("#case-note-save")
+    p.wait_for_function("() => document.querySelector('#case-status').textContent === 'Close case'")
+    assert p.inner_text("#case-msg") == "Case reopened."
+    _wait_case_detail(p, "Secret upload by agent-x")
     tab.close()
 
 

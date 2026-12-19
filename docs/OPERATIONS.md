@@ -331,7 +331,10 @@ agentxdr verify-ledger   # exits non-zero and names the first broken seq if tamp
 
 Each record's hash and signature are checked, the chain of previous hashes, and that
 the stored columns repeating body fields (seq, record id, time, kind, previous hash)
-agree with the signed body, since the node selects records by those columns.
+agree with the signed body, since the node selects records by those columns. Each
+stored body must be exactly the signed bytes, not merely the same JSON: SQLite reads
+the first of two repeated keys and Python the last, so a body that parses the same
+way in one could read differently in the other.
 
 ## Holds
 

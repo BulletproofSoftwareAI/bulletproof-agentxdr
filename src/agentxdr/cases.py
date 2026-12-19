@@ -288,14 +288,15 @@ def verify_case_export(doc: Any, public_hex: str,
         v.problems.append("the case summary does not match the case's own signed records")
     if ledger_rows is not None:
         v.against_ledger = True
-        rows = [dict(r) for r in ledger_rows]
+        rows = list(ledger_rows)  # untrusted: verify_rows checks each row's shape
         broken = verify_rows(rows, public_hex)
         if broken is not None:
             v.problems.append(f"the ledger itself is broken at seq {broken}")
-        by_seq = {r["seq"]: r["hash"] for r in rows}
-        for r in [*records, export_row]:
-            if by_seq.get(r["seq"]) != r["hash"]:
-                v.problems.append(f"seq {r['seq']}: not the record the ledger holds at that place")
+        else:  # intact, so every row is a mapping with an int seq and a str hash
+            by_seq = {r["seq"]: r["hash"] for r in rows}
+            for r in [*records, export_row]:
+                if by_seq.get(r["seq"]) != r["hash"]:
+                    v.problems.append(f"seq {r['seq']}: not the record the ledger holds at that place")
     v.ok = not v.problems
     return v
 
@@ -307,7 +308,7 @@ def load_ledger_rows(path: Path) -> list[dict[str, Any]]:
     with path.open("rb") as fh:
         head = fh.read(16)
     if head.startswith(b"SQLite format 3"):
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)  # path escaped
         db.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in db.execute("SELECT * FROM records ORDER BY seq")]

@@ -88,7 +88,10 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   in between. Case reads use new ledger indexes (trace id, the step a detection is about,
   a triage's alert, a case record's case), built at start.
 - **`verify-ledger` also checks stored columns** (seq, record id, time, kind, previous
-  hash) against the signed body; a row whose stored kind was changed now fails.
+  hash) against the signed body; a row whose stored kind was changed now fails. Each
+  stored body must also be exactly the signed bytes: a body with a repeated key (read
+  differently by SQLite and by Python), extra space or an added field now fails, in
+  `verify-ledger`, `verify-case` and the case export check.
 - **422 answers name no unknown field.** An extra field's error is reported at `body`,
   so its name (caller input) is not repeated; this also applies to the triage routes.
 - **Browser check.** `tests/browser/test_console_cases.py` drives `/console/cases` with

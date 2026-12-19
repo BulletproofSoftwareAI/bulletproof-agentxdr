@@ -27,9 +27,12 @@ What the ledger cannot reproduce, and how it is handled:
   may not replay; it shows as a mismatch rather than being hidden.
 - **The end of the ledger.** A hash chain checked from seq 1 shows that nothing was
   changed, added or removed before its last record, not that records after it were not
-  removed. The report gives the head (last seq and hash); pin it with ``expect_head``
-  (``--expect-head SEQ:HASH``, from ``GET /v1/ledger/verify`` on the node or a copy kept
-  elsewhere) to fail a copy that was cut short. An empty ledger never passes.
+  removed. The report gives the head (last seq and hash); pin a head taken earlier with
+  ``expect_head`` (``--expect-head SEQ:HASH``, from ``GET /v1/ledger/verify`` on the
+  node or a copy kept elsewhere): the ledger must hold that record, so a copy cut short
+  before it, or a different ledger, fails. Records after the pin are reported as not
+  covered by it. An empty ledger never passes. The command line exits 0 only with a
+  pinned head (or an explicit ``--unpinned``).
 
 Severity is compared as well as the signal, for findings raised only by tiers 1 and 2.
 Each ``detections`` record must belong to exactly one earlier ``agent_event`` (the node
@@ -45,6 +48,7 @@ from typing import Any, Iterable, Optional
 
 from ._core.ledger import verify_rows
 from .detect import Catalog, Engine
+from .detect.engine import RANK
 from .graph import InMemoryGraph
 from .models import AgentEvent
 
@@ -75,7 +79,8 @@ class ReplayReport:
     catalog_version: Optional[int] = None
     steps_replayed: int = 0
     head: Optional[dict[str, Any]] = None  # the last record: {"seq", "hash"}
-    head_pinned: bool = False
+    head_pinned: bool = False  # the ledger holds the pinned record
+    unanchored: int = 0  # records after the pinned one
     steps: list[StepResult] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
 
@@ -92,7 +97,7 @@ class ReplayReport:
     def to_dict(self) -> dict[str, Any]:
         return {"verified": self.verified, "broken_seq": self.broken_seq, "reproduced": self.reproduced,
                 "catalog_version": self.catalog_version, "steps_replayed": self.steps_replayed,
-                "head": self.head, "head_pinned": self.head_pinned,
+                "head": self.head, "head_pinned": self.head_pinned, "unanchored": self.unanchored,
                 "counts": self.counts(), "problems": self.problems, "steps": [s.to_dict() for s in self.steps]}
 
 
@@ -109,6 +114,10 @@ def _tiers(det: dict[str, Any]) -> set[Any]:
     return set(tiers) if isinstance(tiers, list) else {det.get("tier")}
 
 
+def _judge_only(det: dict[str, Any]) -> bool:
+    return _tiers(det) == {JUDGE_TIER}
+
+
 def _comparable(det: dict[str, Any]) -> bool:
     """A recorded detection a replay from the ledger can re-derive: raised by a
     deterministic tier (1 or 2) from something other than plaintext."""
@@ -117,9 +126,28 @@ def _comparable(det: dict[str, Any]) -> bool:
     return bool(_tiers(det) - {JUDGE_TIER})
 
 
+def _valid_tiers(d: dict[str, Any]) -> bool:
+    tiers, tier = d.get("tiers"), d.get("tier")
+    if tiers is not None:
+        return isinstance(tiers, list) and bool(tiers) and all(type(t) is int for t in tiers)
+    return type(tier) is int
+
+
 def _valid_detections(dets: Any) -> bool:
-    return isinstance(dets, list) and all(
-        isinstance(d, dict) and isinstance(d.get("signal"), str) and isinstance(d.get("severity"), str) for d in dets)
+    """A list of findings as the node writes them: one per signal, each with a known
+    severity and its tiers."""
+    if not isinstance(dets, list) or not all(isinstance(d, dict) for d in dets):
+        return False
+    if not all(isinstance(d.get("signal"), str) and d.get("severity") in RANK and _valid_tiers(d) for d in dets):
+        return False
+    return len({d["signal"] for d in dets}) == len(dets)
+
+
+def _restores_flag(det: dict[str, Any]) -> bool:
+    """A recorded high finding whose flag the replay must restore from the record: one
+    it cannot re-derive (plaintext), or one the judge contributed to (the replay never
+    runs the judge). Others flag the agent only if the replay raises them too."""
+    return det["severity"] == "high" and (not _comparable(det) or JUDGE_TIER in _tiers(det))
 
 
 def parse_head(value: str) -> tuple[int, str]:
@@ -147,10 +175,7 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         return report
     report.head = {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
     if expect_head is not None:
-        report.head_pinned = True
-        if (rows[-1]["seq"], rows[-1]["hash"]) != expect_head:
-            report.problems.append(f"the ledger ends at seq {rows[-1]['seq']}, not at the expected head seq "
-                                   f"{expect_head[0]} (records missing from its end, or another ledger)")
+        _check_pin(report, rows, expect_head)
     wanted = set(traces) if traces is not None else None
 
     # Each detections record belongs to exactly one earlier agent_event.
@@ -162,7 +187,7 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         elif r["kind"] == "detections":
             p = _payload(r)
             ref = p.get("record_id") if p else None
-            if p is None or not _valid_detections(p.get("detections")):
+            if p is None or not isinstance(ref, str) or not _valid_detections(p.get("detections")):
                 report.problems.append(f"seq {r['seq']}: a detections record that does not parse")
             elif ref not in steps_seen:
                 report.problems.append(f"seq {r['seq']}: a detections record for no earlier step")
@@ -187,7 +212,7 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         # What only plaintext or the judge could show on the node: its high findings
         # flagged the agent. Findings the replay can re-derive flag it (inside evaluate)
         # only if the replay raises them too.
-        if any(d["severity"] == "high" and (not _comparable(d) or JUDGE_TIER in _tiers(d)) for d in rec_dets):
+        if any(_restores_flag(d) for d in rec_dets):
             engine.graph.flag_agent(event.identity.agent_id)
         step = _compare(r, event, rec, rec_dets, evaluation.detections, engine.catalog.version)
         if wanted is not None and event.trace_id not in wanted:
@@ -204,6 +229,19 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
     return report
 
 
+def _check_pin(report: ReplayReport, rows: list[dict[str, Any]], pin: tuple[int, str]) -> None:
+    """The ledger must hold the pinned record (rows are verified, so row i is seq i+1)."""
+    seq, digest = pin
+    if seq < 1 or seq > len(rows):
+        report.problems.append(f"the ledger ends at seq {len(rows)}, before the pinned head seq {seq} "
+                               "(records missing from its end)")
+    elif rows[seq - 1]["hash"] != digest:
+        report.problems.append(f"the record at seq {seq} is not the pinned head (another or a rewritten ledger)")
+    else:
+        report.head_pinned = True
+        report.unanchored = len(rows) - seq
+
+
 def _compare(r: dict[str, Any], event: AgentEvent, rec: dict[str, Any], rec_dets: list[dict[str, Any]],
              replayed_dets: list[Any], catalog_version: int) -> StepResult:
     replayed = {d.signal: d.severity for d in replayed_dets}
@@ -215,12 +253,25 @@ def _compare(r: dict[str, Any], event: AgentEvent, rec: dict[str, Any], rec_dets
         return step
     comparable = {d["signal"]: d for d in rec_dets if _comparable(d)}
     step.recorded_only = sorted(set(step.recorded) - set(comparable))
-    # Plaintext- and judge-only signals the replay cannot raise are excluded on both sides.
+    # The replay never runs the judge: a signal the node had only from the judge that
+    # the replay's own rules now raise is a divergence, not something to excuse.
+    if any(_judge_only(d) and d["signal"] in replayed for d in rec_dets):
+        step.status = "mismatch"
+        return step
+    # Plaintext-only signals the replay cannot raise are excluded on both sides.
     if set(comparable) != set(replayed) - set(step.recorded_only):
         step.status = "mismatch"
-    elif any(JUDGE_TIER not in _tiers(d) and d["severity"] != replayed[s] for s, d in comparable.items()):
+    elif any(_severity_differs(d, replayed[s]) for s, d in comparable.items()):
         step.status = "mismatch"  # same signal, another severity: a changed rule or a node bug
     return step
+
+
+def _severity_differs(recorded: dict[str, Any], replayed: str) -> bool:
+    """Tiers 1/2 alone must give the same severity. Where the judge contributed it can
+    only have raised the merged severity, so the record may be higher, never lower."""
+    if JUDGE_TIER in _tiers(recorded):
+        return RANK[recorded["severity"]] < RANK.get(replayed, 0)
+    return recorded["severity"] != replayed
 
 
 def replay_ledger(path: Path, public_hex: str, **kw: Any) -> ReplayReport:

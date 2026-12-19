@@ -412,11 +412,24 @@ stored columns against the signed bodies.
 - **A ledger that does not verify is not replayed:** one altered record fails the
   whole run (exit 1) and names its seq.
 - **The end of the ledger:** a chain checked from seq 1 cannot show that records were
-  removed from its end. `replay` prints the head (last seq and hash) and whether it
-  was pinned. Pin it with `--expect-head SEQ:HASH`: `GET /v1/ledger/verify` on the
-  node returns `head`, and a copy kept elsewhere (a SIEM, a ticket) is better still.
-  A ledger that ends anywhere else fails. An empty ledger never passes.
-- **Bad input:** an unreadable ledger, key or catalog exits 2.
+  removed from its end, so it needs an anchor kept outside the ledger.
+  - **Pinning:** `--expect-head SEQ:HASH` names a record the ledger must hold.
+    `GET /v1/ledger/verify` returns `head` (only while the chain is intact). A copy of
+    it kept elsewhere (a SIEM, a ticket) is better still.
+  - **What fails:** a ledger that ends before that seq, or holds another record there.
+  - **A ledger that grew since the pin passes;** the report says how many later
+    records the pin does not cover.
+  - **Unpinned runs:** `replay` prints the head and whether it was pinned. A run with
+    no pin exits 3 even when everything reproduced, unless `--unpinned` is passed.
+  - **Empty ledgers** never pass.
+- **Exit codes:**
+
+  | Code | Meaning |
+  | --- | --- |
+  | 0 | reproduced and pinned (or `--unpinned` passed) |
+  | 1 | failed verification, did not reproduce, or a problem was found |
+  | 2 | unreadable ledger, key or catalog, or a bad `--expect-head` |
+  | 3 | reproduced, but the end of the ledger is not anchored |
 
 It then feeds every recorded step, in ledger order, to a fresh engine with an
 in-memory graph, as the node did at ingest. State that spans sessions (call rates,
@@ -424,7 +437,9 @@ tainted memory, flagged agents, delegation edges) is therefore rebuilt as it was
 For each step it reports on, it compares the signals it raises, and the severity of
 each tier-1/2 finding, with the step's signed `detections` record. Each `detections`
 record must belong to exactly one earlier step; one for no step, a second for one
-step, or one that does not parse is a problem. With `--trace`, a step outside the
+step, or one that does not parse is a problem. A record "does not parse" when it
+lacks a string `record_id`, repeats a signal, or has a finding without a known
+severity and tiers. With `--trace`, a step outside the
 sessions asked about that does not reproduce is a problem too, since it shapes later
 findings. Exit 0 means every reported step reproduced and there were no problems;
 `--json` prints the full report.
@@ -449,6 +464,9 @@ listed per step as `recorded_only`; the signed record is the evidence for them.
   cascade still reproduces. A finding the replay can re-derive flags the agent only if
   the replay raises it at high severity too, so a changed rule cannot hide behind the
   record.
+- **Judge findings:** where the judge contributed to a finding, the recorded severity
+  may be higher than the replay's, never lower. A signal the node had only from the
+  judge, which the replay's own rules now raise, is a `mismatch`.
 - **Graph window:** the replay graph is in-memory with the default bounds. On a node
   that used a shared Memgraph, a cascade through sessions older than that window
   shows as a `mismatch` rather than being hidden.

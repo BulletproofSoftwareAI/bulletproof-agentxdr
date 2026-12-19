@@ -18,9 +18,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   another catalog version are reported, not compared. Severity is compared as well as
   the signal. A `detections` record for no step, or a second one for a step, is a
   problem, as is a step outside `--trace` that does not reproduce.
-- **`--expect-head SEQ:HASH`** fails a ledger cut short at its end, which a chain
-  checked from seq 1 cannot show. `GET /v1/ledger/verify` now returns the `head`. An
-  empty ledger never passes, and bad input exits 2.
+- **`--expect-head SEQ:HASH`** fails a ledger cut short before a pinned record, which
+  a chain checked from seq 1 cannot show. A ledger that grew since the pin passes, and
+  the report counts the records the pin does not cover. `GET /v1/ledger/verify` now
+  returns the `head` of an intact chain.
+- **Exit codes:** an unpinned run exits 3 even when everything reproduced, unless
+  `--unpinned` is passed. An empty ledger never passes, and bad input exits 2.
 
 ### Added (Phase 3: SIEM federation, C3.2)
 

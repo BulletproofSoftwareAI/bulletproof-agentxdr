@@ -110,13 +110,13 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
 
 
 def _replay(config: Config, ledger: str | None, public_key: str | None, traces: list[str] | None,
-            catalog: str | None, as_json: bool, expect_head: str | None = None) -> int:
+            catalog: str | None, as_json: bool, expect_head: str | None = None, unpinned: bool = False) -> int:
     from .cases import load_ledger_rows
     from .detect import Catalog, CatalogError
     from .replay import parse_head, replay_rows
 
     try:
-        head = parse_head(expect_head) if expect_head else None
+        head = parse_head(expect_head) if expect_head is not None else None
     except ValueError as err:
         print(f"error: --expect-head: {err}", file=sys.stderr)
         return 2
@@ -126,7 +126,11 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
             print("error: pin the node's public key with --public-key (from /.well-known/agentxdr-node.json)",
                   file=sys.stderr)
             return 2
-        public_key = SigningKey.load(config.key_path).public_hex()
+        try:
+            public_key = SigningKey.load(config.key_path).public_hex()
+        except (OSError, ValueError, TypeError) as err:
+            print(f"error: cannot read this node's key: {type(err).__name__}", file=sys.stderr)
+            return 2
     path = Path(ledger) if ledger else config.ledger_path
     if not path.exists():
         print("error: no ledger: pass --ledger (a ledger.db or a GET /v1/ledger/export file)", file=sys.stderr)
@@ -152,8 +156,12 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
               f"{c['catalog_differs']} under another catalog")
         if report.head:
-            pin = "pinned" if report.head_pinned else (
-                "NOT pinned: a copy with its last records removed would verify too; pin it with --expect-head")
+            if report.head_pinned:
+                pin = "pinned" + (f"; the last {report.unanchored} records are after the pin, not covered by it"
+                                  if report.unanchored else "")
+            else:
+                pin = ("NOT pinned: a copy with its last records removed would verify too; "
+                       "pin it with --expect-head")
             print(f"  head: {report.head['seq']}:{report.head['hash']} ({pin})")
         for st in report.steps:
             if st.status != "reproduced":
@@ -162,7 +170,14 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
                 print(f"  seq {st.seq} reproduced; plaintext-only, not re-derived: {st.recorded_only}")
         for problem in report.problems:
             print(f"  - {problem}")
-    return 0 if report.reproduced else 1
+    if not report.reproduced:
+        return 1
+    if not (report.head_pinned or unpinned):
+        if not as_json:
+            print("  - reproduced, but the end of the ledger is not anchored: exit 3 "
+                  "(pin it with --expect-head, or pass --unpinned)")
+        return 3
+    return 0
 
 
 def _serve(config: Config, host: str, port: int) -> int:
@@ -214,7 +229,9 @@ def main(argv: list[str] | None = None) -> int:
     p_replay.add_argument("--trace", action="append", help="a session to report on (repeat; default: all)")
     p_replay.add_argument("--catalog", help="replay under this catalog file (default: the installed one)")
     p_replay.add_argument("--json", action="store_true", help="print the full report as JSON")
-    p_replay.add_argument("--expect-head", help="SEQ:HASH the ledger must end at (head from GET /v1/ledger/verify)")
+    p_replay.add_argument("--expect-head", help="SEQ:HASH of a record the ledger must hold (head from GET /v1/ledger/verify)")
+    p_replay.add_argument("--unpinned", action="store_true",
+                          help="exit 0 without a pinned head (a ledger cut short at its end would pass)")
 
     args = parser.parse_args(argv)
     config = Config.from_env()
@@ -230,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
     if args.cmd == "replay":
-        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json, args.expect_head)
+        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json, args.expect_head, args.unpinned)
     return 2
 
 

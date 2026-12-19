@@ -815,7 +815,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def verify(_c: TokenEntry = reader) -> dict[str, Any]:
         last = plane.ledger.last()  # read first: the chain verified below always includes it
         broken = plane.ledger.verify(plane.key.public_hex())
-        head = {"seq": last[0], "hash": last[1]} if last else None
+        head = {"seq": last[0], "hash": last[1]} if last and broken is None else None  # never pin a broken chain
         return {"intact": broken is None, "first_broken_seq": broken, "head": head}
 
     @app.get("/v1/feed")

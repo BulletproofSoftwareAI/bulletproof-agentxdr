@@ -237,12 +237,12 @@ def test_replay_rows_needs_the_whole_ledger_from_seq_1(recorded):
 def test_cli_replay(recorded, tmp_path, capsys, monkeypatch):
     cfg, public, export = recorded
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "elsewhere"))
-    assert cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public]) == 0
+    assert cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public, "--unpinned"]) == 0
     out = capsys.readouterr().out
     assert "ledger verified; replayed 13 steps" in out and "13 reproduced, 0 mismatched" in out
     assert "plaintext-only, not re-derived: ['secret_in_content']" in out
     assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--trace", "trc_attack",
-                     "--json"]) == 0
+                     "--json", "--unpinned"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["reproduced"] is True and {s["trace_id"] for s in doc["steps"]} == {"trc_attack"}
     copy = tmp_path / "copy.db"
@@ -254,7 +254,8 @@ def test_cli_replay(recorded, tmp_path, capsys, monkeypatch):
     assert cli_main(["replay", "--ledger", str(cfg.ledger_path)]) == 2
     # On the node itself the key and ledger default to the node's own.
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
-    assert cli_main(["replay"]) == 0
+    assert cli_main(["replay"]) == 3  # reproduced, but nothing anchors the end
+    assert cli_main(["replay", "--unpinned"]) == 0
 
 
 def test_a_lower_threshold_under_the_same_version_shows_the_extra_finding(recorded, tmp_path):
@@ -304,7 +305,8 @@ def test_a_ledger_cut_short_fails_against_its_pinned_head(recorded):
                and json.loads(r["body"])["payload"]["trace_id"] == "trc_secret")
     short = replay_rows(rows[:cut], public, expect_head=_head(rows))
     assert short.verified and not short.reproduced
-    assert any("not at the expected head" in p for p in short.problems)
+    assert short.problems == [f"the ledger ends at seq {cut}, before the pinned head seq {rows[-1]['seq']} "
+                              "(records missing from its end)"]
     # ...and without a pinned head it passes, but says the head was not pinned.
     unpinned = replay_rows(rows[:cut], public)
     assert unpinned.reproduced and not unpinned.head_pinned and unpinned.head["seq"] == rows[cut - 1]["seq"]
@@ -416,19 +418,24 @@ def test_cli_replay_pins_the_head_and_reports_bad_input_as_errors(recorded, tmp_
     assert cli_main(["replay", "--ledger", str(export), "--public-key", public,
                      "--expect-head", f"{seq}:{digest}"]) == 0
     assert f"head: {seq}:{digest} (pinned)" in capsys.readouterr().out
-    assert cli_main(["replay", "--ledger", str(export), "--public-key", public]) == 0
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", public]) == 3
     assert "NOT pinned" in capsys.readouterr().out
+    # The reviewer's tail cut, unpinned: never exit 0 without --unpinned.
+    cut = tmp_path / "cut.jsonl"
+    cut.write_text("\n".join(export.read_text().splitlines()[:-3]) + "\n")
+    assert cli_main(["replay", "--ledger", str(cut), "--public-key", public]) == 3
+    assert cli_main(["replay", "--ledger", str(cut), "--public-key", public, "--expect-head", ""]) == 2
     short = tmp_path / "short.jsonl"
     short.write_text("\n".join(export.read_text().splitlines()[:-3]) + "\n")
     assert cli_main(["replay", "--ledger", str(short), "--public-key", public,
                      "--expect-head", f"{seq}:{digest}"]) == 1
-    assert "not at the expected head" in capsys.readouterr().out
+    assert "before the pinned head" in capsys.readouterr().out
     assert cli_main(["replay", "--ledger", str(export), "--public-key", public, "--expect-head", "12"]) == 2
     assert "--expect-head" in capsys.readouterr().err
     notledger = tmp_path / "not.db"
     notledger.write_bytes(b"this is not a database" * 100)
     assert cli_main(["replay", "--ledger", str(notledger), "--public-key", public]) == 2
-    assert cli_main(["replay", "--ledger", str(export), "--public-key", "zz"]) in (1, 2)
+    assert cli_main(["replay", "--ledger", str(export), "--public-key", "zz"]) == 1  # verifies nothing
 
 
 def test_ledger_verify_gives_the_head(recorded):
@@ -437,3 +444,100 @@ def test_ledger_verify_gives_the_head(recorded):
     doc = TestClient(build_app(cfg)).get("/v1/ledger/verify", headers={"Authorization": f"Bearer {rd}"}).json()
     rows = load_ledger_rows(cfg.ledger_path)
     assert doc["intact"] is True and doc["head"] == {"seq": rows[-1]["seq"], "hash": rows[-1]["hash"]}
+
+
+
+# -- review round 2: the pin, tiers, record ids, the judge ---------------------------------
+
+def test_a_ledger_that_grew_after_its_head_was_pinned_passes_and_says_so(recorded, capsys):
+    cfg, public, _ = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    pin = _head(rows)
+    build_app(cfg).state.plane.ingest(ev(trace="trc_late", content="hello"))  # the node keeps working
+    report = replay_ledger(cfg.ledger_path, public, expect_head=pin)
+    assert report.reproduced and report.head_pinned and report.unanchored == len(load_ledger_rows(cfg.ledger_path)) - pin[0]
+    assert cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public,
+                     "--expect-head", f"{pin[0]}:{pin[1]}"]) == 0
+    assert f"the last {report.unanchored} records are after the pin" in capsys.readouterr().out
+
+
+def test_a_pin_whose_record_has_another_hash_fails(recorded):
+    cfg, public, _ = recorded
+    rows = load_ledger_rows(cfg.ledger_path)
+    report = replay_rows(rows, public, expect_head=(rows[-1]["seq"], rows[-2]["hash"]))
+    assert not report.reproduced and not report.head_pinned
+    assert report.problems == [f"the record at seq {rows[-1]['seq']} is not the pinned head (another or a rewritten ledger)"]
+    assert not replay_rows(rows, public, expect_head=(0, rows[-1]["hash"])).reproduced
+
+
+@pytest.mark.parametrize("payload", [
+    {"record_id": ["x"], "detections": []},                                   # unhashable id
+    {"record_id": None, "detections": []},
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": []}]},
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [{"a": 1}]}]},
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "urgent", "tiers": [1]}]},
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high"}]},  # no tier at all
+    {"record_id": "STEP", "detections": [{"signal": "exfiltration", "severity": "high", "tiers": [1]},
+                                         {"signal": "exfiltration", "severity": "low", "tiers": [2]}]},
+])
+def test_a_detections_record_the_node_could_not_have_written_is_a_problem(recorded, payload):
+    cfg, public, _ = recorded
+    if payload["record_id"] == "STEP":
+        payload = {**payload, "record_id": _step_id(cfg, "trc_calm")}
+    rec = _append(cfg, "detections", payload)
+    report = replay_ledger(cfg.ledger_path, public)  # never raises
+    assert not report.reproduced and report.problems == [f"seq {rec['seq']}: a detections record that does not parse"]
+
+
+def _det(signal, severity, tiers):
+    return {"signal": signal, "severity": severity, "tiers": tiers}
+
+
+def _cmp(rec_dets, replayed):
+    from types import SimpleNamespace
+
+    from agentxdr.replay import _compare
+
+    event = AgentEvent.model_validate({"trace_id": "t", "span_id": "s", "ts": "2026-12-10T00:00:00Z",
+                                       "kind": "tool_call", "identity": {"agent_id": "a"}, "emitter": "test"})
+    dets = [SimpleNamespace(signal=s, severity=v) for s, v in replayed]
+    return _compare({"seq": 1, "record_id": "r"}, event, {"catalog_version": 1}, rec_dets, dets, 1).status
+
+
+def test_a_judge_only_signal_the_replay_now_raises_is_a_mismatch():
+    # The replay never runs the judge: its own rule raising the signal is a divergence.
+    assert _cmp([_det("indirect_injection", "high", [3])], [("indirect_injection", "high")]) == "mismatch"
+    assert _cmp([_det("indirect_injection", "high", [3])], []) == "reproduced"  # control
+
+
+def test_severity_where_the_judge_contributed_may_be_higher_never_lower():
+    assert _cmp([_det("indirect_injection", "high", [1, 3])], [("indirect_injection", "medium")]) == "reproduced"
+    assert _cmp([_det("indirect_injection", "low", [1, 3])], [("indirect_injection", "high")]) == "mismatch"
+    assert _cmp([_det("indirect_injection", "high", [1])], [("indirect_injection", "medium")]) == "mismatch"
+    assert _cmp([_det("indirect_injection", "high", [1])], [("indirect_injection", "high")]) == "reproduced"
+
+
+def test_which_recorded_findings_restore_a_flag():
+    from agentxdr.replay import _restores_flag
+
+    assert _restores_flag(_det("secret_in_content", "high", [1]))      # plaintext only
+    assert _restores_flag(_det("indirect_injection", "high", [1, 3]))  # the judge contributed
+    assert _restores_flag(_det("goal_drift", "high", [3]))
+    assert not _restores_flag(_det("indirect_injection", "high", [1]))  # re-derivable: the replay decides
+    assert not _restores_flag(_det("secret_in_content", "medium", [1]))
+
+
+def test_ledger_verify_gives_no_head_for_a_broken_chain(recorded):
+    cfg, _public, _ = recorded
+    rd = add_token(cfg.tokens_path, "b", ["auditor"])
+    _tamper(cfg.ledger_path, 2, lambda b: b["payload"].update(tool="x"))
+    doc = TestClient(build_app(cfg)).get("/v1/ledger/verify", headers={"Authorization": f"Bearer {rd}"}).json()
+    assert doc["intact"] is False and doc["head"] is None
+
+
+def test_a_corrupt_node_key_is_an_error_not_a_crash(recorded, monkeypatch, capsys):
+    cfg, _public, _ = recorded
+    cfg.key_path.write_bytes(b"not a key")
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    assert cli_main(["replay"]) == 2
+    assert "cannot read this node's key" in capsys.readouterr().err

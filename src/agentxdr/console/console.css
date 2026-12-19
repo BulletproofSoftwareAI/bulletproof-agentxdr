@@ -120,3 +120,19 @@ dialog .err { min-height: 1.2em; }
   th, td { padding: 6px 8px; }
   .wrap { padding: 14px 10px 40px; }
 }
+
+/* Phase 2 (C2.6): cases */
+.case-body { padding: 10px 12px 12px; }
+.case-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; }
+.case-facts dt { color: var(--muted); }
+.case-facts dd { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; overflow-wrap: anywhere; }
+.sub-head { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.notes li { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); overflow-wrap: anywhere; white-space: pre-wrap; }
+.notes .by { color: var(--muted); font-size: 12px; white-space: normal; }
+#case-timeline .step .what, #case-timeline .step .facts { overflow-wrap: anywhere; min-width: 0; }
+.sitem .mono, #case-head code { overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .case-facts { grid-template-columns: 1fr; }
+  .case-facts dt { margin-top: 4px; }
+}

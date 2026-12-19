@@ -3,7 +3,9 @@
 // /v1/responses, /v1/playbooks). Its writes are POST /v1/console/signin and
 // /v1/console/signout (who used the console and why it ended), alert triage
 // (POST /v1/alerts/{id}/triage, POST /v1/alerts/triage; analyst or operator) and
-// release (POST /v1/release; operator, with step-up). Controls a role cannot use
+// release (POST /v1/release; operator, with step-up) and cases (C2.6: POST /v1/cases,
+// /v1/cases/{id}/notes and /v1/cases/{id}/status; analyst or operator; GET
+// /v1/cases/{id}/export for any reader). Controls a role cannot use
 // are hidden or disabled; the node checks every request regardless. Every value
 // shown is caller- or ledger-supplied, so the DOM is built with textContent only,
 // never an HTML-parsing sink (the tests enforce this).
@@ -33,10 +35,18 @@ const BULK_MAX = 200;
 const NOTE_MAX = 1000;
 const REASON_MIN = 8;
 const REASON_MAX = 500;
-const TABS = ['alerts', 'sessions', 'holds', 'responses', 'playbooks', 'catalog', 'health'];
+const TABS = ['alerts', 'cases', 'sessions', 'holds', 'responses', 'playbooks', 'catalog', 'health'];
+const CASE_FILTERS = ['open', 'closed', 'all'];
+const CASE_TITLE_MAX = 200;
+const CASE_NOTE_MAX = 4000;
+const CASE_TIMELINE_LIMIT = 500;
+// The page opens on the Cases view when loaded from .../console/cases.
+const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
-                me: null, selected: new Set(), triageIds: null, releaseClass: null };
+                me: null, selected: new Set(), triageIds: null, releaseClass: null,
+                caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
+                traceWanted: null };
 
 const $ = (id) => document.getElementById(id);
 
@@ -66,7 +76,7 @@ class ActionError extends Error {}
 // What the signed-in token's roles allow in the console. The node is the real check.
 function can(what) {
   const roles = (state.me && state.me.roles) || [];
-  if (what === 'triage') return roles.includes('analyst') || roles.includes('operator');
+  if (what === 'triage' || what === 'case') return roles.includes('analyst') || roles.includes('operator');
   if (what === 'release') return roles.includes('operator');
   return false;
 }
@@ -338,7 +348,12 @@ function renderBulk(shown) {
   other.type = 'button';
   other.disabled = n === 0 || n > BULK_MAX;
   other.addEventListener('click', () => openTriage([...state.selected], 'acknowledged'));
-  bar.append(el('span', 'label', `${n} selected`), all, none, ack, other);
+  const kase = el('button', null, 'Open case…');
+  kase.type = 'button';
+  kase.id = 'bulk-case';
+  kase.disabled = n === 0 || n > BULK_MAX;
+  kase.addEventListener('click', () => openCaseDialog({ alert_ids: [...state.selected] }));
+  bar.append(el('span', 'label', `${n} selected`), all, none, ack, other, kase);
   if (n > BULK_MAX) bar.append(el('span', 'err', `At most ${BULK_MAX} at once.`));
   const msg = el('span', 'muted', '');
   msg.id = 'bulk-msg';
@@ -425,7 +440,8 @@ function renderSessions(d) {
   list.replaceChildren();
   $('session-count').textContent = `${d.sessions.length} session${d.sessions.length === 1 ? '' : 's'}`;
   if (!d.sessions.length) { list.append(el('div', 'empty', 'No agent events in the recent ledger.')); }
-  if (!state.trace || !d.sessions.some((s) => s.trace === state.trace)) state.trace = d.sessions.length ? d.sessions[0].trace : null;
+  const missing = state.traceWanted !== null && state.trace === state.traceWanted && !d.sessions.some((s) => s.trace === state.trace);
+  if (!missing && (!state.trace || !d.sessions.some((s) => s.trace === state.trace))) state.trace = d.sessions.length ? d.sessions[0].trace : null;
   for (const s of d.sessions) {
     const item = el('div', 'sitem');
     item.tabIndex = 0;
@@ -433,7 +449,7 @@ function renderSessions(d) {
     const t = el('div', 't');
     t.append(el('span', 'mono', s.trace), s.maxRank >= 0 ? sevPill(SEVERITIES[2 - s.maxRank]) : pill('clean', 'ok'));
     item.append(t, el('div', 's', `${s.steps.length} step${s.steps.length === 1 ? '' : 's'} · ${[...s.agents].join(', ') || 'unknown agent'} · ${shortTime(s.lastTs)}`));
-    const pick = () => { state.trace = s.trace; renderSessions(state.data); };
+    const pick = () => { state.trace = s.trace; state.traceWanted = null; renderSessions(state.data); };
     item.addEventListener('click', pick);
     item.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') pick(); });
     list.append(item);
@@ -442,10 +458,21 @@ function renderSessions(d) {
   const tl = $('timeline');
   tl.replaceChildren();
   const sess = d.sessions.find((s) => s.trace === state.trace);
+  if (!sess && missing) {
+    head.replaceChildren(el('span', 'label', 'Session'), el('code', null, state.trace),
+                         el('span', 'muted', `is not in the last ${FEED_LIMIT} ledger records; a case's timeline still has its records.`));
+    return;
+  }
   if (!sess) { head.replaceChildren(el('span', 'label', 'Timeline')); return; }
   const nDet = sess.steps.reduce((n, s) => n + s.detections.length, 0);
   head.replaceChildren(el('span', 'label', 'Session'), el('code', null, sess.trace),
                        pill(`${sess.steps.length} step${sess.steps.length === 1 ? '' : 's'}`), nDet ? pill(`${nDet} detection${nDet === 1 ? '' : 's'}`, 'sev-medium') : pill('no detections', 'ok'));
+  if (can('case')) {
+    const b = el('button', null, 'Open case…');
+    b.type = 'button';
+    b.addEventListener('click', () => openCaseDialog({ trace_ids: [sess.trace] }));
+    head.append(b);
+  }
   for (const s of sess.steps) {
     const top = s.detections.reduce((m, x) => Math.max(m, RANK[x.severity] ?? 0), -1);
     const li = el('li', 'step' + (top >= 0 ? ' sev-' + SEVERITIES[2 - top] : ''));
@@ -651,17 +678,344 @@ async function submitRelease() {
   }
 }
 
+
+// --- cases (C2.6) -------------------------------------------------------------------
+
+function plural(n, word) { return `${n} ${word}${n === 1 ? '' : 's'}`; }
+
+function renderCases(d) {
+  const bar = $('case-filter');
+  bar.replaceChildren();
+  chipBar(bar, 'Cases', CASE_FILTERS, state.caseFilter,
+          (s) => (s === 'all' ? d.cases.length : d.cases.filter((c) => c.status === s).length),
+          (s) => { state.caseFilter = s; renderCases(state.data); loadCase(); });
+  $('case-new-bar').hidden = !can('case');
+  const list = $('case-list');
+  list.replaceChildren();
+  const shown = d.cases.filter((c) => state.caseFilter === 'all' || c.status === state.caseFilter)
+    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  // The selection is always one of the cases shown, so a hidden case is never the one acted on.
+  if (!shown.some((c) => c.case_id === state.caseId)) state.caseId = shown.length ? shown[0].case_id : null;
+  if (!shown.length) {
+    list.append(el('div', 'empty', d.cases.length ? 'No cases match this filter.'
+      : 'No cases yet. Open one from selected alerts, from a session, or with New case.'));
+  }
+  for (const c of shown) {
+    const item = el('div', 'sitem');
+    item.tabIndex = 0;
+    item.setAttribute('aria-current', String(c.case_id === state.caseId));
+    const t = el('div', 't');
+    t.append(el('span', null, c.title), pill(c.status, c.status === 'open' ? 'accent' : 'ok'));
+    item.append(t, el('div', 's', `${plural(c.alert_ids.length, 'alert')} · ${plural(c.trace_ids.length, 'session')} · `
+                                  + `${plural(c.notes, 'note')} · ${shortTime(c.updated_at)}`));
+    const pick = () => selectCase(c.case_id);
+    item.addEventListener('click', pick);
+    item.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') pick(); });
+    list.append(item);
+  }
+}
+
+function selectCase(id) {
+  state.caseId = id;
+  $('case-msg').textContent = '';
+  renderCases(state.data);
+  loadCase();
+}
+
+// Load the selected case's detail. Until it arrives, the panel shows no case and offers no
+// action, so an action never applies to a case other than the one on screen.
+async function loadCase() {
+  const id = state.caseId;
+  const gen = state.gen;
+  if (id !== state.caseShown) renderCaseDetail(null, id ? 'Loading the case…' : 'Select a case.');
+  if (!id) return;
+  try {
+    const d = await api(`/v1/cases/${encodeURIComponent(id)}?limit=${CASE_TIMELINE_LIMIT}`);
+    if (gen !== state.gen || id !== state.caseId) return;
+    renderCaseDetail(d);
+  } catch (err) {
+    if (gen !== state.gen || id !== state.caseId) return;
+    if (err instanceof AuthError) { signOut(err.message); return; }
+    renderCaseDetail(null, 'Could not load the case: ' + err.message);
+  }
+}
+
+function fact(dl, label, ...values) {
+  const dd = el('dd');
+  dd.append(...(values.length ? values : [el('span', 'muted', 'none')]));
+  dl.append(el('dt', null, label), dd);
+}
+
+const KIND_LABEL = { agent_event: 'step', check: 'check', detections: 'detection', alert: 'alert', hold: 'hold',
+                     response: 'response', verdict: 'verdict', triage: 'triage', case: 'case' };
+
+function caseEventText(p) {
+  const by = p.actor ? ` by ${p.actor}` : '';
+  if (p.event === 'open') return `opened “${p.title || ''}”${by}`;
+  if (p.event === 'link') return `linked ${plural((p.alert_ids || []).length, 'alert')} and ${plural((p.trace_ids || []).length, 'session')}${by}`;
+  if (p.event === 'note') return `note${by}`;
+  if (p.event === 'status') return `${p.status === 'closed' ? 'closed' : 'reopened'}${by}`;
+  if (p.event === 'export') return `exported ${plural(Number(p.record_count) || 0, 'record')}${by}`;
+  return String(p.event || 'case record');
+}
+
+// One timeline entry: a signed ledger record of the case, shown by kind.
+function caseStep(e, catalog) {
+  const p = e.payload || {};
+  let top = -1;
+  let what = '';
+  const facts = el('div', 'facts');
+  const extra = [];
+  if (e.kind === 'agent_event') {
+    what = [p.kind, p.tool].filter(Boolean).join(' · ');
+    const agent = p.identity && p.identity.agent_id;
+    if (agent) what += ` by ${agent}`;
+    if (p.kind === 'tool_call' || p.consequence) facts.append(pill(`consequence: ${p.consequence || 'unlabeled'}`, p.consequence ? '' : 'sev-medium'));
+    if (p.sink_trust) facts.append(pill(`sink: ${p.sink_trust}`));
+    if (p.data_sensitivity) facts.append(pill(`data: ${p.data_sensitivity}`));
+  } else if (e.kind === 'check') {
+    what = `hold check · ${[p.kind, p.tool].filter(Boolean).join(' · ')}`;
+    if (p.disposition && p.disposition.action) facts.append(pill(String(p.disposition.action)));
+  } else if (e.kind === 'detections') {
+    const dets = Array.isArray(p.detections) ? p.detections : [];
+    what = dets.map((x) => x.signal).join(', ');
+    for (const det of dets) { top = Math.max(top, RANK[det.severity] ?? 0); extra.push(detectionCard(det, catalog)); }
+  } else if (e.kind === 'alert') {
+    what = (p.signals || []).join(', ');
+    top = RANK[p.severity] ?? 0;
+    facts.append(sevPill(p.severity));
+  } else if (e.kind === 'hold') {
+    what = p.action === 'hold' ? 'held' : 'would hold';
+    for (const r of p.reasons || []) facts.append(el('code', null, r));
+  } else if (e.kind === 'response') {
+    what = p.playbook ? `playbook ${p.playbook}` : `by ${p.actor || 'unknown'}`;
+    for (const st of p.steps || []) extra.push(el('div', 'small', stepText(st)));
+  } else if (e.kind === 'verdict') {
+    what = `${p.verdict} by ${p.human_actor || 'unknown'}`;
+    if (p.note) extra.push(el('div', 'muted small', p.note));
+  } else if (e.kind === 'triage') {
+    what = `${TRIAGE_LABEL[p.status] || p.status} by ${p.actor || 'unknown'}`;
+    if (p.note) extra.push(el('div', 'muted small', p.note));
+  } else if (e.kind === 'case') {
+    what = caseEventText(p);
+    const text = p.event === 'note' ? p.text : p.note;
+    if (text) extra.push(el('div', 'small', text));
+  }
+  const li = el('li', 'step' + (top >= 0 ? ' sev-' + SEVERITIES[2 - top] : ''));
+  const h = el('div', 'head');
+  h.append(el('span', 'muted', shortTime(e.ts)), pill(KIND_LABEL[e.kind] || e.kind, e.kind === 'case' ? 'accent' : ''),
+           el('span', 'what', what));
+  facts.append(el('span', 'muted mono', `seq ${e.seq} · ${String(e.hash || '').slice(7, 19)}`));
+  li.append(h, facts, ...extra);
+  return li;
+}
+
+function renderCaseDetail(d, message) {
+  const head = $('case-head');
+  const facts = $('case-facts');
+  const notes = $('case-notes');
+  const tl = $('case-timeline');
+  facts.replaceChildren();
+  notes.replaceChildren();
+  tl.replaceChildren();
+  if (!d) {
+    state.caseShown = null;
+    state.caseShownStatus = null;
+    head.replaceChildren(el('span', 'label', 'Case'));
+    $('case-actions').hidden = true;
+    $('case-timeline-head').textContent = 'Timeline';
+    notes.append(el('li', 'muted', message || 'Select a case.'));
+    return;
+  }
+  const c = d.case;
+  state.caseShown = c.case_id;
+  head.replaceChildren(el('span', 'label', 'Case'), el('strong', null, c.title),
+                       pill(c.status, c.status === 'open' ? 'accent' : 'ok'), el('code', 'muted', c.case_id));
+  $('case-actions').hidden = false;
+  const write = can('case');
+  $('case-note').hidden = !write;
+  $('case-status').hidden = !write;
+  $('case-note').disabled = c.status !== 'open';
+  $('case-note').title = c.status === 'open' ? '' : 'Reopen the case to add notes';
+  $('case-status').textContent = c.status === 'open' ? 'Close case' : 'Reopen case';
+  state.caseShownStatus = c.status;
+  fact(facts, 'Opened', el('span', null, `${shortTime(c.opened_at)} by ${c.opened_by || 'unknown'}`));
+  fact(facts, 'Updated', el('span', null, shortTime(c.updated_at)));
+  fact(facts, 'Alerts', ...c.alert_ids.map((a) => el('code', null, a)));
+  fact(facts, 'Sessions', ...c.trace_ids.map((t) => {
+    const b = el('button', 'chip mono', t);
+    b.type = 'button';
+    b.title = 'Open this session';
+    b.addEventListener('click', () => openSession(t));
+    return b;
+  }));
+  fact(facts, 'Exports', el('span', null, String(c.exports || 0)));
+  if (!d.notes.length) notes.append(el('li', 'muted', 'No notes yet.'));
+  for (const n of d.notes) {
+    const li = el('li', null, n.text);
+    const what = n.event === 'status' ? (n.status === 'closed' ? ' · on closing' : ' · on reopening') : '';
+    li.append(el('div', 'by', `${n.actor || 'unknown'} · ${shortTime(n.ts)}${what}`));
+    notes.append(li);
+  }
+  $('case-timeline-head').textContent = `Timeline · ${plural(d.total, 'signed record')}`
+    + (d.truncated ? ` (newest ${d.timeline.length} shown; the export has all)` : '');
+  if (!d.timeline.length) tl.append(el('li', 'muted', 'No records.'));
+  const catalog = state.data ? state.data.catalog : new Map();
+  for (const e of d.timeline) tl.append(caseStep(e, catalog));
+}
+
+function openCaseDialog(from) {
+  const alertIds = from.alert_ids || [];
+  const traceIds = from.trace_ids || [];
+  state.caseFrom = { alert_ids: alertIds, trace_ids: traceIds };
+  const parts = [];
+  if (alertIds.length) parts.push(plural(alertIds.length, 'selected alert'));
+  if (traceIds.length) parts.push(`session ${traceIds.join(', ')}`);
+  $('case-target').textContent = parts.length
+    ? `From ${parts.join(' and ')}.${alertIds.length ? ' Its alerts are marked escalated.' : ''}`
+    : 'An empty case: add notes now, link alerts or sessions through the API.';
+  let title = '';
+  if (alertIds.length && state.data) {
+    const a = state.data.alerts.find((x) => x.alert_id === alertIds[0]);
+    if (a) title = `${(a.signals || []).join(', ')} on ${a.agent_id || 'unknown agent'}`;
+  } else if (traceIds.length) {
+    title = `Session ${traceIds[0]}`;
+  }
+  $('case-title-input').value = title.slice(0, CASE_TITLE_MAX);
+  $('case-open-note').value = '';
+  $('case-err').textContent = '';
+  $('case-dialog').showModal();
+  $('case-title-input').focus();
+}
+
+async function submitCase() {
+  const from = state.caseFrom || { alert_ids: [], trace_ids: [] };
+  const title = $('case-title-input').value.trim();
+  const note = $('case-open-note').value.trim();
+  if (!title || title.length > CASE_TITLE_MAX) { $('case-err').textContent = `Give the case a title of up to ${CASE_TITLE_MAX} characters.`; return; }
+  if (note.length > CASE_NOTE_MAX) { $('case-err').textContent = `The note is at most ${CASE_NOTE_MAX} characters.`; return; }
+  $('case-save').disabled = true;
+  try {
+    const r = await act('/v1/cases', { title, alert_ids: from.alert_ids, trace_ids: from.trace_ids, ...(note ? { note } : {}) });
+    $('case-dialog').close();
+    if (from.alert_ids.length) state.selected.clear();
+    state.caseFilter = 'open';
+    state.caseId = r.case.case_id;
+    selectTab('cases');
+    await load();
+    $('case-msg').textContent = 'Case opened.';
+  } catch (err) {
+    if (err instanceof AuthError) { $('case-dialog').close(); signOut(err.message); return; }
+    $('case-err').textContent = 'Not opened: ' + err.message;
+  } finally {
+    $('case-save').disabled = false;
+  }
+}
+
+const NOTE_MODES = {
+  note: { title: 'Add a note', label: 'Note (up to 4000 characters, signed on the ledger)', save: 'Save note' },
+  close: { title: 'Close case', label: 'Resolution note (optional)', save: 'Close case' },
+  reopen: { title: 'Reopen case', label: 'Why it is reopened (optional)', save: 'Reopen case' },
+};
+
+function openCaseNote(mode) {
+  if (!state.caseShown || !NOTE_MODES[mode]) return;
+  state.caseNoteMode = mode;
+  state.caseNoteFor = state.caseShown;
+  $('case-note-title').textContent = NOTE_MODES[mode].title;
+  $('case-note-label').textContent = NOTE_MODES[mode].label;
+  $('case-note-save').textContent = NOTE_MODES[mode].save;
+  $('case-note-text').value = '';
+  $('case-note-err').textContent = '';
+  $('case-note-dialog').showModal();
+  $('case-note-text').focus();
+}
+
+async function submitCaseNote() {
+  const id = state.caseNoteFor;
+  const mode = state.caseNoteMode;
+  const text = $('case-note-text').value.trim();
+  if (!id || !mode) return;
+  if (mode === 'note' && !text) { $('case-note-err').textContent = 'Write a note first.'; return; }
+  if (text.length > CASE_NOTE_MAX) { $('case-note-err').textContent = `At most ${CASE_NOTE_MAX} characters.`; return; }
+  $('case-note-save').disabled = true;
+  try {
+    if (mode === 'note') {
+      await act(`/v1/cases/${encodeURIComponent(id)}/notes`, { text });
+    } else {
+      await act(`/v1/cases/${encodeURIComponent(id)}/status`, { status: mode === 'close' ? 'closed' : 'open', ...(text ? { note: text } : {}) });
+    }
+    $('case-note-dialog').close();
+    // Keep the case in view whatever the filter, so the message is about the case shown.
+    if (mode !== 'note' && state.caseFilter !== 'all') state.caseFilter = 'all';
+    await load();
+    $('case-msg').textContent = mode === 'note' ? 'Note added.' : mode === 'close' ? 'Case closed.' : 'Case reopened.';
+  } catch (err) {
+    if (err instanceof AuthError) { $('case-note-dialog').close(); signOut(err.message); return; }
+    $('case-note-err').textContent = 'Not recorded: ' + err.message;
+  } finally {
+    $('case-note-save').disabled = false;
+  }
+}
+
+// Download the case export (its records as stored, plus the signed export record). Any reader may.
+async function exportCase() {
+  const id = state.caseShown;
+  if (!id) return;
+  $('case-export').disabled = true;
+  $('case-msg').textContent = '';
+  try {
+    let resp;
+    try {
+      resp = await KIT.send('GET', `/v1/cases/${encodeURIComponent(id)}/export`, { token: SESSION.token() });
+    } catch (err) {
+      if (err instanceof KIT.NetworkError) throw new ActionError('the node did not answer');
+      throw err;
+    }
+    if (resp.status === 401) throw new AuthError('Token rejected.');
+    const text = await resp.text();
+    if (!resp.ok) {
+      let j = null;
+      try { j = JSON.parse(text); } catch { j = null; }
+      throw new ActionError(detailText(j) || `HTTP ${resp.status}`);
+    }
+    const doc = JSON.parse(text);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const a = el('a');
+    a.href = url;
+    a.download = `agentxdr-case-${String(doc.case_id || id).replace(/[^A-Za-z0-9_-]/g, '')}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    $('case-msg').textContent = `Exported ${plural((doc.records || []).length, 'record')} and the signed export record. `
+      + 'Check it with: agentxdr verify-case <file> --public-key <this node\'s key>.';
+    loadCase();
+  } catch (err) {
+    if (err instanceof AuthError) { signOut(err.message); return; }
+    $('case-msg').textContent = 'Not exported: ' + err.message;
+  } finally {
+    $('case-export').disabled = false;
+  }
+}
+
 function selectTab(name) {
   state.tab = name;
   for (const t of TABS) {
     $('tab-' + t).setAttribute('aria-selected', String(t === name));
     $('view-' + t).hidden = t !== name;
   }
+  // Keep the address on .../console/cases while the Cases view is open (same page, no reload).
+  const base = window.location.pathname.replace(CASES_PATH, '').replace(/\/+$/, '');
+  const want = name === 'cases' ? `${base}/cases` : base;
+  if (want && want !== window.location.pathname) window.history.replaceState(null, '', want);
+  if (name === 'cases' && state.data) loadCase();
 }
 
 function openSession(trace) {
   if (!trace) return;
   state.trace = trace;
+  state.traceWanted = trace;
   renderSessions(state.data);
   selectTab('sessions');
 }
@@ -672,8 +1026,14 @@ function resetSession() {
   state.selected.clear();
   state.triageIds = null;
   state.releaseClass = null;
+  state.caseFrom = null;
+  state.caseNoteMode = null;
+  state.caseNoteFor = null;
+  state.caseShown = null;
+  state.caseShownStatus = null;
+  state.traceWanted = null;
   clearStepUp();
-  for (const id of ['triage-dialog', 'release-dialog']) if ($(id).open) $(id).close();
+  for (const id of ['triage-dialog', 'release-dialog', 'case-dialog', 'case-note-dialog']) if ($(id).open) $(id).close();
 }
 
 function showSignin(message) {
@@ -691,11 +1051,12 @@ async function load() {
   const gen = ++state.gen;
   let fresh;
   try {
-    const [health, stats, alerts, feed, catalog, verify, holds, verdicts, responses, playbooks] = await Promise.all([
+    const [health, stats, alerts, feed, catalog, verify, holds, verdicts, responses, playbooks, cases] = await Promise.all([
       KIT.send('GET', '/health').then((r) => r.json()),
       api('/v1/stats'), api(`/v1/alerts?limit=${ALERT_LIMIT}`), api(`/v1/feed?limit=${FEED_LIMIT}`),
       api('/v1/catalog'), api('/v1/ledger/verify'), api(`/v1/holds?limit=${LIST_LIMIT}`),
       api(`/v1/verdicts?limit=${LIST_LIMIT}`), api(`/v1/responses?limit=${LIST_LIMIT}`), api('/v1/playbooks'),
+      api(`/v1/cases?limit=${LIST_LIMIT}`),
     ]);
     const cat = new Map((catalog.detections || []).map((e) => [e.id, e]));
     fresh = { health, stats, verify, alerts: alerts.alerts || [], sessions: buildSessions(feed.events || []),
@@ -703,7 +1064,8 @@ async function load() {
               responses: { responses: responses.responses || [], contained: responses.contained || [],
                            owed: responses.owed || [], containment_link: Boolean(responses.containment_link) },
               playbooks: { version: playbooks.version, containment_link: Boolean(playbooks.containment_link),
-                           playbooks: playbooks.playbooks || [] } };
+                           playbooks: playbooks.playbooks || [] },
+              cases: (cases.cases || []).map((c) => ({ ...c, alert_ids: c.alert_ids || [], trace_ids: c.trace_ids || [] })) };
   } catch (err) {
     if (gen !== state.gen) return;
     if (err instanceof AuthError) { SESSION.end(); showSignin(err.message); return; }
@@ -717,6 +1079,7 @@ async function load() {
     return;
   }
   if (gen !== state.gen) return;
+  const first = !state.data;
   state.data = fresh;
   $('auth-err').textContent = '';
   $('signin').hidden = true;
@@ -731,15 +1094,20 @@ async function load() {
   renderPlaybooks(d);
   renderCatalog(d);
   renderHealth(d);
+  renderCases(d);
+  if (first) selectTab(state.tab);
+  // The case detail is read only while the Cases view is open (and when it is opened).
+  else if (state.tab === 'cases') loadCase();
   $('foot').textContent = can('release')
-    ? 'Operator: you can triage alerts and release classes this node contained (release asks for your token again and a reason). Every action is a signed ledger record.'
+    ? 'Operator: you can triage alerts, work cases and release classes this node contained (release asks for your token again and a reason). Every action is a signed ledger record.'
     : can('triage')
-      ? 'Analyst: you can triage alerts; each change is a signed ledger record. Release needs an operator.'
-      : 'Auditor: read-only view.';
+      ? 'Analyst: you can triage alerts and work cases; each change is a signed ledger record. Release needs an operator.'
+      : 'Auditor: read-only view; you can export a case.';
   if (!state.timer) state.timer = setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  if (CASES_PATH.test(window.location.pathname)) state.tab = 'cases';
   $('auth').addEventListener('submit', (ev) => {
     ev.preventDefault();
     const tok = $('token').value.trim();
@@ -758,5 +1126,15 @@ document.addEventListener('DOMContentLoaded', () => {
   $('release-cancel').addEventListener('click', () => { clearStepUp(); $('release-dialog').close(); });
   // Escape closes a dialog without its Cancel button: clear the step-up either way.
   $('release-dialog').addEventListener('close', clearStepUp);
+  $('case-new').addEventListener('click', () => openCaseDialog({}));
+  $('case-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitCase(); });
+  $('case-cancel').addEventListener('click', () => $('case-dialog').close());
+  $('case-note').addEventListener('click', () => openCaseNote('note'));
+  $('case-status').addEventListener('click', () => {
+    openCaseNote(state.caseShownStatus === 'closed' ? 'reopen' : 'close');
+  });
+  $('case-note-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitCaseNote(); });
+  $('case-note-cancel').addEventListener('click', () => $('case-note-dialog').close());
+  $('case-export').addEventListener('click', () => exportCase());
   load();
 });

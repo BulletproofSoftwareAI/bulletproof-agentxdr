@@ -26,11 +26,15 @@ What the ledger cannot reproduce, and how it is handled:
   first, the first one). The installed catalog and the earlier ones shipped with it
   (``detect/catalog.v<N>.yaml``) are available; ``catalog`` adds or replaces versions.
   A step recorded under a version no catalog is given for is ``catalog_differs``,
-  not compared. Since such a step's version is inferred, it is also replayed (on a
-  copy of the state) under every other available version it could have run under:
-  any between the records on either side of it, assuming a node's catalog version
-  only rises. If any of them gives another result, the ledger cannot tell which was
-  in force, and the step is ``catalog_ambiguous`` (not a pass).
+  not compared. Since such a step's version is inferred, it is also checked under
+  every other available version it could have run under: any between the records on
+  either side of it, assuming a node's catalog version only rises. One shadow engine
+  per such version replays the whole ledger alongside (so the cost is linear in the
+  ledger, and each version keeps its own history). If any of them gives another
+  result at the step, the ledger cannot tell which was in force, and the step is
+  ``catalog_ambiguous`` (not a pass). A ledger recorded under an older catalog than
+  the newest available can be ambiguous at every step after its last detections
+  record, since the node may have been upgraded there.
 - **Restarts.** In-memory state on the node (call rates, delegation state, the
   in-memory graph) starts empty after a restart, which the ledger does not record. A
   replay carries that state across, so a finding that a restart prevented shows as a
@@ -55,7 +59,6 @@ writes one per step that raised anything); one that does not is a problem.
 
 from __future__ import annotations
 
-import copy
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,7 +97,7 @@ class StepResult:
 class ReplayReport:
     verified: bool
     broken_seq: Optional[int] = None
-    catalog_version: Optional[int] = None  # the default: for steps before any detections record
+    catalog_version: Optional[int] = None  # the default: for a ledger with no detections records
     catalog_versions: list[int] = field(default_factory=list)  # every version steps were replayed under
     catalogs_given: list[int] = field(default_factory=list)  # versions the caller added or replaced
     steps_replayed: int = 0
@@ -104,6 +107,7 @@ class ReplayReport:
     unanchored: int = 0  # records after the pinned one
     steps: list[StepResult] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # worth knowing, not a failure
 
     @property
     def anchored(self) -> bool:
@@ -127,7 +131,7 @@ class ReplayReport:
                 "catalogs_given": self.catalogs_given, "pin_checked": self.pin_checked,
                 "anchored": self.anchored, "steps_replayed": self.steps_replayed,
                 "head": self.head, "head_pinned": self.head_pinned, "unanchored": self.unanchored,
-                "counts": self.counts(), "problems": self.problems, "steps": [s.to_dict() for s in self.steps]}
+                "counts": self.counts(), "problems": self.problems, "notes": self.notes, "steps": [s.to_dict() for s in self.steps]}
 
 
 def _payload(row: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -306,7 +310,10 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
                 recorded[ref] = p
     versions = _step_versions(rows, recorded, default)
     candidates = _candidates(rows, recorded, cats)
-    shared = {id(c): c for c in cats.values()}  # never copied with the engine
+    # One shadow engine per version any step must be checked under, fed every step.
+    shadows = {v: Engine(catalog=cats[v], graph=InMemoryGraph())
+               for v in sorted({v for vs in candidates.values() for v in vs if len(vs) > 1})}
+    _note_downgrades(report, rows, recorded)
     used: set[int] = set()
     seen_traces: set[str] = set()
     for r in rows:
@@ -322,13 +329,6 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         engine.catalog = cats.get(versions[r["record_id"]], cats[default])
         if versions[r["record_id"]] in cats:
             used.add(engine.catalog.version)
-        others = []
-        for v in candidates.get(r["record_id"], ()):
-            if v != engine.catalog.version:
-                twin = copy.deepcopy(engine, dict(shared))  # this step only, from the same state
-                twin.catalog = cats[v]
-                twin.graph.add_event(event)
-                others.append((v, {d.signal: d.severity for d in twin.evaluate(event, event).detections}))
         engine.graph.add_event(event)
         evaluation = engine.evaluate(event, event)  # the stored event is all the ledger has
         report.steps_replayed += 1
@@ -337,8 +337,18 @@ def replay_rows(rows: Iterable[dict[str, Any]], public_hex: str, *, traces: Opti
         # What only plaintext or the judge could show on the node: its high findings
         # flagged the agent. Findings the replay can re-derive flag it (inside evaluate)
         # only if the replay raises them too.
-        if any(_restores_flag(d) for d in rec_dets):
+        restore = any(_restores_flag(d) for d in rec_dets)
+        if restore:
             engine.graph.flag_agent(event.identity.agent_id)
+        others = []
+        mine_here = candidates.get(r["record_id"], ())
+        for v, shadow in shadows.items():
+            shadow.graph.add_event(event)
+            theirs = shadow.evaluate(event, event)
+            if restore:
+                shadow.graph.flag_agent(event.identity.agent_id)
+            if v in mine_here and v != engine.catalog.version:
+                others.append((v, {d.signal: d.severity for d in theirs.detections}))
         step = _compare(r, event, rec, rec_dets, evaluation.detections, engine.catalog.version)
         if versions[r["record_id"]] not in cats:
             step.status = "catalog_differs"  # no catalog for the version this step ran under
@@ -374,6 +384,20 @@ def _check_pin(report: ReplayReport, rows: list[dict[str, Any]], pin: tuple[int,
     else:
         report.head_pinned = True
         report.unanchored = len(rows) - seq
+
+
+def _note_downgrades(report: ReplayReport, rows: list[dict[str, Any]],
+                     recorded: dict[str, dict[str, Any]]) -> None:
+    """A recorded catalog version that goes down: the candidate check assumes it only rises."""
+    last: Optional[int] = None
+    for r in rows:
+        v = _version(recorded.get(r["record_id"]) or {}) if r["kind"] == "agent_event" else None
+        if v is None:
+            continue
+        if last is not None and v < last:
+            report.notes.append(f"seq {r['seq']}: the catalog version went down (v{last} to v{v}); steps around "
+                                "it are checked as if versions only rose")
+        last = v
 
 
 def _compare(r: dict[str, Any], event: AgentEvent, rec: dict[str, Any], rec_dets: list[dict[str, Any]],

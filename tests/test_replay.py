@@ -785,3 +785,87 @@ def test_steps_after_the_last_record_are_checked_against_newer_catalogs(tmp_path
     public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
     report = replay_ledger(cfg.ledger_path, public)
     assert [s.status for s in by_trace(report)["t2"]] == ["reproduced", "catalog_ambiguous"]
+
+
+def test_the_version_check_never_copies_the_engine(tmp_path, monkeypatch):
+    # Round 6: a copy of the whole engine per step made replay quadratic. Each version
+    # a step must be checked under gets one shadow engine fed the whole ledger instead.
+    import copy as copy_mod
+
+    from agentxdr.detect import Engine
+
+    real = copy_mod.deepcopy
+    copied: list[str] = []
+
+    def counting(obj, memo=None, _nil=[]):
+        if isinstance(obj, Engine):
+            copied.append("engine")
+        return real(obj, memo)
+
+    monkeypatch.setattr(copy_mod, "deepcopy", counting)
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    for i in range(40):  # every step after the last record could have run under v1 or v2
+        plane.ingest(ev(trace=f"q{i % 4}", agent=f"a{i}", tool=f"tool{i}", content=f"c{i}"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    assert report.reproduced, [s.to_dict() for s in report.steps if s.status != "reproduced"]
+    assert copied == []
+
+
+def test_each_version_checked_keeps_flags_the_ledger_restores(recorded, tmp_path, monkeypatch):
+    # A shadow engine must see the same restored flags as the primary, or a cascade
+    # that only plaintext could start would look like a different result under it.
+    from agentxdr import replay as replay_mod
+
+    _cfg, public, export = recorded
+    v3 = tmp_path / "v3.yaml"
+    version = Catalog.load().version
+    v3.write_text(CATALOG_PATH.read_text().replace(f"version: {version}\n", "version: 3\n", 1))
+    monkeypatch.setattr(replay_mod, "_candidates", lambda rows, rec, avail: {
+        r["record_id"]: [version, 3] for r in rows if r["kind"] == "agent_event"})
+    report = replay_ledger(export, public, catalog=Catalog.load(v3))
+    assert report.reproduced, [s.to_dict() for s in report.steps if s.status != "reproduced"]
+
+
+def test_a_catalog_version_that_goes_down_is_reported(tmp_path, capsys):
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    plane.engine.catalog = _v1()
+    plane.ingest(ev(trace="t2", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    report = replay_ledger(cfg.ledger_path, public)
+    [note] = report.notes
+    assert "went down (v2 to v1)" in note and report.to_dict()["notes"] == [note]
+    cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public, "--unpinned"])
+    assert "note: seq" in capsys.readouterr().out
+    # Versions that only rise give no note.
+    other = tmp_path / "other"
+    cfg2 = Config(data_dir=other, mode="shadow", broker_url=None, broker_token=None)
+    app2 = build_app(cfg2)
+    app2.state.plane.engine.catalog = _v1()
+    app2.state.plane.ingest(ev(trace="t1", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    app2.state.plane.engine.catalog = Catalog.load()
+    app2.state.plane.ingest(ev(trace="t2", sink_trust="untrusted", sensitivity="secret", tool="upload", content="f"))
+    public2 = TestClient(app2).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    assert replay_ledger(cfg2.ledger_path, public2).notes == []
+
+
+def test_the_summary_does_not_name_a_catalog_no_step_ran_under(tmp_path, capsys):
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None)
+    app = build_app(cfg)
+    plane = app.state.plane
+    future = tmp_path / "catalog.yaml"
+    version = Catalog.load().version
+    future.write_text(CATALOG_PATH.read_text().replace(f"version: {version}\n", "version: 99\n", 1))
+    plane.engine.catalog = Catalog.load(future)
+    record_sessions(plane)
+    public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
+    cli_main(["replay", "--ledger", str(cfg.ledger_path), "--public-key", public, "--unpinned"])
+    out = capsys.readouterr().out
+    assert "under no catalog version this replay has" in out and f"under catalog v{version}" not in out

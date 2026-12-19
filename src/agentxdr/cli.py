@@ -162,8 +162,9 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
         print(f"ledger FAILED verification at seq {report.broken_seq}: not replayed", file=sys.stderr)
     else:
         c = report.counts()
-        under = ", ".join(f"v{v}" for v in report.catalog_versions) or f"v{report.catalog_version}"
-        print(f"ledger verified; replayed {report.steps_replayed} steps under catalog {under}; "
+        under = ("catalog " + ", ".join(f"v{v}" for v in report.catalog_versions) if report.catalog_versions
+                 else "no catalog version this replay has")
+        print(f"ledger verified; replayed {report.steps_replayed} steps under {under}; "
               f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
               f"{c['catalog_differs']} under another catalog, {c['catalog_ambiguous']} ambiguous between catalogs")
         for (path_, digest), cv in zip(given, cat):
@@ -189,6 +190,8 @@ def _replay(config: Config, ledger: str | None, public_key: str | None, traces: 
                 print(f"  seq {st.seq} reproduced; plaintext-only, not re-derived: {st.recorded_only}")
         for problem in report.problems:
             print(f"  - {problem}")
+        for note in report.notes:
+            print(f"  note: {note}")
     if not report.reproduced:
         return 1
     if not ((report.head_pinned and report.unanchored == 0) or unpinned):

@@ -25,7 +25,8 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
   `GraphStore` interface: in-memory by default, shared Memgraph when
   `AGENTXDR_MEMGRAPH_URI` is set. Holds ids, step keys and digests only.
 - **detect** — the tiered engine, driven by the versioned `detect/catalog.yaml`
-  (the PRD's nine behaviors). Shadow by default.
+  (the PRD's nine behaviors, and six A2A delegation-graph rules from catalog
+  version 2). Shadow by default.
 - **alerts** — detections at or above a threshold become signed `alert`
   records, `GET /v1/alerts`, and an optional event-router-shaped webhook.
 - **respond** — the hold rule (DEC-07), and graduated playbooks (`respond/playbooks.yaml`):

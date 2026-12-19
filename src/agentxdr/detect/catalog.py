@@ -62,4 +62,21 @@ class Catalog:
             entries[e.id] = e
         if not entries:
             raise CatalogError("catalog has no detections")
+        fan = entries.get("delegation_fan_out")
+        if fan is not None:
+            from .delegation import MAX_DELEGATES_TRACKED
+
+            n, w = fan.params.get("fan_out_threshold"), fan.params.get("window_seconds")
+            if not isinstance(n, int) or isinstance(n, bool) or not 2 <= n <= MAX_DELEGATES_TRACKED:
+                raise CatalogError(f"delegation_fan_out: fan_out_threshold must be an integer from 2 to "
+                                   f"{MAX_DELEGATES_TRACKED}")
+            if not isinstance(w, int) or isinstance(w, bool) or not 1 <= w <= 86_400:
+                raise CatalogError("delegation_fan_out: window_seconds must be an integer from 1 to 86400")
+        depth = entries.get("delegation_depth")
+        if depth is not None:
+            from .delegation import DEPTH_CAP as MAX_DELEGATION_DEPTH
+
+            limit = depth.params.get("max_depth")
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit < MAX_DELEGATION_DEPTH:
+                raise CatalogError(f"delegation_depth: max_depth must be an integer from 1 to {MAX_DELEGATION_DEPTH - 1}")
         return cls(version=version, entries=entries)

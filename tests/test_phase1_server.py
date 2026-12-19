@@ -53,7 +53,7 @@ def test_new_endpoints_need_reader_role(node):
         assert client.get(path).status_code == 401
         assert client.get(path, headers=ing).status_code == 403
         assert client.get(path, headers=rd).status_code == 200
-    assert client.get("/v1/catalog", headers=rd).json()["version"] == 1
+    assert client.get("/v1/catalog", headers=rd).json()["version"] == 2
 
 
 def test_judge_sees_plaintext_but_ledger_never_does(node):

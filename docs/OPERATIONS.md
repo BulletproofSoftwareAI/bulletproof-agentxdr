@@ -78,6 +78,93 @@ and counters (`judged`, `judge_unavailable`, `judge_unparseable`, `alerts`,
 when [SIEM export](#siem-export) is on). Watch
 `judge_unavailable`: a down judge never blocks ingest, it only stops tier 3.
 
+### Delegation (A2A) detections
+
+A step's `delegated_by` (the agent that handed it the work: `bulletproof.delegated_by`
+on an OTel span, or the parent decision's agent on the broker feed) is a delegation
+edge. Six rules read those edges (catalog version 2); all are alert-only
+(playbook `alert-delegation-abuse`), since an edge is the delegate's own claim.
+
+| Detection | Tier | Fires when |
+| --- | --- | --- |
+| `delegation_scope_escalation` | 2 | the delegate calls a tool outside its delegator's grant, or holds a grant wider than it |
+| `delegation_principal_switch` | 2 | the delegate acts for a different human principal than its delegator (names neither) |
+| `unverified_delegator` | 1 | the delegator is one the broker could not verify (`unverified:` prefix) |
+| `delegation_cycle` | 2 | a new edge whose delegate already (transitively) delegates to its delegator: the edge that closes a loop, once |
+| `delegation_depth` | 2 | the longest chain through a new edge is longer than `max_depth` (default 4, 1 to 9) hops, whichever end arrived first |
+| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10, 2 to 256) distinct agents within `window_seconds` (60); again as that burst doubles |
+
+**Everything is per session.** The five tier-2 rules compare steps of one session
+(trace) only, from state the engine keeps itself (not the shared graph store):
+- **No cross-session joins.** A reusable agent that hands work to a peer in one task
+  and takes work from it in another has made no loop. A chain of one-hop tasks is no
+  deep chain. An orchestrator starting one worker per request is no fan-out.
+- **No re-fires and no silencing.** These rules read nothing from the graph store, and
+  run before any rule that does. A restart or a second node neither re-fires them nor
+  silences them.
+- **Several nodes:** a session whose steps are split between nodes is judged per node.
+
+**What a delegate is compared with.**
+- **Grant:** the union of the scopes on the delegator's own tokened steps in the
+  session. An agent that uses a read token and a write token holds both.
+- **Principal:** the person the delegator acted for.
+- **Relays:** a relay agent with no grant or principal of its own does not hide its
+  delegator's. The delegate is compared with the nearest agent above it in the session
+  that has one, named as `granted_by` or `principal_of`.
+- **Not grants:** the broker feed's `scope` (one decision's verb), and a blank scope or
+  principal.
+- **Unknown delegators:** a delegator not yet seen in the session (for one, a parent
+  span that arrives after its child's) fires neither rule.
+
+**Cycle and depth.**
+- **Loops:** the session's edges form a graph without loops. An edge that would close
+  a loop is reported once and kept apart. A loop of any length is seen, and no agent
+  is counted twice in a chain.
+- **Depth** is the longest chain, not the shortest, so a shortcut edge does not hide a
+  long chain. It is reported up to 10 hops; past that, the detection's `at_least` is
+  true.
+
+**Fan-out** counts distinct delegates in the busiest window by the steps' own
+timestamps.
+- **Late or early steps:** nothing is dropped because of the latest step's time, so
+  one late or early step does not clear the count.
+- **Repeat alerts:** within a window it fires at the threshold, then at 2×, 4×...
+  that count. A burst at another time is reported afresh.
+
+**Bounds.**
+- **Per session:** at most 1,024 agents, 4,096 edges and 256 tracked delegates per
+  delegator. At a limit, new ones are not tracked (`delegation_session_full` in
+  `/v1/stats`).
+- **Grants:**
+  - **Small grants:** up to 16 tools are kept exactly.
+  - **Wider grants** are kept as a fixed 1 KB keyed filter. It never reports a tool
+    the delegator held as missing, so it adds no false findings. It sometimes reports
+    a tool the delegator never held as held, which misses a finding: about 1 in 4,000
+    for 256 tools, 1 in 40 for 1,024, and more beyond.
+  - **Too wide:** a step naming more than 4,096 tools makes the grant too wide to
+    track. Its delegates are then not judged against it (`delegation_grant_too_wide`).
+- **Long strings:** ids, principals, sessions and tools over 128 characters are kept
+  as keyed digests.
+- **Per node:** a budget of 500,000 units.
+  - **What counts:** a session costs 4 (even an empty one). Each agent, edge, tracked
+    delegate, delegator, remembered alert and exact grant tool costs 1. A filter
+    costs 16.
+  - **Per step:** one step adds fewer than 30 units, so pushing out other sessions
+    takes tens of thousands of steps.
+  - **Past the budget:** the least recently active sessions are dropped whole
+    (`delegation_evictions`), so a flood of new sessions can push out an old session's
+    state.
+
+**Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`, and a caller
+can avoid the matching rule by:
+- leaving `delegated_by`, `scope` or `principal` out;
+- stamping steps further apart than the window;
+- splitting work across sessions;
+- reporting steps under the delegator's own agent id. That widens the delegator's
+  grant, or makes it too wide to track, so its delegates are judged less.
+
+That is why all six rules only alert.
+
 The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and
 tool content off the host.
@@ -516,7 +603,7 @@ responder`, the class stays frozen (and stays in `contained`), and health check
 release again. An `operator` contain token works for both freeze and release only
 on brokers 0.4.0 and older.
 
-Defaults in version 1: `exfiltration` alerts and contains; every other
+Defaults in version 2: `exfiltration` alerts and contains; every other
 detection alerts only. `multi_agent_cascade` (PRD: "contain identity") stays
 alert-only until the delegation graph keeps verified edges apart from asserted
 ones; `runaway_loop` and `goal_drift` (PRD: "freeze session") until a loop

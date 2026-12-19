@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -93,7 +94,7 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
             return 2
         try:
             rows = load_ledger_rows(path)
-        except (OSError, ValueError) as err:
+        except (OSError, ValueError, sqlite3.Error) as err:
             print(f"error: cannot read the ledger: {type(err).__name__}", file=sys.stderr)
             return 2
     result = verify_case_export(doc, public_key, rows)

@@ -168,13 +168,24 @@ class Ledger:
 _IN_CHUNK = 500
 #: Expressions a :meth:`LedgerView.where_in` may match on; each has an index.
 _INDEXED = {
-    "trace_id": ("json_extract(body, '$.payload.trace_id')", None),
-    "detections_ref": ("json_extract(body, '$.payload.record_id')", "detections"),
-    "hold_ref": ("json_extract(body, '$.payload.record_id')", "hold"),
-    "triage_alert": ("json_extract(body, '$.payload.alert_id')", "triage"),
-    "case_id": ("json_extract(body, '$.payload.case_id')", "case"),
-    "record_id": ("record_id", None),
+    # name: (expression, kind it is limited to, the index that serves it)
+    "trace_id": ("json_extract(body, '$.payload.trace_id')", None, "records_trace"),
+    "detections_ref": ("json_extract(body, '$.payload.record_id')", "detections", "records_detections_ref"),
+    "hold_ref": ("json_extract(body, '$.payload.record_id')", "hold", "records_hold_ref"),
+    "triage_alert": ("json_extract(body, '$.payload.alert_id')", "triage", "records_triage_alert"),
+    "case_id": ("json_extract(body, '$.payload.case_id')", "case", "records_case"),
+    "record_id": ("record_id", None, None),
 }
+
+
+def index_query(index: str, n: int) -> str:
+    """The SELECT for :meth:`LedgerView.where_in` over ``n`` values, pinned to its index
+    (INDEXED BY): with an IN list and no ANALYZE statistics, SQLite would otherwise
+    choose the (kind, seq) index and read every record of the kind."""
+    expr, kind, name = _INDEXED[index]
+    table = f"records INDEXED BY {name}" if name else "records"
+    where = f"kind = '{kind}' AND " if kind is not None else ""
+    return f"SELECT * FROM {table} WHERE {where}{expr} IN ({','.join('?' * n)})"
 
 
 class LedgerView:
@@ -185,24 +196,19 @@ class LedgerView:
 
     def where_in(self, index: str, values: Sequence[Any]) -> list[dict[str, Any]]:
         """Rows whose indexed value (one of ``_INDEXED``) is in ``values``, as stored."""
-        expr, kind = _INDEXED[index]
         out: list[dict[str, Any]] = []
         vals = list(dict.fromkeys(values))
         for i in range(0, len(vals), _IN_CHUNK):
             chunk = vals[i:i + _IN_CHUNK]
-            marks = ",".join("?" * len(chunk))
-            sql = f"SELECT * FROM records WHERE {expr} IN ({marks})"
+            sql = index_query(index, len(chunk))
             args: list[Any] = list(chunk)
-            if kind is not None:
-                sql = f"SELECT * FROM records WHERE kind = '{kind}' AND {expr} IN ({marks})"
             out += [dict(r) for r in self._ledger._db.execute(sql, args).fetchall()]
         return out
 
     def exists(self, index: str, value: Any) -> bool:
         """True when at least one row's indexed value equals ``value``."""
-        expr, kind = _INDEXED[index]
-        where = f"kind = '{kind}' AND {expr} = ?" if kind is not None else f"{expr} = ?"
-        return self._ledger._db.execute(f"SELECT 1 FROM records WHERE {where} LIMIT 1", (value,)).fetchone() is not None
+        sql = index_query(index, 1).replace("SELECT *", "SELECT 1", 1) + " LIMIT 1"
+        return self._ledger._db.execute(sql, (value,)).fetchone() is not None
 
     def of_kind(self, kind: str) -> list[dict[str, Any]]:
         return [dict(r) for r in self._ledger._db.execute(
@@ -233,26 +239,36 @@ def verify_row(row: Any, public_hex: str) -> bool:
         record = json.loads(row["body"])
         if not isinstance(record, dict):
             return False
-        if any(record.get(f) != row[f] for f in STORED_FIELDS):
+        # Same value and same JSON type (True is not 1): compared as canonical JSON.
+        if any(canonical_bytes(record.get(f)) != canonical_bytes(row[f]) for f in STORED_FIELDS):
             return False
         unsigned = without(record, "signature")
         data = canonical_bytes(unsigned)
-    except (TypeError, ValueError, KeyError, IndexError):
+        digest, signature = row["hash"], row["signature"]
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError):
         return False
-    return sha256_tagged(data) == row["hash"] and verify(public_hex, data, row["signature"])
+    if not isinstance(digest, str) or not isinstance(signature, str):
+        return False
+    return sha256_tagged(data) == digest and verify(public_hex, data, signature)
 
 
 def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
-    """The first broken ``seq`` of a whole ledger's stored rows in order (from seq 1),
-    or None if the chain is intact. Used by :meth:`Ledger.verify` and by offline checks
-    of a ledger export."""
+    """The first broken position of a whole ledger's stored rows in order, or None if
+    the chain is intact. Rows must be seq 1, 2, 3... with no gap; the answer is always
+    the seq a row should have had (an int), never a value read from the row, so a
+    malformed row (a null or repeated seq, a missing field) fails rather than passes.
+    Used by :meth:`Ledger.verify` and by offline checks of a ledger export."""
     prev_hash = GENESIS_HASH
+    expected = 0
     for row in rows:
+        expected += 1
         try:
+            seq = row["seq"]
             record = json.loads(row["body"])
-        except (TypeError, ValueError):
-            return row["seq"]
-        if record.get("prev_hash") != prev_hash or not verify_row(row, public_hex):
-            return row["seq"]
+            linked = isinstance(record, dict) and record.get("prev_hash") == prev_hash
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+            return expected
+        if type(seq) is not int or seq != expected or not linked or not verify_row(row, public_hex):
+            return expected
         prev_hash = row["hash"]
     return None

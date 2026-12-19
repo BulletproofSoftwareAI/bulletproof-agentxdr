@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from ._core.canonical import digest
+from ._core.canonical import canonical_bytes, digest
 from ._core.ledger import verify_row, verify_rows
 
 CASE_KIND = "case"
@@ -206,6 +206,15 @@ class CaseVerification:
 _ROW_FIELDS = ("seq", "record_id", "ts", "kind", "body", "prev_hash", "hash", "signature")
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    """Equal as canonical JSON (same value and type: True is not 1); a value with no
+    canonical form (a float) is never equal."""
+    try:
+        return canonical_bytes(a) == canonical_bytes(b)
+    except ValueError:
+        return False
+
+
 def _row_problem(row: Any, public_hex: str) -> Optional[str]:
     """Why one exported row does not stand on its own, or None."""
     if not isinstance(row, dict) or any(f not in row for f in _ROW_FIELDS):
@@ -217,7 +226,7 @@ def _row_problem(row: Any, public_hex: str) -> Optional[str]:
     if not isinstance(body, dict):
         return f"seq {row.get('seq')}: body is not a record"
     for f in ("seq", "record_id", "ts", "kind", "prev_hash"):
-        if body.get(f) != row[f]:
+        if not _same_json(body.get(f), row[f]):
             return f"seq {row['seq']}: stored {f} does not match the signed body"
     if not verify_row(row, public_hex):
         return f"seq {row['seq']}: hash or signature does not verify with the node key"
@@ -275,7 +284,7 @@ def verify_case_export(doc: Any, public_hex: str,
     replayed = replay_case(records, case_id) if isinstance(case_id, str) else None
     if replayed is None:
         v.problems.append("the export carries no open record for this case")
-    elif doc.get("case") != replayed:
+    elif not _same_json(doc.get("case"), replayed):
         v.problems.append("the case summary does not match the case's own signed records")
     if ledger_rows is not None:
         v.against_ledger = True

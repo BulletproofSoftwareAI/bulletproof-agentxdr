@@ -561,3 +561,79 @@ def test_cli_needs_a_ledger_or_an_explicit_no_ledger(exported, tmp_path, monkeyp
     assert "on its own" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli_main(["verify-case", str(f), "--public-key", pub, "--no-ledger", "--ledger", str(cfg.ledger_path)])
+
+
+# --- review round 2 (independent review): regressions ------------------------------
+
+
+def test_a_forged_ledger_file_with_a_null_seq_does_not_verify(exported, tmp_path):
+    # Reviewer's reproduction: a leading row with "seq": null used to stop verify_rows
+    # with None ("intact"), so forged rows behind it were never checked.
+    from agentxdr._core.ledger import verify_rows
+
+    c, _t, _cfg, _cid, doc = exported
+    pub = _public(c)
+    lines = [{"seq": None, "body": "{}", "hash": ""},
+             {"seq": 999, "body": "FORGED", "hash": "sha256:bad", "signature": "ed25519:bad"},
+             *doc["records"], doc["export_record"]]
+    fake = tmp_path / "fake-ledger.jsonl"
+    fake.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    export_file = tmp_path / "case.json"
+    export_file.write_text(json.dumps(doc))
+    assert cli_main(["verify-case", str(export_file), "--public-key", pub, "--ledger", str(fake)]) == 1
+    assert verify_rows(lines, pub) == 1
+    # Other malformed shapes fail at the position, never pass and never crash.
+    assert verify_rows([{"seq": 1, "body": "[]", "hash": "x"}], pub) == 1
+    assert verify_rows([{"seq": 1}], pub) == 1
+    assert verify_rows(["not a row"], pub) == 1
+    real = _ledger(_cfg)
+    assert verify_rows(real, pub) is None  # control
+    assert verify_rows(real[:2] + real[3:], pub) == 3  # a row left out
+    assert verify_rows(real[:2] + [real[1]] + real[2:], pub) == 3  # a row repeated
+
+
+def test_untrusted_field_types_fail_cleanly(exported):
+    c, _t, cfg, _cid, doc = exported
+    pub = _public(c)
+    for mutate in (lambda d: d["records"][0].update(signature=None),
+                   lambda d: d["records"][0].update(hash=None),
+                   lambda d: d["records"][0].update(seq=True if d["records"][0]["seq"] == 1 else 1.0),
+                   lambda d: d["case"].update(exports=False),
+                   lambda d: d["case"].update(notes=float(d["case"]["notes"]))):
+        bad = copy.deepcopy(doc)
+        mutate(bad)
+        v = verify_case_export(bad, pub, _ledger(cfg))
+        assert not v.ok, v
+    assert verify_case_export(doc, pub, [{"seq": 1, "body": "[]", "hash": "x"}]).ok is False
+
+
+def test_cli_reports_a_corrupt_ledger_file_as_an_error(exported, tmp_path):
+    c, _t, _cfg, _cid, doc = exported
+    export_file = tmp_path / "case.json"
+    export_file.write_text(json.dumps(doc))
+    junk = tmp_path / "ledger.db"
+    junk.write_bytes(b"SQLite format 3\x00" + b"\x00" * 200)
+    assert cli_main(["verify-case", str(export_file), "--public-key", _public(c), "--ledger", str(junk)]) == 2
+
+
+def test_case_reads_pin_their_index_for_in_lists(node):
+    # With two or more values SQLite preferred the (kind, seq) index and read every
+    # record of the kind; each query now names its index.
+    from agentxdr._core.ledger import _INDEXED, index_query
+
+    c, t, cfg = node
+    seed(c, t)
+    db = sqlite3.connect(str(cfg.ledger_path))
+    for name, (_expr, _kind, index) in _INDEXED.items():
+        for n in (1, 2, 50):
+            plan = " ".join(str(r[-1]) for r in db.execute("EXPLAIN QUERY PLAN " + index_query(name, n),
+                                                           [f"v{i}" for i in range(n)]))
+            want = f"USING INDEX {index}" if index else "USING INDEX sqlite_autoindex_records"
+            assert want in plan and "records_kind" not in plan, (name, n, plan)
+    db.close()
+
+
+def test_signout_names_no_unknown_field(node):
+    c, t, _ = node
+    r = c.post("/v1/console/signout", json={"cause": "user", "adr_secret_field": 1}, headers=H(t["auditor"]))
+    assert r.status_code == 422 and "adr_secret_field" not in r.text

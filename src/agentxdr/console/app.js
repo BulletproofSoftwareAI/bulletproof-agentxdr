@@ -45,7 +45,7 @@ const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
                 me: null, selected: new Set(), triageIds: null, releaseClass: null,
-                caseFilter: 'open', caseId: null, caseShown: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
+                caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
                 traceWanted: null };
 
 const $ = (id) => document.getElementById(id);
@@ -837,6 +837,7 @@ function renderCaseDetail(d, message) {
   $('case-note').disabled = c.status !== 'open';
   $('case-note').title = c.status === 'open' ? '' : 'Reopen the case to add notes';
   $('case-status').textContent = c.status === 'open' ? 'Close case' : 'Reopen case';
+  state.caseShownStatus = c.status;
   fact(facts, 'Opened', el('span', null, `${shortTime(c.opened_at)} by ${c.opened_by || 'unknown'}`));
   fact(facts, 'Updated', el('span', null, shortTime(c.updated_at)));
   fact(facts, 'Alerts', ...c.alert_ids.map((a) => el('code', null, a)));
@@ -1027,6 +1028,7 @@ function resetSession() {
   state.caseNoteMode = null;
   state.caseNoteFor = null;
   state.caseShown = null;
+  state.caseShownStatus = null;
   state.traceWanted = null;
   clearStepUp();
   for (const id of ['triage-dialog', 'release-dialog', 'case-dialog', 'case-note-dialog']) if ($(id).open) $(id).close();
@@ -1127,8 +1129,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('case-cancel').addEventListener('click', () => $('case-dialog').close());
   $('case-note').addEventListener('click', () => openCaseNote('note'));
   $('case-status').addEventListener('click', () => {
-    const c = state.data && state.data.cases.find((x) => x.case_id === state.caseShown);
-    openCaseNote(c && c.status === 'closed' ? 'reopen' : 'close');
+    openCaseNote(state.caseShownStatus === 'closed' ? 'reopen' : 'close');
   });
   $('case-note-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitCaseNote(); });
   $('case-note-cancel').addEventListener('click', () => $('case-note-dialog').close());

@@ -56,7 +56,7 @@ class SigningKey:
 
 def verify(public_hex: str, data: bytes, signature: str) -> bool:
     """True if `signature` (``ed25519:<hex>``) over `data` matches `public_hex`."""
-    if not signature.startswith("ed25519:"):
+    if not isinstance(signature, str) or not signature.startswith("ed25519:"):
         return False
     try:
         public = ed25519.Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_hex))

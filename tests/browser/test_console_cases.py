@@ -230,6 +230,20 @@ def test_analyst_opens_a_case_from_a_session_at_400(browser, live_node, artifact
     tab.no_page_overflow()
     p.screenshot(path=str(artifacts / "cases-400-analyst.png"), full_page=True)
     _export_and_verify(p, live_node, artifacts, "cases-400")
+    # Someone else closes the case between list polls: the button and its action follow
+    # the case as shown, not the older list (review round 2).
+    h = {"Authorization": f"Bearer {live_node['tokens']['analyst']}"}
+    with httpx.Client(base_url=live_node["base"], headers=h) as client:
+        [case_id] = [c["case_id"] for c in client.get("/v1/cases").json()["cases"]
+                     if c["title"] == "Session trc_beta"]
+        assert client.post(f"/v1/cases/{case_id}/status", json={"status": "closed"}).status_code == 200
+    p.click("#case-filter button:has-text('all')")  # so a list poll mid-test cannot hide it
+    p.click("#case-list .sitem:has-text('Session trc_beta')")
+    p.wait_for_function("() => document.querySelector('#case-status').textContent === 'Reopen case'")
+    p.click("#case-status")
+    p.wait_for_selector("#case-note-dialog[open]")
+    assert p.inner_text("#case-note-title") == "Reopen case"
+    p.click("#case-note-cancel")
     tab.close()
 
 

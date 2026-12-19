@@ -706,8 +706,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     async def _validation(_req: Request, exc: RequestValidationError) -> JSONResponse:
         # FastAPI's default 422 echoes the offending input (and ctx) back; a body may carry a
         # token, so only each error's location, type and message are answered. Same as the broker's.
-        errors = [{"loc": [str(p) for p in e.get("loc", ())][:8], "type": e.get("type"),
-                   "msg": str(e.get("msg", ""))[:200]}
+        errors = [{"loc": (["body"] if e.get("type") == "extra_forbidden"
+                           else [str(p) for p in e.get("loc", ())][:8]),
+                   "type": e.get("type"), "msg": str(e.get("msg", ""))[:200]}
                   for e in exc.errors()[:20]]
         return JSONResponse(status_code=422, content={"detail": errors})
 

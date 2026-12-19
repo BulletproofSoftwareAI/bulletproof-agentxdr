@@ -132,6 +132,14 @@ class Ledger:
             row = self._db.execute("SELECT MAX(seq) FROM records").fetchone()
         return int(row[0] or 0)
 
+    def last(self) -> Optional[tuple[int, str]]:
+        """The last record's seq and hash (None for an empty ledger): a head to keep apart
+        from a copy of this ledger, since a hash chain checked from seq 1 cannot show
+        that records were removed from its end."""
+        with self._lock:
+            row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
+        return (int(row["seq"]), str(row["hash"])) if row else None
+
     def find(self, kind: str, path: Optional[str] = None, value: Any = None) -> list[dict[str, Any]]:
         """Records of one kind, oldest first, as dicts; with ``path`` (a JSON path
         into the record, e.g. ``$.payload.span_id``) only those where it equals ``value``."""

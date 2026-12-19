@@ -5,11 +5,13 @@
     agentxdr serve           run the collector/control-plane HTTP node
     agentxdr verify-ledger   check the signed hash chain
     agentxdr verify-case     check a case export against the node's public key and ledger
+    agentxdr replay          verify a ledger, re-run it, and check it reproduces its detections
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import sys
@@ -108,6 +110,98 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
     return 1
 
 
+def _replay(config: Config, ledger: str | None, public_key: str | None, traces: list[str] | None,
+            catalog: list[str] | None, as_json: bool, expect_head: str | None = None, unpinned: bool = False) -> int:
+    from .cases import load_ledger_rows
+    from .detect import Catalog, CatalogError
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    from .replay import parse_head, replay_rows
+
+    try:
+        head = parse_head(expect_head) if expect_head is not None else None
+    except ValueError as err:
+        print(f"error: --expect-head: {err}", file=sys.stderr)
+        return 2
+
+    if public_key is None:
+        if not config.key_path.exists():
+            print("error: pin the node's public key with --public-key (from /.well-known/agentxdr-node.json)",
+                  file=sys.stderr)
+            return 2
+        try:
+            public_key = SigningKey.load(config.key_path).public_hex()
+        except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as err:
+            print(f"error: cannot read this node's key: {type(err).__name__}", file=sys.stderr)
+            return 2
+    elif len(public_key) != 64 or any(c not in "0123456789abcdefABCDEF" for c in public_key):
+        print("error: --public-key: expected the node's Ed25519 public key, 64 hex characters", file=sys.stderr)
+        return 2
+    public_key = public_key.lower()
+    path = Path(ledger) if ledger else config.ledger_path
+    if not path.exists():
+        print("error: no ledger: pass --ledger (a ledger.db or a GET /v1/ledger/export file)", file=sys.stderr)
+        return 2
+    try:
+        rows = load_ledger_rows(path)
+        cat = [Catalog.load(c) for c in catalog or []]
+        given = [(c, hashlib.sha256(Path(c).read_bytes()).hexdigest()) for c in catalog or []]
+        if len({c.version for c in cat}) != len(cat):
+            raise ValueError("two --catalog files with one version")
+    except (OSError, ValueError, RecursionError, CatalogError, sqlite3.Error) as err:
+        print(f"error: cannot read the ledger or catalog: {type(err).__name__}", file=sys.stderr)
+        return 2
+    try:
+        report = replay_rows(rows, public_key, traces=traces, catalog=cat, expect_head=head)
+    except Exception as err:  # noqa: BLE001 - a verified but unexpected ledger: an error, not a crash
+        print(f"error: cannot replay this ledger: {type(err).__name__}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    elif not report.verified:
+        print(f"ledger FAILED verification at seq {report.broken_seq}: not replayed", file=sys.stderr)
+    else:
+        c = report.counts()
+        under = ("catalog " + ", ".join(f"v{v}" for v in report.catalog_versions) if report.catalog_versions
+                 else "no catalog version this replay has")
+        print(f"ledger verified; replayed {report.steps_replayed} steps under {under}; "
+              f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
+              f"{c['catalog_differs']} under another catalog, {c['catalog_ambiguous']} ambiguous between catalogs")
+        for (path_, digest), cv in zip(given, cat):
+            print(f"  catalog given: {path_} (v{cv.version}, sha256:{digest})")
+        if report.head:
+            if report.head_pinned and not report.unanchored:
+                pin = "pinned"
+            elif report.head_pinned:
+                pin = (f"pinned at an earlier record; the last {report.unanchored} records are after the pin "
+                       "and not anchored")
+            elif report.pin_checked:
+                pin = "the pin given does not match this ledger (see below)"
+            else:
+                pin = ("NOT pinned: a copy with its last records removed would verify too. Pin a head kept "
+                       "apart from this copy (the export's X-AgentXDR-Ledger-Head, GET /v1/ledger/verify on "
+                       "the node, your SIEM), never the one printed here")
+            print(f"  head: {report.head['seq']}:{report.head['hash']} ({pin})")
+        for st in report.steps:
+            if st.status != "reproduced":
+                extra = f"; another result under catalog {st.ambiguous_under}" if st.ambiguous_under else ""
+                print(f"  seq {st.seq} {st.status}: recorded {st.recorded} replayed {st.replayed}{extra}")
+            elif st.recorded_only:
+                print(f"  seq {st.seq} reproduced; plaintext-only, not re-derived: {st.recorded_only}")
+        for problem in report.problems:
+            print(f"  - {problem}")
+        for note in report.notes:
+            print(f"  note: {note}")
+    if not report.reproduced:
+        return 1
+    if not ((report.head_pinned and report.unanchored == 0) or unpinned):
+        if not as_json:
+            print("  - reproduced, but the end of the ledger is not anchored: exit 3 "
+                  "(pin the head it should end at with --expect-head, or pass --unpinned)")
+        return 3
+    return 0
+
+
 def _serve(config: Config, host: str, port: int) -> int:
     import uvicorn
 
@@ -151,6 +245,19 @@ def main(argv: list[str] | None = None) -> int:
     against.add_argument("--no-ledger", action="store_true",
                          help="check the export on its own only (hashes, signatures, digest, summary)")
 
+    p_replay = sub.add_parser("replay", help="verify a ledger, re-run its steps, compare detections")
+    p_replay.add_argument("--ledger", help="a ledger.db or a GET /v1/ledger/export file; default: this node's")
+    p_replay.add_argument("--public-key", help="the node's Ed25519 public key (hex); default: this node's key")
+    p_replay.add_argument("--trace", action="append", help="a session to report on (repeat; default: all)")
+    p_replay.add_argument("--catalog", action="append",
+                          help="a catalog file to replay its version's steps under (repeat; default: the installed "
+                               "catalog and the earlier ones shipped with it)")
+    p_replay.add_argument("--json", action="store_true", help="print the full report as JSON")
+    p_replay.add_argument("--expect-head", help="SEQ:HASH of a record the ledger must hold: the export's "
+                                                "X-AgentXDR-Ledger-Head (or seq:hash from GET /v1/ledger/verify)")
+    p_replay.add_argument("--unpinned", action="store_true",
+                          help="exit 0 without a pinned head (a ledger cut short at its end would pass)")
+
     args = parser.parse_args(argv)
     config = Config.from_env()
 
@@ -164,6 +271,8 @@ def main(argv: list[str] | None = None) -> int:
         return _verify_ledger(config)
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
+    if args.cmd == "replay":
+        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json, args.expect_head, args.unpinned)
     return 2
 
 

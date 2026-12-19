@@ -6,6 +6,35 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: forensic replay, C3.4)
+
+- **`agentxdr replay`** (and `agentxdr.replay.replay_rows`) verifies a whole ledger
+  (`ledger.db` or a `/v1/ledger/export` file) against the node's public key. It then
+  re-runs every recorded step, in order, through a fresh engine and compares each
+  step's signals with its signed `detections` record.
+- **Outcomes:** a ledger with one altered record fails verification and is not
+  replayed. Findings that needed plaintext (credential patterns, the judge) are
+  reported as `recorded_only`, and their flagging effect is replayed. Each step is
+  replayed under the catalog version it was recorded under, so a ledger that spans an
+  upgrade replays when its records show where the upgrade happened. Catalog v1 ships
+  as `detect/catalog.v1.yaml`, and `--catalog` (repeatable) adds or replaces a version.
+  A step whose version the ledger cannot tell (it raised nothing, and the records on
+  either side name different versions, or it comes after the last record of a ledger
+  recorded under an older catalog than the newest available) is also replayed under
+  each version it could have run under, by one shadow engine per version that sees the
+  whole ledger (time stays linear in the ledger). If those disagree, it is
+  `catalog_ambiguous`, not a pass. A recorded version that goes down is reported as a
+  note. Severity is compared as well as the signal. A `detections` record for no step, or a second one for a step, is a
+  problem, as is a step outside `--trace` that does not reproduce.
+- **`--expect-head SEQ:HASH`** fails a ledger cut short before a pinned record, which
+  a chain checked from seq 1 cannot show. Two endpoints give a head:
+  - `GET /v1/ledger/export` returns the head it ends at (`X-AgentXDR-Ledger-Head`);
+  - `GET /v1/ledger/verify` returns the head of an intact chain.
+- **Exit codes:** exit 0 needs a ledger that ends exactly at its pin. A run that is
+  unpinned, or has records after its pin, exits 3 even when everything reproduced,
+  unless `--unpinned` is passed. An empty ledger never passes, and bad input
+  (including a malformed key or pin) exits 2.
+
 ### Added (Phase 3: A2A and delegation-graph detections, C3.1)
 
 - **Six delegation detections** (catalog version 2): `delegation_scope_escalation`

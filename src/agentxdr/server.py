@@ -813,8 +813,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.get("/v1/ledger/verify")
     def verify(_c: TokenEntry = reader) -> dict[str, Any]:
+        last = plane.ledger.last()  # read first: the chain verified below always includes it
         broken = plane.ledger.verify(plane.key.public_hex())
-        return {"intact": broken is None, "first_broken_seq": broken}
+        head = {"seq": last[0], "hash": last[1]} if last and broken is None else None  # never pin a broken chain
+        return {"intact": broken is None, "first_broken_seq": broken, "head": head}
 
     @app.get("/v1/feed")
     def feed(limit: int = 100, include_console: bool = False, _c: TokenEntry = reader) -> dict[str, Any]:
@@ -1019,7 +1021,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         key). Recorded before the first byte, so the export lists its own record."""
         if config.export_min_interval_s > 0 and recent_console_record(caller.name, "export", config.export_min_interval_s):
             raise HTTPException(429, "one ledger export every few seconds per token; try again shortly")
-        last = console_record(caller, "export")["seq"]
+        own = console_record(caller, "export")
+        last = own["seq"]
 
         def lines():
             # Paged, so ingest is not held up while a large ledger streams out; it ends at the
@@ -1035,9 +1038,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                     after = r["seq"]
                     yield json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n"
 
+        # The head this export ends at (its own record): keep it apart from the file, and
+        # `agentxdr replay --expect-head` proves later that the copy was not cut short.
         return StreamingResponse(lines(), media_type="application/x-ndjson",
                                  headers={"Content-Disposition": 'attachment; filename="agentxdr-ledger.jsonl"',
-                                          "Cache-Control": "no-store"})
+                                          "Cache-Control": "no-store",
+                                          "X-AgentXDR-Ledger-Head": f"{own['seq']}:{own['hash']}"})
 
     @app.get("/v1/stats")
     def stats(_c: TokenEntry = reader) -> dict[str, Any]:

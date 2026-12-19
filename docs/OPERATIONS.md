@@ -483,6 +483,117 @@ stored body must be exactly the signed bytes, not merely the same JSON: SQLite r
 the first of two repeated keys and Python the last, so a body that parses the same
 way in one could read differently in the other.
 
+## Forensic replay
+
+```bash
+agentxdr replay --ledger ledger.jsonl --public-key <hex>            # every session
+agentxdr replay --ledger ledger.db --public-key <hex> --trace trc_1  # report one session
+agentxdr replay --ledger ledger.jsonl --public-key <hex> --expect-head 1234:sha256:<hex>
+```
+
+`replay` verifies the whole ledger first: every hash, signature and link, and the
+stored columns against the signed bodies.
+- **Accepted input:** a `ledger.db` or a `GET /v1/ledger/export` file.
+- **Key:** pin the public key from `/.well-known/agentxdr-node.json`. On the node
+  itself, the key and ledger default to the node's own.
+- **A ledger that does not verify is not replayed:** one altered record fails the
+  whole run (exit 1) and names its seq.
+- **The end of the ledger:** a chain checked from seq 1 cannot show that records were
+  removed from its end, so it needs an anchor kept outside the ledger.
+  - **Pinning:** `--expect-head SEQ:HASH` names a record the ledger must hold. Keep
+    the head apart from the copy:
+    - `GET /v1/ledger/export` returns the head it ends at in the
+      `X-AgentXDR-Ledger-Head` header, so a copy and its head can be stored separately
+      (the head in a ticket or a SIEM).
+    - `GET /v1/ledger/verify` returns the node's current head, while the chain is
+      intact.
+    - Never pin the head `replay` prints from the copy itself.
+  - **What fails:** a ledger that ends before that seq, or holds another record there.
+  - **A ledger longer than its pin** is proven up to the pin, and the report counts the
+    later records. It exits 3, since those records are not anchored. Pin the export's
+    own head to prove a whole copy.
+  - **Unpinned runs:** `replay` prints the head and whether it was pinned. A run with
+    no pin exits 3 even when everything reproduced, unless `--unpinned` is passed.
+  - **Empty ledgers** never pass.
+- **Exit codes:**
+
+  | Code | Meaning |
+  | --- | --- |
+  | 0 | reproduced, and the ledger ends exactly at its pin (or `--unpinned` passed) |
+  | 1 | failed verification, did not reproduce, or a problem was found |
+  | 2 | unreadable ledger, key or catalog, a malformed `--public-key`, or a bad `--expect-head` |
+  | 3 | reproduced, but the end of the ledger is not anchored |
+
+It then feeds every recorded step, in ledger order, to a fresh engine with an
+in-memory graph, as the node did at ingest. State that spans sessions (call rates,
+tainted memory, flagged agents, delegation edges) is therefore rebuilt as it was.
+For each step it reports on, it compares the signals it raises, and the severity of
+each tier-1/2 finding, with the step's signed `detections` record. Each `detections`
+record must belong to exactly one earlier step; one for no step, a second for one
+step, or one that does not parse is a problem. A record "does not parse" when it
+lacks a string `record_id`, repeats a signal, or has a finding without a known
+severity (`low`, `medium`, `high`) and tiers (1, 2 or 3). With `--trace`, a step outside the
+sessions asked about that does not reproduce is a problem too, since it shapes later
+findings. The exit codes are in the table above; `--json` prints the full report.
+
+| Step status | Meaning |
+| --- | --- |
+| `reproduced` | the replay raised exactly the recorded signals (apart from `recorded_only`) |
+| `mismatch` | it raised a signal the node did not, missed one the node raised, or gave one another severity |
+| `catalog_differs` | recorded under a catalog version no catalog was given for; add it with `--catalog` |
+| `catalog_ambiguous` | the step's catalog version is not recorded, and versions it could have run under give different results |
+
+**Catalog versions.** Each step is replayed under the catalog version it was recorded
+under, so a ledger that spans a catalog upgrade replays as it was recorded.
+- **Which versions are available:** the installed catalog and the earlier versions
+  shipped with it (`detect/catalog.v1.yaml`, ...). `--catalog FILE` (repeatable) adds a
+  version or replaces one, for instance to see what a changed rule would have raised.
+  Each file given is printed with its version and SHA-256. The default (for a ledger
+  with no `detections` records) stays the newest available version.
+- **Steps that raised nothing** have no `detections` record, so no version of their
+  own.
+  - **Which version is used:** each takes the version of the nearest `detections`
+    record before it; steps before the first such record take the first one's version.
+  - **Cross-checking:** each such step is also checked under every other available
+    version it could have run under. That is any version between the records either
+    side of it, or up to the newest available after the last record, assuming a node's
+    catalog version only rises (a recorded version that goes down is printed as a
+    note). One shadow engine per such version replays the whole ledger alongside, so
+    each version keeps its own history and the time stays linear in the ledger.
+  - **Disagreement:** if any of those versions gives another result, the ledger cannot
+    tell which catalog was in force. The step is `catalog_ambiguous` and the run does
+    not pass. Steps between two records of one version are never ambiguous.
+  - **Older ledgers:** a ledger recorded under an older catalog than the newest
+    available (a v1 ledger replayed with a v2 install, say) can be ambiguous at every
+    step after its last `detections` record that the newer catalog would flag, because
+    the node may have been upgraded there. The ledger has no record of when the node
+    loaded its catalog, so this cannot be settled from the ledger alone.
+- **Restarts:** a node's in-memory state (call rates, delegation state, the in-memory
+  graph) starts empty after a restart, and the ledger does not record restarts. A
+  finding a restart prevented shows as a `mismatch`, never as a pass.
+
+The report's `reproduced` covers the steps only. `anchored` says whether the ledger
+ends exactly at its pinned head. Read both (or the exit code) before trusting a copy.
+
+**What a ledger cannot reproduce.** The ledger holds minimized events, so a finding
+that needed plaintext cannot be re-derived. That covers credential patterns
+(`secret_in_content`) and anything only the tier-3 judge raised. Such findings are
+listed per step as `recorded_only`; the signed record is the evidence for them.
+- **Their effect is still replayed:** a recorded high finding the replay cannot
+  re-derive (plaintext or judge) flags its agent as it did on the node, so a later
+  cascade still reproduces. A finding the replay can re-derive flags the agent only if
+  the replay raises it at high severity too, so a changed rule cannot hide behind the
+  record.
+- **Judge findings:** where the judge contributed to a finding, the recorded severity
+  may be higher than the replay's, never lower. A signal the node had only from the
+  judge, which the replay's own rules now raise, is a `mismatch`.
+- **Graph window:** the replay graph is in-memory with the default bounds. On a node
+  that used a shared Memgraph, a cascade through sessions older than that window
+  shows as a `mismatch` rather than being hidden.
+- **Not replayed:** `check` records (the broker's pre-decision hold check). They are
+  tier-1 answers about a step that is then recorded from the feed, and that step is
+  replayed.
+
 ## Holds
 
 Every ingest answer carries a `disposition`:

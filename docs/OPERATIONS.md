@@ -336,6 +336,47 @@ stored body must be exactly the signed bytes, not merely the same JSON: SQLite r
 the first of two repeated keys and Python the last, so a body that parses the same
 way in one could read differently in the other.
 
+## Forensic replay
+
+```bash
+agentxdr replay --ledger ledger.jsonl --public-key <hex>            # every session
+agentxdr replay --ledger ledger.db --public-key <hex> --trace trc_1  # report one session
+```
+
+`replay` verifies the whole ledger first: every hash, signature and link, and the
+stored columns against the signed bodies.
+- **Accepted input:** a `ledger.db` or a `GET /v1/ledger/export` file.
+- **Key:** pin the public key from `/.well-known/agentxdr-node.json`. On the node
+  itself, the key and ledger default to the node's own.
+- **A ledger that does not verify is not replayed:** one altered record fails the
+  whole run (exit 1) and names its seq.
+
+It then feeds every recorded step, in ledger order, to a fresh engine with an
+in-memory graph, as the node did at ingest. State that spans sessions (call rates,
+tainted memory, flagged agents, delegation edges) is therefore rebuilt as it was.
+For each step it reports on, it compares the signals it raises with the step's
+signed `detections` record. Exit 0 means every reported step reproduced; `--json`
+prints the full report.
+
+| Step status | Meaning |
+| --- | --- |
+| `reproduced` | the replay raised exactly the recorded signals (apart from `recorded_only`) |
+| `mismatch` | it raised a signal the node did not, or missed one the node raised |
+| `catalog_differs` | recorded under another catalog version; replay with that catalog (`--catalog`) |
+
+**What a ledger cannot reproduce.** The ledger holds minimized events, so a finding
+that needed plaintext cannot be re-derived. That covers credential patterns
+(`secret_in_content`) and anything only the tier-3 judge raised. Such findings are
+listed per step as `recorded_only`; the signed record is the evidence for them.
+- **Their effect is still replayed:** a recorded high finding flags its agent in the
+  replay as it did on the node, so a later cascade still reproduces.
+- **Graph window:** the replay graph is in-memory with the default bounds. On a node
+  that used a shared Memgraph, a cascade through sessions older than that window
+  shows as a `mismatch` rather than being hidden.
+- **Not replayed:** `check` records (the broker's pre-decision hold check). They are
+  tier-1 answers about a step that is then recorded from the feed, and that step is
+  replayed.
+
 ## Holds
 
 Every ingest answer carries a `disposition`:

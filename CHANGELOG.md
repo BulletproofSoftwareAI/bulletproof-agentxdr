@@ -6,6 +6,17 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: forensic replay, C3.4)
+
+- **`agentxdr replay`** (and `agentxdr.replay.replay_rows`) verifies a whole ledger
+  (`ledger.db` or a `/v1/ledger/export` file) against the node's public key. It then
+  re-runs every recorded step, in order, through a fresh engine and compares each
+  step's signals with its signed `detections` record.
+- **Outcomes:** a ledger with one altered record fails verification and is not
+  replayed. Findings that needed plaintext (credential patterns, the judge) are
+  reported as `recorded_only`, and their flagging effect is replayed. Steps under
+  another catalog version are reported, not compared.
+
 ### Security (admin consoles plan, Phase 0)
 
 - **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives

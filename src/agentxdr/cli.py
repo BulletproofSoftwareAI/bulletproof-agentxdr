@@ -5,6 +5,7 @@
     agentxdr serve           run the collector/control-plane HTTP node
     agentxdr verify-ledger   check the signed hash chain
     agentxdr verify-case     check a case export against the node's public key and ledger
+    agentxdr replay          verify a ledger, re-run it, and check it reproduces its detections
 """
 
 from __future__ import annotations
@@ -108,6 +109,48 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
     return 1
 
 
+def _replay(config: Config, ledger: str | None, public_key: str | None, traces: list[str] | None,
+            catalog: str | None, as_json: bool) -> int:
+    from .cases import load_ledger_rows
+    from .detect import Catalog, CatalogError
+    from .replay import replay_rows
+
+    if public_key is None:
+        if not config.key_path.exists():
+            print("error: pin the node's public key with --public-key (from /.well-known/agentxdr-node.json)",
+                  file=sys.stderr)
+            return 2
+        public_key = SigningKey.load(config.key_path).public_hex()
+    path = Path(ledger) if ledger else config.ledger_path
+    if not path.exists():
+        print("error: no ledger: pass --ledger (a ledger.db or a GET /v1/ledger/export file)", file=sys.stderr)
+        return 2
+    try:
+        rows = load_ledger_rows(path)
+        cat = Catalog.load(catalog) if catalog else None
+    except (OSError, ValueError, CatalogError) as err:
+        print(f"error: cannot read the ledger or catalog: {type(err).__name__}", file=sys.stderr)
+        return 2
+    report = replay_rows(rows, public_key, traces=traces, catalog=cat)
+    if as_json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    elif not report.verified:
+        print(f"ledger FAILED verification at seq {report.broken_seq}: not replayed", file=sys.stderr)
+    else:
+        c = report.counts()
+        print(f"ledger verified; replayed {report.steps_replayed} steps under catalog v{report.catalog_version}; "
+              f"{len(report.steps)} reported: {c['reproduced']} reproduced, {c['mismatch']} mismatched, "
+              f"{c['catalog_differs']} under another catalog")
+        for st in report.steps:
+            if st.status != "reproduced":
+                print(f"  seq {st.seq} {st.status}: recorded {st.recorded} replayed {st.replayed}")
+            elif st.recorded_only:
+                print(f"  seq {st.seq} reproduced; plaintext-only, not re-derived: {st.recorded_only}")
+        for problem in report.problems:
+            print(f"  - {problem}")
+    return 0 if report.reproduced else 1
+
+
 def _serve(config: Config, host: str, port: int) -> int:
     import uvicorn
 
@@ -151,6 +194,13 @@ def main(argv: list[str] | None = None) -> int:
     against.add_argument("--no-ledger", action="store_true",
                          help="check the export on its own only (hashes, signatures, digest, summary)")
 
+    p_replay = sub.add_parser("replay", help="verify a ledger, re-run its steps, compare detections")
+    p_replay.add_argument("--ledger", help="a ledger.db or a GET /v1/ledger/export file; default: this node's")
+    p_replay.add_argument("--public-key", help="the node's Ed25519 public key (hex); default: this node's key")
+    p_replay.add_argument("--trace", action="append", help="a session to report on (repeat; default: all)")
+    p_replay.add_argument("--catalog", help="replay under this catalog file (default: the installed one)")
+    p_replay.add_argument("--json", action="store_true", help="print the full report as JSON")
+
     args = parser.parse_args(argv)
     config = Config.from_env()
 
@@ -164,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
         return _verify_ledger(config)
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
+    if args.cmd == "replay":
+        return _replay(config, args.ledger, args.public_key, args.trace, args.catalog, args.json)
     return 2
 
 

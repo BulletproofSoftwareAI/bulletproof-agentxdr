@@ -707,3 +707,29 @@ def test_a_ledger_path_with_uri_characters_opens_read_only(exported, tmp_path, n
     before = sorted(p.name for p in d.iterdir())
     assert verify_case_export(doc, _public(c), load_ledger_rows(d / name)).ok
     assert sorted(p.name for p in d.iterdir()) == before  # nothing created beside it
+
+
+# --- review round 4 (independent review): regression ------------------------------
+
+
+def test_deeply_nested_untrusted_json_fails_and_never_crashes(exported, tmp_path):
+    from agentxdr._core.ledger import verify_row, verify_rows
+
+    c, _t, _cfg, _cid, doc = exported
+    pub = _public(c)
+    deep = '{"a":' * 20000 + "1" + "}" * 20000
+    row = {"seq": 1, "record_id": "r", "ts": "t", "kind": "k", "prev_hash": "p", "body": deep,
+           "hash": "h", "signature": "s"}
+    assert verify_row(row, pub) is False and verify_rows([row], pub) == 1
+    export_file = tmp_path / "case.json"
+    bad = copy.deepcopy(doc)
+    bad["records"][0]["body"] = deep
+    export_file.write_text(json.dumps(bad))
+    assert cli_main(["verify-case", str(export_file), "--public-key", pub, "--no-ledger"]) == 1
+    export_file.write_text(json.dumps(doc))
+    deep_line = tmp_path / "deep.jsonl"
+    deep_line.write_text("[" * 20000 + "]" * 20000 + "\n")
+    assert cli_main(["verify-case", str(export_file), "--public-key", pub, "--ledger", str(deep_line)]) == 2
+    deep_doc = tmp_path / "deep-case.json"
+    deep_doc.write_text("[" * 20000 + "]" * 20000)
+    assert cli_main(["verify-case", str(deep_doc), "--public-key", pub, "--no-ledger"]) == 2

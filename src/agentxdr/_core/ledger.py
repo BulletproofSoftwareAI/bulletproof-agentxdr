@@ -255,7 +255,8 @@ def verify_row(row: Any, public_hex: str) -> bool:
         if any(canonical_bytes(record.get(f)) != canonical_bytes(row[f]) for f in STORED_FIELDS):
             return False
         digest, signature = row["hash"], row["signature"]
-    except (TypeError, ValueError, KeyError, IndexError, AttributeError, UnicodeEncodeError):
+    # RecursionError: json.loads on a deeply nested body (untrusted offline input).
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, UnicodeEncodeError, RecursionError):
         return False
     if not isinstance(digest, str) or not isinstance(signature, str):
         return False
@@ -276,7 +277,7 @@ def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
             seq = row["seq"]
             record = json.loads(row["body"])
             linked = isinstance(record, dict) and record.get("prev_hash") == prev_hash
-        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
             return expected
         if type(seq) is not int or seq != expected or not linked or not verify_row(row, public_hex):
             return expected

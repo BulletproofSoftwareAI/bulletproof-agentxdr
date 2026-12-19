@@ -75,7 +75,7 @@ def _verify_case(config: Config, export: str, public_key: str | None, ledger: st
 
     try:
         doc = json.loads(Path(export).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, RecursionError) as err:
         print(f"error: cannot read the export: {type(err).__name__}", file=sys.stderr)
         return 2
     if public_key is None:

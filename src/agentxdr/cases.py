@@ -221,7 +221,7 @@ def _row_problem(row: Any, public_hex: str) -> Optional[str]:
         return "a record is missing stored fields"
     try:
         body = json.loads(row["body"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return f"seq {row.get('seq')}: body is not JSON"
     if not isinstance(body, dict):
         return f"seq {row.get('seq')}: body is not a record"
@@ -317,5 +317,8 @@ def load_ledger_rows(path: Path) -> list[dict[str, Any]]:
     rows = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip():
-            rows.append(json.loads(line))
+            try:
+                rows.append(json.loads(line))
+            except RecursionError as err:
+                raise ValueError("a ledger line is nested too deeply") from err
     return rows

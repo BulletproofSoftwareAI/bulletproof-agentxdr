@@ -80,38 +80,64 @@ edge. Six rules read those edges (catalog version 2); all are alert-only
 
 | Detection | Tier | Fires when |
 | --- | --- | --- |
-| `delegation_scope_escalation` | 2 | in one session, the delegate calls a tool outside its delegator's last granted scope, or holds a grant wider than it |
-| `delegation_principal_switch` | 2 | in one session, the delegate acts for a different human principal than its delegator (names neither) |
+| `delegation_scope_escalation` | 2 | the delegate calls a tool outside its delegator's grant, or holds a grant wider than it |
+| `delegation_principal_switch` | 2 | the delegate acts for a different human principal than its delegator (names neither) |
 | `unverified_delegator` | 1 | the delegator is one the broker could not verify (`unverified:` prefix) |
 | `delegation_cycle` | 2 | a new edge whose delegate already (transitively) delegates to its delegator: the edge that closes a loop, once |
-| `delegation_depth` | 2 | a new edge makes a chain through it longer than `max_depth` (default 4, 1 to 9) hops, whichever end arrived first |
-| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10, 2 to 256) distinct agents within `window_seconds` (60); at most once per window per delegator |
+| `delegation_depth` | 2 | the longest chain through a new edge is longer than `max_depth` (default 4, 1 to 9) hops, whichever end arrived first |
+| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10, 2 to 256) distinct agents within `window_seconds` (60); again as that burst doubles |
 
-**What is compared with what.**
-- **Per session.** A delegator's grant and principal are learned from its own earlier
-  steps in the same session (trace). One agent serving two people or two tasks at once
-  is compared per session, never across sessions.
-- **Grants.** A grant comes only from a step that carries a token. It never comes from
-  the broker feed, whose `scope` is one decision's verb. A blank scope is no grant.
-- **Unseen delegators.** A delegator not yet seen in the session fires neither the
-  scope nor the principal rule.
+**Everything is per session.** The five tier-2 rules compare steps of one session
+(trace) only, from state the engine keeps itself (not the shared graph store):
+- **No cross-session joins.** A reusable agent that hands work to a peer in one task
+  and takes work from it in another has made no loop. A chain of one-hop tasks is no
+  deep chain. An orchestrator starting one worker per request is no fan-out.
+- **No re-fires and no silencing.** A restart, a second node or a graph outage
+  neither re-fires these rules nor silences them.
+- **Several nodes:** a session whose steps are split between nodes is judged per node.
 
-**Cycle and depth.** These walk the delegation graph one level per query, up to 10
-hops and at most 10,000 agents per walk. With Memgraph they read the shared graph,
-so they span nodes.
-- **Graph errors:** an error is counted (`graph_errors` in `/v1/stats`) and never
-  stops ingest. The edge is checked again on its next step.
+**What a delegate is compared with.**
+- **Grant:** the union of the scopes on the delegator's own tokened steps in the
+  session. An agent that uses a read token and a write token holds both.
+- **Principal:** the person the delegator acted for.
+- **Relays:** a relay agent with no grant or principal of its own does not hide its
+  delegator's. The delegate is compared with the nearest agent above it in the session
+  that has one, named as `granted_by` or `principal_of`.
+- **Not grants:** the broker feed's `scope` (one decision's verb), and a blank scope or
+  principal.
+- **Unknown delegators:** a delegator not yet seen in the session (for one, a parent
+  span that arrives after its child's) fires neither rule.
 
-**Fan-out windows** use each step's own timestamp. Delegates stamped more than a
-window away from the current step, in either direction, are dropped.
+**Cycle and depth.**
+- **Loops:** the session's edges form a graph without loops. An edge that would close
+  a loop is reported once and kept apart. A loop of any length is seen, and no agent
+  is counted twice in a chain.
+- **Depth** is the longest chain, not the shortest, so a shortcut edge does not hide a
+  long chain. It is reported up to 10 hops; past that, the detection's `at_least` is
+  true.
 
-**Bounds.** Scope, principal, edge, fan-out and graph state is per node and bounded:
-the least recently seen entries are dropped first.
+**Fan-out** counts distinct delegates in the busiest window by the steps' own
+timestamps.
+- **Late or early steps:** nothing is dropped because of the latest step's time, so
+  one late or early step does not clear the count.
+- **Repeat alerts:** within a window it fires at the threshold, then at 2×, 4×...
+  that count. A burst at another time is reported afresh.
 
-**Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`. A caller that
-leaves `delegated_by`, `scope` or `principal` out, stamps steps further apart than
-the window, or adds a shortcut edge to shorten a chain avoids the matching rule. The
-same holds for a cycle longer than 10 agents. That is why all six rules only alert.
+**Bounds.**
+- **Per session:** at most 1,024 agents, 4,096 edges and 256 tracked delegates per
+  delegator. At a limit, new ones are not tracked (`delegation_session_full` in
+  `/v1/stats`).
+- **Per node:** a budget of 500,000 entries. Past it, the least recently active
+  sessions are dropped whole (`delegation_evictions`), so a flood of new sessions can
+  push out an old session's state.
+
+**Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`, and a caller
+can avoid the matching rule by:
+- leaving `delegated_by`, `scope` or `principal` out;
+- stamping steps further apart than the window;
+- splitting work across sessions.
+
+That is why all six rules only alert.
 
 The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and

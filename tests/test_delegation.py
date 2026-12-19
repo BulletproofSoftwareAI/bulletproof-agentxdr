@@ -7,7 +7,6 @@ import pytest
 
 from agentxdr.detect import Catalog, CatalogError, Engine
 from agentxdr.graph import InMemoryGraph
-from agentxdr.graph.correlate import walk
 from agentxdr.models import AgentEvent, Identity, SpanKind
 from agentxdr.privacy import ContentHasher
 from agentxdr.respond.playbooks import Playbooks
@@ -164,7 +163,7 @@ def test_depth_fires_past_max_depth(engine, clock):
         r = run(engine, ev(clock, agent=child, delegated_by=parent))
         found += [(child, d.context) for d in hits(r, "delegation_depth")]
     # max_depth 4: a5 is the first agent with 5 hops above it.
-    assert found[0] == ("a5", {"depth": 5, "max_depth": 4})
+    assert found[0] == ("a5", {"depth": 5, "max_depth": 4, "at_least": False})
     assert [c for c, _ in found] == ["a5", "a6"]
 
 
@@ -174,17 +173,25 @@ def test_depth_control_at_the_limit(engine, clock):
         assert not hits(run(engine, ev(clock, agent=child, delegated_by=parent)), "delegation_depth")
 
 
-def level_of(graph):
-    return lambda level: {a: graph.get(a, ()) for a in level}
+def test_depth_is_the_longest_chain_not_the_shortest(engine, clock):
+    # a0 -> a1 -> a2 -> a3 -> a4, plus a shortcut a0 -> a4: the longest chain to a4 is
+    # still 4 hops, so a5 under a4 is 5 hops deep however short the shortcut is.
+    for parent, child in (("a0", "a1"), ("a1", "a2"), ("a2", "a3"), ("a0", "a4"), ("a3", "a4")):
+        assert not hits(run(engine, ev(clock, agent=child, delegated_by=parent)), "delegation_depth")
+    [d] = hits(run(engine, ev(clock, agent="a5", delegated_by="a4")), "delegation_depth")
+    assert d.context["depth"] == 5
 
 
-def test_the_walk_counts_the_fewest_hops_once_per_agent():
-    parents = {"x": ["p", "q"], "p": ["r"], "q": ["r"], "r": []}
-    assert walk(level_of(parents), "x") == {"p": 1, "q": 1, "r": 2}
-    loop = {"x": ["y"], "y": ["x"]}
-    assert walk(level_of(loop), "x") == {"y": 1, "x": 2}  # the start appears only via a cycle
-    long = {f"n{i}": [f"n{i + 1}"] for i in range(30)}
-    assert max(walk(level_of(long), "n0").values()) == 10  # bounded by MAX_DELEGATION_DEPTH
+def test_depth_saturates_and_says_so(engine, clock):
+    agents = [f"a{i}" for i in range(14)]
+    depths = []
+    for parent, child in zip(agents, agents[1:]):
+        depths += [d.context for d in hits(run(engine, ev(clock, agent=child, delegated_by=parent)),
+                                           "delegation_depth")]
+    assert [c["depth"] for c in depths] == [5, 6, 7, 8, 9, 10, 10, 10, 10]
+    assert [c["at_least"] for c in depths][-4:] == [True] * 4
+    sess = engine.delegation._sessions["trc_1"]  # stored lengths stop at the cap (bounded work)
+    assert max(sess.up.values()) == max(sess.down.values()) == 10
 
 
 def test_catalog_rejects_a_max_depth_the_graph_cannot_see(tmp_path):
@@ -246,14 +253,16 @@ def test_delegation_rows_are_in_the_catalog_and_have_playbooks():
 
 
 def test_delegation_state_is_bounded(monkeypatch, clock):
-    from agentxdr.detect import engine as eng
-    monkeypatch.setattr(eng, "MAX_AGENTS", 5)
-    monkeypatch.setattr(eng, "MAX_EDGES", 5)
-    monkeypatch.setattr(eng, "MAX_DELEGATORS", 5)
+    from agentxdr.detect import delegation
+
+    monkeypatch.setattr(delegation, "MAX_UNITS", 60)
     e = Engine(graph=InMemoryGraph())
-    for i in range(50):
-        run(e, ev(clock, agent=f"c{i}", delegated_by=f"p{i}", scope="search", principal="p@example.org"))
-    assert len(e._agents) <= 5 and len(e._edges) <= 5 and len(e._delegates) <= 5
+    for i in range(50):  # 50 sessions of one edge, one grant and one principal each
+        run(e, ev(clock, agent=f"c{i}", delegated_by=f"p{i}", scope="search", principal="p@example.org",
+                  trace=f"trc_{i}"))
+    assert e.delegation.units() <= 60 and e.delegation.sessions() < 50
+    assert e.counters["delegation_evictions"] > 0
+    assert "trc_49" in e.delegation._sessions  # the newest is kept; the oldest go first
 
 
 def test_an_agent_naming_itself_as_delegator_is_not_a_delegation(engine, clock):
@@ -365,20 +374,13 @@ def test_depth_fires_when_the_chain_arrives_child_first(engine, clock):
     assert fired == [5, 6]
 
 
-def test_a_graph_error_never_breaks_ingest_and_the_edge_is_checked_again(clock):
-    class Flaky(InMemoryGraph):
-        fail = True
+def test_the_delegation_rules_do_not_read_the_graph_store(clock):
+    class Down(InMemoryGraph):
+        def flagged_ancestors(self, agent_id):
+            raise RuntimeError("graph down")
 
-        def ancestors(self, agent_id):
-            if Flaky.fail:
-                raise RuntimeError("graph down")
-            return super().ancestors(agent_id)
-
-    e = Engine(graph=Flaky())
+    e = Engine(graph=Down())
     run(e, ev(clock, agent="b", delegated_by="a"))
-    r = run(e, ev(clock, agent="a", delegated_by="b"))  # closes a -> b -> a while the graph is down
-    assert not hits(r, "delegation_cycle") and e.counters["graph_errors"] >= 1
-    Flaky.fail = False
     assert hits(run(e, ev(clock, agent="a", delegated_by="b")), "delegation_cycle")
 
 
@@ -414,28 +416,150 @@ def test_catalog_rejects_bad_fan_out_params(tmp_path, params):
 
 
 def test_per_delegator_delegates_are_bounded(monkeypatch, clock):
-    from agentxdr.detect import engine as eng
+    from agentxdr.detect import delegation
 
-    monkeypatch.setattr(eng, "MAX_DELEGATES_TRACKED", 20)
+    monkeypatch.setattr(delegation, "MAX_DELEGATES_TRACKED", 20)
     e = Engine(graph=InMemoryGraph())
     for i in range(200):
         run(e, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(0)))
-    assert len(e._delegates["sp"]) == 20
-
-
-def test_graph_and_rate_state_are_bounded(clock, monkeypatch):
-    from agentxdr.detect import engine as eng
-
-    monkeypatch.setattr(eng, "MAX_AGENTS", 50)
-    g = InMemoryGraph(max_agents=50)
-    e = Engine(graph=g)
-    run(e, ev(clock, agent="seed", scope="search"))
-    for i in range(500):  # each one escalates scope (high), so each is flagged
-        run(e, ev(clock, agent=f"att_{i}", delegated_by="seed", tool="send_payment"))
-    assert len(g._flagged) > 0
-    assert len(g._parents) <= 50 and len(g._children) <= 50 and len(g._flagged) <= 50
-    assert len(e._calls) <= 50
+    assert len(e.delegation._sessions["trc_1"].delegates["sp"]) == 20
 
 
 def _at(seconds):
     return (T0 + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+# -- independent review, round 2: regressions ------------------------------------------
+
+def test_one_delegator_spawning_endless_agents_stays_within_the_session_limits(monkeypatch, clock):
+    from agentxdr.detect import delegation
+
+    monkeypatch.setattr(delegation, "MAX_SESSION_AGENTS", 100)
+    e = Engine(graph=InMemoryGraph())
+    for i in range(1000):
+        run(e, ev(clock, agent=f"leaf_{i}", delegated_by="hub", ts=_at(i * 100)))
+    sess = e.delegation._sessions["trc_1"]
+    assert sess.agents() <= 100 and len(sess.children["hub"]) <= 100
+    assert e.counters["delegation_session_full"] > 0
+
+
+def test_a_late_step_mid_burst_does_not_clear_the_fan_out_count(engine, clock):
+    # Reviewer's reproduction: 9 delegates at t=100, one delayed step from t=35, 8 more
+    # at t=101 used to raise nothing (each arrival pruned the others).
+    fired = []
+    for i in range(9):
+        fired += hits(run(engine, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(100))), "delegation_fan_out")
+    fired += hits(run(engine, ev(clock, agent="old_w", delegated_by="sp", ts=_at(35))), "delegation_fan_out")
+    for i in range(9, 17):
+        fired += hits(run(engine, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(101))), "delegation_fan_out")
+    assert [d.context["delegates"] for d in fired] == [10]
+
+
+def test_reusable_agents_across_sessions_make_no_loop_and_no_deep_chain(engine, clock):
+    # Reviewer's reproductions: coder -> reviewer in one task and reviewer -> coder in
+    # another; and five one-hop tasks a->b, b->c, ... across days.
+    run(engine, ev(clock, agent="reviewer", delegated_by="coder", trace="trc_bugfix"))
+    assert not hits(run(engine, ev(clock, agent="coder", delegated_by="reviewer", trace="trc_review")),
+                    "delegation_cycle")
+    for i, (p, c) in enumerate([("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")]):
+        r = run(engine, ev(clock, agent=c, delegated_by=p, trace=f"trc_{i}", ts=_at(i * 86400)))
+        assert not hits(r, "delegation_depth")
+    # Control: the same loop inside one session is a cycle.
+    run(engine, ev(clock, agent="reviewer", delegated_by="coder", trace="trc_one"))
+    assert hits(run(engine, ev(clock, agent="coder", delegated_by="reviewer", trace="trc_one")), "delegation_cycle")
+
+
+def test_a_second_node_or_a_restart_does_not_refire_an_old_loop(clock):
+    shared = InMemoryGraph()
+    node1, node2 = Engine(graph=shared), Engine(graph=shared)
+    run(node1, ev(clock, agent="b", delegated_by="a"))
+    run(node1, ev(clock, agent="c", delegated_by="b"))
+    assert hits(run(node1, ev(clock, agent="a", delegated_by="c")), "delegation_cycle")
+    r = run(node2, ev(clock, agent="b", delegated_by="a"))  # an edge that closes nothing
+    assert not hits(r, "delegation_cycle") and not hits(r, "delegation_depth")
+
+
+def test_depth_counts_no_agent_twice(clock):
+    # Reviewer's reproductions: two 2-cycles joined (longest simple chain 3 hops), and a
+    # 4-cycle plus one edge out (4 hops, at the limit): neither is deeper than 4.
+    e = Engine(graph=InMemoryGraph())
+    for p, c in (("a0", "a1"), ("a1", "a0"), ("b0", "b1"), ("b1", "b0"), ("a0", "b0")):
+        assert not hits(run(e, ev(clock, agent=c, delegated_by=p)), "delegation_depth")
+    e2 = Engine(graph=InMemoryGraph())
+    for p, c in (("c0", "c1"), ("c1", "c2"), ("c2", "c3"), ("c3", "c0"), ("c0", "leaf")):
+        assert not hits(run(e2, ev(clock, agent=c, delegated_by=p)), "delegation_depth")
+
+
+def test_a_long_loop_is_still_a_cycle(engine, clock):
+    agents = [f"n{i}" for i in range(12)]
+    for parent, child in zip(agents, agents[1:]):
+        run(engine, ev(clock, agent=child, delegated_by=parent))
+    r = run(engine, ev(clock, agent="n0", delegated_by="n11"))  # a 12-agent loop
+    assert hits(r, "delegation_cycle") and not hits(r, "delegation_depth")
+
+
+def test_a_relay_without_a_grant_does_not_launder_scope_or_principal(engine, clock):
+    # Reviewer's reproduction: planner -> relay (no token) -> worker.
+    run(engine, ev(clock, agent="planner", scope="search", principal="alice@example.org"))
+    run(engine, ev(clock, agent="relay", delegated_by="planner", token=None, tool="search"))
+    r = run(engine, ev(clock, agent="worker", delegated_by="relay", scope="send_payment", tool="send_payment",
+                       principal="bob@example.org"))
+    esc = hits(r, "delegation_scope_escalation")
+    assert esc and all(d.context["granted_by"] == "planner" and d.context["delegator"] == "relay" for d in esc)
+    [sw] = hits(r, "delegation_principal_switch")
+    assert sw.context == {"delegator": "relay", "principal_of": "planner"}
+    assert "alice" not in str(sw.context) and "bob" not in str(sw.context)
+    # Control: a worker within the planner's grant, for the same person, raises nothing.
+    r = run(engine, ev(clock, agent="worker2", delegated_by="relay", scope="search", principal="alice@example.org"))
+    assert not hits(r, "delegation_scope_escalation") and not hits(r, "delegation_principal_switch")
+
+
+def test_a_second_burst_is_reported_at_the_next_level(engine, clock):
+    fired = []
+    for i in range(10):
+        fired += hits(run(engine, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(0))), "delegation_fan_out")
+    for i in range(50):
+        fired += hits(run(engine, ev(clock, agent=f"b{i}", delegated_by="sp", ts=_at(30))), "delegation_fan_out")
+    assert [d.context["delegates"] for d in fired] == [10, 20, 40]
+
+
+def test_an_old_stamped_batch_does_not_reset_the_level(engine, clock):
+    fired = []
+    for batch, at in (("a", 1000), ("b", 0), ("c", 1001)):
+        for i in range(10):
+            r = run(engine, ev(clock, agent=f"{batch}{i}", delegated_by="sp", ts=_at(at)))
+            fired += [(batch, i, d.context["delegates"]) for d in hits(r, "delegation_fan_out")]
+    # a: 10 at t=1000; b: a separate burst at t=0; c joins a's window, so it is reported
+    # only when that window reaches the next level (20), never again at 10.
+    assert fired == [("a", 9, 10), ("b", 9, 10), ("c", 9, 20)]
+
+
+def test_an_orchestrator_serving_many_sessions_is_not_a_fan_out(engine, clock):
+    for i in range(40):  # one short-lived worker per request, all within a minute
+        r = run(engine, ev(clock, agent=f"worker-{i}", delegated_by="orchestrator", trace=f"trc_req_{i}",
+                           ts=_at(i)))
+        assert not hits(r, "delegation_fan_out")
+
+
+def test_a_grant_is_everything_the_delegator_held_in_the_session(engine, clock):
+    # Reviewer's reproduction: a read token then a write token in one session.
+    run(engine, ev(clock, agent="orch", token="tok_r", scope="read_doc", tool="read_doc"))
+    run(engine, ev(clock, agent="orch", token="tok_w", scope="write_doc", tool="write_doc"))
+    r = run(engine, ev(clock, agent="reader", delegated_by="orch", token="tok_r2", scope="read_doc", tool="read_doc"))
+    assert not hits(r, "delegation_scope_escalation")
+    # Control: a tool the delegator never held is still outside its grant.
+    r = run(engine, ev(clock, agent="payer", delegated_by="orch", token="tok_p", scope="pay", tool="pay"))
+    assert hits(r, "delegation_scope_escalation")
+
+
+def test_a_blank_principal_is_no_principal(engine, clock):
+    run(engine, ev(clock, agent="planner", principal="   "))
+    r = run(engine, ev(clock, agent="worker", delegated_by="planner", principal="alice@example.org"))
+    assert not hits(r, "delegation_principal_switch")
+
+
+def test_a_loop_does_not_make_the_agents_on_it_look_deep(engine, clock):
+    run(engine, ev(clock, agent="b", delegated_by="a"))
+    assert hits(run(engine, ev(clock, agent="a", delegated_by="b")), "delegation_cycle")
+    for parent, child in (("p", "a"), ("a", "z")):  # p -> a -> b and p -> a -> z: 2 hops
+        assert not hits(run(engine, ev(clock, agent=child, delegated_by=parent)), "delegation_depth")

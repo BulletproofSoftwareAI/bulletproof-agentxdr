@@ -15,17 +15,17 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `delegation_cycle`, `delegation_depth` (`max_depth`, default 4) and `delegation_fan_out`
   (`fan_out_threshold` distinct delegates in `window_seconds`). Each has a firing test
   and a control (`tests/test_delegation.py`).
+- **Per session, bounded, and apart from the graph store** (`detect/delegation.py`).
+  The five tier-2 rules compare steps of one session only, so reusable agents across
+  tasks raise no cycle, depth or fan-out, and a restart, a second node or a graph
+  outage neither re-fires nor silences them.
+  - Depth is the longest chain through an edge.
+  - A loop of any length is a cycle.
+  - A delegate is compared with the nearest delegator above it that holds a grant or
+    principal.
+  - State is capped per session and per node, with counters for what was not kept.
 - **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
-- **`GraphStore.ancestors(agent)` / `descendants(agent)`** walk the delegation graph one
-  level per query (at most 10 hops and 10,000 agents) on both backends. Memgraph's
-  `flagged_ancestors` now uses the same walk instead of a variable-length path match,
-  whose path count grows exponentially on a dense graph.
-- **Bounded graph and rate state.** The in-memory graph's delegation edges and flagged
-  agents, and the engine's per-agent call times, are now bounded (least recently seen
-  dropped); they grew without limit before.
-- **A graph error never stops ingest.** The cycle and depth rules count it
-  (`graph_errors`) and check the edge again on its next step.
 
 ### Security (admin consoles plan, Phase 0)
 

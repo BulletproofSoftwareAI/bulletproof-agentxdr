@@ -17,15 +17,16 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   and a control (`tests/test_delegation.py`).
 - **Per session, bounded, and apart from the graph store** (`detect/delegation.py`).
   The five tier-2 rules compare steps of one session only, so reusable agents across
-  tasks raise no cycle, depth or fan-out, and a restart, a second node or a graph
-  outage neither re-fires nor silences them.
+  tasks raise no cycle, depth or fan-out, and they read nothing from the graph store,
+  so a restart or a second node neither re-fires nor silences them.
   - Depth is the longest chain through an edge.
   - A loop of any length is a cycle.
   - A delegate is compared with the nearest delegator above it that holds a grant or
     principal.
-  - State is capped per session and per node (every session, agent, edge, delegate,
-    alert and grant tool counts), with counters for what was not kept. A grant too
-    wide to track judges nothing rather than flagging tools the delegator held.
+  - State is capped per session and per node, and one step adds fewer than 30 units of
+    it. Counters record what was not kept.
+  - Grants over 16 tools are kept as a fixed-size keyed filter, which never flags a
+    tool the delegator held. Long strings are kept as digests.
 - **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from itertools import islice
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -34,7 +35,7 @@ from ..graph import GraphStore, InMemoryGraph
 from ..models import AgentEvent, Consequence, Origin, Sensitivity, SinkTrust, SpanKind
 from ..privacy import DIGEST_PREFIX, METADATA_ALLOWLIST
 from .catalog import Catalog
-from .delegation import DEPTH_CAP, DelegationTracker
+from .delegation import DEPTH_CAP, MAX_STEP_TOOLS, DelegationTracker
 from .judge import Judge, Objectives
 
 CONSEQUENTIAL = (Consequence.irreversible, Consequence.financial)
@@ -153,7 +154,11 @@ class Engine:
         return out
 
     def tier2(self, raw: AgentEvent, stored: AgentEvent, digests: list[str]) -> list[Detection]:
-        out: list[Detection] = []
+        # The delegation rules first: they read nothing from the graph store, and run
+        # (and record the step) even when a graph read below fails.
+        grant = self._grant(raw)
+        out: list[Detection] = self._delegation(raw, grant)
+        self.delegation.observe(raw.trace_id, raw.identity.agent_id, grant, self._principal(raw))
         params = self.catalog["runaway_loop"].params
         step_key = f"{raw.identity.agent_id}|{raw.kind.value}|{raw.tool or ''}|{','.join(digests)}"
         repeats = self.graph.bump_step(raw.trace_id, step_key)
@@ -182,8 +187,6 @@ class Engine:
                 out.append(self._det("multi_agent_cascade",
                                      "consequential step downstream of a flagged agent",
                                      context={"flagged_ancestors": ancestors}))
-        out += self._delegation(raw)
-        self.delegation.observe(raw.trace_id, raw.identity.agent_id, self._grant(raw), self._principal(raw))
         return out
 
     # -- delegation graph (C3.1) -------------------------------------------
@@ -204,7 +207,7 @@ class Engine:
         # A catalog without a row (an older or trimmed catalog) runs without its rule.
         return signal in self.catalog.entries
 
-    def _delegation(self, raw: AgentEvent) -> list[Detection]:
+    def _delegation(self, raw: AgentEvent, grant: Optional[frozenset[str]] = None) -> list[Detection]:
         """Rules over the delegation edge a step asserts (its ``delegated_by``), within
         the step's session (see ``detect.delegation``)."""
         agent, parent, trace = raw.identity.agent_id, raw.identity.delegated_by, raw.trace_id
@@ -219,7 +222,8 @@ class Engine:
                 out.append(self._det("delegation_scope_escalation",
                                      "delegate called a tool outside its delegator's scope",
                                      context={"tool": raw.tool, **via}))
-            widened = sorted((self._grant(raw) or frozenset()) - pscope)
+            # At most MAX_STEP_TOOLS lookups per step, however long its scope.
+            widened = sorted(t for t in islice(grant or (), MAX_STEP_TOOLS) if t not in pscope)
             if widened:
                 out.append(self._det("delegation_scope_escalation",
                                      "delegate holds a grant wider than its delegator's",
@@ -227,7 +231,7 @@ class Engine:
         principal = self._principal(raw)
         found_p = (self.delegation.delegator_principal(trace, parent)
                    if principal and self._rule("delegation_principal_switch") else None)
-        if found_p is not None and found_p[1] != principal:
+        if found_p is not None and not self.delegation.same_principal(found_p[1], principal):
             # Principals are people: the record names the delegator agents, never them.
             out.append(self._det("delegation_principal_switch",
                                  "delegated step acts for a different principal than its delegator",

@@ -99,8 +99,9 @@ edge. Six rules read those edges (catalog version 2); all are alert-only
 - **No cross-session joins.** A reusable agent that hands work to a peer in one task
   and takes work from it in another has made no loop. A chain of one-hop tasks is no
   deep chain. An orchestrator starting one worker per request is no fan-out.
-- **No re-fires and no silencing.** A restart, a second node or a graph outage
-  neither re-fires these rules nor silences them.
+- **No re-fires and no silencing.** These rules read nothing from the graph store, and
+  run before any rule that does. A restart or a second node neither re-fires them nor
+  silences them.
 - **Several nodes:** a session whose steps are split between nodes is judged per node.
 
 **What a delegate is compared with.**
@@ -134,20 +135,33 @@ timestamps.
 - **Per session:** at most 1,024 agents, 4,096 edges and 256 tracked delegates per
   delegator. At a limit, new ones are not tracked (`delegation_session_full` in
   `/v1/stats`).
-- **Grants:** at most 1,024 tools per agent and 16,384 per session. A grant past
-  either is kept as too wide to track, and its delegates are not judged against it
-  (`delegation_grant_too_wide`): a truncated grant would flag tools the delegator
-  did hold.
-- **Per node:** a budget of 500,000 entries, counting every session (even an empty
-  one), agent, edge, tracked delegate, remembered alert and grant tool. Past it, the
-  least recently active sessions are dropped whole (`delegation_evictions`), so a
-  flood of new sessions can push out an old session's state.
+- **Grants:**
+  - **Small grants:** up to 16 tools are kept exactly.
+  - **Wider grants** are kept as a fixed 1 KB keyed filter. It never reports a tool
+    the delegator held as missing, so it adds no false findings. It sometimes reports
+    a tool the delegator never held as held, which misses a finding: about 1 in 4,000
+    for 256 tools, 1 in 40 for 1,024, and more beyond.
+  - **Too wide:** a step naming more than 4,096 tools makes the grant too wide to
+    track. Its delegates are then not judged against it (`delegation_grant_too_wide`).
+- **Long strings:** ids, principals, sessions and tools over 128 characters are kept
+  as keyed digests.
+- **Per node:** a budget of 500,000 units.
+  - **What counts:** a session costs 4 (even an empty one). Each agent, edge, tracked
+    delegate, delegator, remembered alert and exact grant tool costs 1. A filter
+    costs 16.
+  - **Per step:** one step adds fewer than 30 units, so pushing out other sessions
+    takes tens of thousands of steps.
+  - **Past the budget:** the least recently active sessions are dropped whole
+    (`delegation_evictions`), so a flood of new sessions can push out an old session's
+    state.
 
 **Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`, and a caller
 can avoid the matching rule by:
 - leaving `delegated_by`, `scope` or `principal` out;
 - stamping steps further apart than the window;
-- splitting work across sessions.
+- splitting work across sessions;
+- reporting steps under the delegator's own agent id. That widens the delegator's
+  grant, or makes it too wide to track, so its delegates are judged less.
 
 That is why all six rules only alert.
 

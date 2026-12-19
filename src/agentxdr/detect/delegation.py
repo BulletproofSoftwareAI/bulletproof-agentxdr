@@ -4,8 +4,8 @@ A delegation edge is a step's ``delegated_by``: the delegate's own claim of who 
 it the work. Every rule here compares steps of ONE session (trace). A reusable agent
 that hands work to a peer in one task and takes work from it in another has made no
 loop, and a chain of one-hop tasks over days is no deep chain, so nothing is joined
-across sessions. That also keeps the rules independent of the shared graph store: a
-restart, a second node or a graph outage neither re-fires nor silences them.
+across sessions. That also keeps the rules independent of the shared graph store: they
+read nothing from it, so a restart or a second node neither re-fires nor silences them.
 
 Per session:
 
@@ -28,44 +28,101 @@ Per session:
   a growing burst is reported a few times and never on every step, and a burst at
   another time is reported afresh.
 
+Grants: up to ``SMALL_GRANT`` tools are kept exactly. A wider grant is kept as a keyed
+Bloom filter of fixed size (``BLOOM_BITS``): it never says a tool the agent held is
+missing, so it adds no false finding; it may say a tool it did not hold is present
+(about 1 in 4,000 for 256 tools, 1 in 40 for 1,024, more as a grant reaches
+thousands), which only misses a finding. A single step naming more than ``MAX_STEP_TOOLS`` tools makes the
+grant "wide": nothing is judged against it (``delegation_grant_too_wide``).
+
 Bounds: a session stops taking new agents, edges or delegates at its limits (counted
 as ``delegation_session_full``), and when the node-wide budget is exceeded the least
 recently active sessions are dropped whole (counted as ``delegation_evictions``). The
-budget counts every session, agent, edge, tracked delegate, remembered alert and grant
-tool, so no kind of state (not even an empty session) grows outside it.
-
-A grant wider than ``MAX_GRANT_TOOLS`` tools (or one that would take the session past
-``MAX_SESSION_GRANT_TOOLS``) is kept as "wide": too wide to track, so a delegate is not
-judged against it (neither flagged for a tool it may well hold, nor for a wider grant).
-That is counted as ``delegation_grant_too_wide``.
+budget counts every session, agent, edge, tracked delegate, remembered alert and grant,
+and one step can add only a few units (under thirty), so flushing other
+sessions' state takes tens of thousands of steps. Strings longer than ``MAX_KEY`` are
+kept as keyed digests, so a unit is never a large string.
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional, Union
 
 #: Per-session limits.
 MAX_SESSION_AGENTS = 1024
 MAX_SESSION_EDGES = 4096
-MAX_GRANT_TOOLS = 1024  # per agent
-MAX_SESSION_GRANT_TOOLS = 16_384
 MAX_DELEGATES_TRACKED = 256  # per delegator; also the largest fan_out_threshold accepted
 #: Fan-out alerts remembered per delegator (their times and levels).
 MAX_ALERTS_REMEMBERED = 64
-#: Node-wide budget, in units (one per session, agent, edge, tracked delegate,
-#: remembered alert and grant tool).
+#: Grants: kept exactly up to SMALL_GRANT tools, then as a Bloom filter.
+SMALL_GRANT = 16  # exact tools cost one unit each, so never more than a filter
+BLOOM_BITS = 8192
+BLOOM_K = 4
+BLOOM_UNITS = 16  # what a filter costs (1 KB)
+#: Tools read from one step's scope; a step naming more makes the grant wide.
+MAX_STEP_TOOLS = 4096
+#: Node-wide budget, in units: a session costs SESSION_UNITS, every agent, edge,
+#: tracked delegate, remembered alert, delegator and grant tool one, a filter BLOOM_UNITS.
 MAX_UNITS = 500_000
+SESSION_UNITS = 4
+#: Ids, principals, traces and tools longer than this are kept as keyed digests.
+MAX_KEY = 128
 #: Chain lengths saturate here (one more than the largest max_depth the catalog accepts).
 DEPTH_CAP = 10
+
+_SECRET = os.urandom(16)  # per process: filter positions and long-key digests are not predictable
+
+
+def _key(value: str) -> str:
+    if len(value) <= MAX_KEY:
+        return value
+    return "#" + hashlib.blake2b(value.encode("utf-8", "surrogatepass"), key=_SECRET, digest_size=16).hexdigest()
+
+
+class _Bloom:
+    """A fixed-size set of tools that never forgets one (no false "missing")."""
+
+    __slots__ = ("bits",)
+
+    def __init__(self, tools: Iterable[str] = ()) -> None:
+        self.bits = bytearray(BLOOM_BITS // 8)
+        self.update(tools)
+
+    @staticmethod
+    def _positions(tool: str) -> list[int]:
+        d = hashlib.blake2b(tool.encode("utf-8", "surrogatepass"), key=_SECRET, digest_size=2 * BLOOM_K).digest()
+        return [int.from_bytes(d[2 * i:2 * i + 2], "big") % BLOOM_BITS for i in range(BLOOM_K)]
+
+    def update(self, tools: Iterable[str]) -> None:
+        for t in tools:
+            for p in self._positions(t):
+                self.bits[p >> 3] |= 1 << (p & 7)
+
+    def __contains__(self, tool: object) -> bool:
+        if not isinstance(tool, str):
+            return False
+        return all(self.bits[p >> 3] & (1 << (p & 7)) for p in self._positions(_key(tool)))
+
+
+#: What a session keeps for an agent's grant: exact tools, a filter, or None (too wide).
+Grant = Union[frozenset[str], _Bloom, None]
+
+
+class _Exact(frozenset):
+    """Exact grant tools, looked up by the same keys they were stored under."""
+
+    def __contains__(self, tool: object) -> bool:
+        return isinstance(tool, str) and frozenset.__contains__(self, _key(tool))
 
 
 @dataclass
 class _Session:
-    grants: dict[str, Optional[frozenset[str]]] = field(default_factory=dict)  # None: too wide to track
-    grant_tools: int = 0
+    grants: dict[str, Grant] = field(default_factory=dict)
     principals: dict[str, str] = field(default_factory=dict)
     parents: dict[str, set[str]] = field(default_factory=dict)  # the DAG, both ways
     children: dict[str, set[str]] = field(default_factory=dict)
@@ -97,11 +154,11 @@ class DelegationTracker:
         self.counters[name] = self.counters.get(name, 0) + 1
 
     def _session(self, trace: str) -> _Session:
+        trace = _key(trace)
         s = self._sessions.get(trace)
         if s is None:
             s = self._sessions[trace] = _Session()
-            self._sessions.move_to_end(trace)
-            self._grow(s, 1)  # a session costs a unit even while it holds nothing
+            self._grow(s, SESSION_UNITS)  # a session costs units even while it holds nothing
             return s
         self._sessions.move_to_end(trace)
         return s
@@ -133,40 +190,52 @@ class DelegationTracker:
         return self._units
 
     # -- what an agent held ----------------------------------------------------
-    def observe(self, trace: str, agent: str, grant: Optional[frozenset[str]], principal: Optional[str]) -> None:
-        """Record what the step's agent held in this session (after the step's rules ran)."""
-        if grant is None and principal is None:
+    def observe(self, trace: str, agent: str, grant: Optional[Iterable[str]], principal: Optional[str]) -> None:
+        """Record what the step's agent held in this session (after the step's rules ran).
+        An empty grant is no grant."""
+        tools = list(grant) if grant is not None else []
+        if not tools and principal is None:
             return
         s = self._session(trace)
+        agent = _key(agent)
         if not self._room_for(s, agent):
             return
         added = 0
-        if grant is not None:
-            added += self._hold(s, agent, grant)
+        if tools:
+            added += self._hold(s, agent, tools)
         if principal is not None:
             if agent not in s.principals:
                 added += 1
-            s.principals[agent] = principal
+            s.principals[agent] = _key(principal)
         if added:
             self._grow(s, added)
 
-    def _hold(self, s: _Session, agent: str, grant: frozenset[str]) -> int:
-        """Add ``grant`` to what ``agent`` held; returns the units it added."""
-        if agent in s.grants and s.grants[agent] is None:
-            return 0  # already too wide to track
+    def _hold(self, s: _Session, agent: str, tools: list[str]) -> int:
+        """Add a step's tools to what ``agent`` held; returns the units it added."""
+        new_agent = agent not in s.grants
         old = s.grants.get(agent)
-        union = grant if old is None else old | grant
-        if union == old:
-            return 0
-        before = len(old) if old is not None else 0
-        if len(union) > MAX_GRANT_TOOLS or s.grant_tools - before + len(union) > MAX_SESSION_GRANT_TOOLS:
+        if not new_agent and old is None:
+            return 0  # already too wide to track
+        if len(tools) > MAX_STEP_TOOLS:
             self._count("delegation_grant_too_wide")
             s.grants[agent] = None
-            s.grant_tools -= before
-            return (1 if old is None else 0) - before  # one unit for the agent, its tools freed
-        s.grants[agent] = union
-        s.grant_tools += len(union) - before
-        return (1 if old is None else 0) + len(union) - before
+            return int(new_agent) - self._cost(old)
+        keys = {_key(t) for t in tools}
+        if isinstance(old, _Bloom):
+            old.update(keys)
+            return 0
+        union = keys | set(old or ())
+        if len(union) <= SMALL_GRANT:
+            s.grants[agent] = _Exact(union)
+            return int(new_agent) + len(union) - self._cost(old)
+        s.grants[agent] = _Bloom(union)
+        return int(new_agent) + BLOOM_UNITS - self._cost(old)
+
+    @staticmethod
+    def _cost(grant: Grant) -> int:
+        if grant is None:
+            return 0
+        return BLOOM_UNITS if isinstance(grant, _Bloom) else len(grant)
 
     def _nearest(self, s: _Session, start: str, known: dict[str, Any]) -> Optional[tuple[str, Any]]:
         """The nearest agent at or above ``start`` in the session's DAG that ``known``
@@ -186,21 +255,25 @@ class DelegationTracker:
             frontier = nxt
         return None
 
-    def delegator_grant(self, trace: str, parent: str) -> Optional[tuple[str, Optional[frozenset[str]]]]:
-        """The nearest grant at or above ``parent``: (agent, tools), with tools None when
-        that grant is too wide to track (judge nothing against it)."""
-        s = self._sessions.get(trace)
-        return self._nearest(s, parent, s.grants) if s else None
+    def delegator_grant(self, trace: str, parent: str) -> Optional[tuple[str, Grant]]:
+        """The nearest grant at or above ``parent``: (agent, grant). The grant supports
+        ``tool in grant``; it is None when too wide to track (judge nothing against it)."""
+        s = self._sessions.get(_key(trace))
+        return self._nearest(s, _key(parent), s.grants) if s else None
 
     def delegator_principal(self, trace: str, parent: str) -> Optional[tuple[str, str]]:
-        s = self._sessions.get(trace)
-        return self._nearest(s, parent, s.principals) if s else None
+        s = self._sessions.get(_key(trace))
+        return self._nearest(s, _key(parent), s.principals) if s else None
+
+    def same_principal(self, held: str, principal: str) -> bool:
+        return held == _key(principal)
 
     # -- edges: cycle and depth ------------------------------------------------
     def edge(self, trace: str, parent: str, agent: str) -> Optional[tuple[str, int]]:
         """Record the edge parent -> agent once. Returns ("cycle", 0) when it closes a
         loop, ("chain", n) with the longest chain through it (saturated at DEPTH_CAP)
         when it is new and does not, or None when it was seen before or did not fit."""
+        parent, agent = _key(parent), _key(agent)
         if parent == agent:
             return None
         s = self._session(trace)
@@ -264,6 +337,7 @@ class DelegationTracker:
         10, 20, 40... delegates (never on every step) and a burst at another time is
         reported afresh. Alerts are remembered by their own times and never overwritten,
         so a batch stamped long ago cannot reset the level of the current one."""
+        parent, agent = _key(parent), _key(agent)
         s = self._session(trace)
         d = s.delegates.get(parent)
         if d is not None and agent in d:
@@ -273,6 +347,7 @@ class DelegationTracker:
                 self._count("delegation_session_full")
                 return None
             d = s.delegates[parent] = OrderedDict()
+            self._grow(s, 1)  # the delegator's own containers
         if len(d) >= MAX_DELEGATES_TRACKED:
             d.popitem(last=False)  # the earliest to arrive
             self._grow(s, -1)

@@ -50,3 +50,23 @@ def test_steps_taint_and_cascade(g):
     assert g.flagged_ancestors(c) == [a]
     g.add_event(ev(a, parent=c, trace=trace))  # cycle a -> b -> c -> a
     assert g.flagged_ancestors(c) == [a]
+
+
+def test_chain_depth_and_cycle_match_the_in_memory_graph(g):
+    # C3.1: the delegation rules read chain() from whichever backend is configured.
+    from agentxdr.graph import InMemoryGraph
+
+    run = uuid.uuid4().hex[:8]
+    names = [f"d{i}-{run}" for i in range(7)]
+    mem = InMemoryGraph()
+    for parent, child in zip(names, names[1:]):
+        for graph in (g, mem):
+            graph.add_event(ev(child, parent))
+    for name in names:
+        assert g.chain(name) == mem.chain(name), name
+    assert g.chain(names[-1]) == (6, False)
+    loop = [f"l{i}-{run}" for i in range(3)]
+    for parent, child in zip(loop, loop[1:] + loop[:1]):
+        for graph in (g, mem):
+            graph.add_event(ev(child, parent))
+    assert g.chain(loop[0]) == mem.chain(loop[0]) == (2, True)

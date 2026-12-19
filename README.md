@@ -100,7 +100,7 @@ curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 | 0 | Collector, canonical schema, signed ledger, read-only console, token auth, content minimization — **shipped** | `src/agentxdr/` |
 | 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow-only** | `graph/`, `detect/`, `alerts.py`, `console/` |
 | 2 | Response via broker freeze/escalations | `respond/` |
-| 3 | A2A/delegation detections, SIEM federation, multi-tenant | — |
+| 3 | A2A/delegation detections (six catalog rows, unreleased), SIEM federation, multi-tenant | `detect/`, `graph/` |
 
 Released: **0.4.5** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps) — see [CHANGELOG.md](CHANGELOG.md).
 

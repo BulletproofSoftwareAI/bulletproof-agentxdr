@@ -6,6 +6,20 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: A2A and delegation-graph detections, C3.1)
+
+- **Six delegation detections** (catalog version 2): `delegation_scope_escalation`
+  (a delegate acts outside, or holds more than, its delegator's granted scope),
+  `delegation_principal_switch` (a delegate acts for another person than its delegator),
+  `unverified_delegator` (tier 1: the delegator is an identity the broker did not verify),
+  `delegation_cycle`, `delegation_depth` (`max_depth`, default 4) and `delegation_fan_out`
+  (`fan_out_threshold` distinct delegates in `window_seconds`). Each has a firing test
+  and a control (`tests/test_delegation.py`).
+- **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
+  alert only: a delegation edge is the delegate's own claim, never grounds to contain.
+- **`GraphStore.chain(agent)`** returns the hops above an agent and whether it is its own
+  ancestor, for both the in-memory graph and Memgraph.
+
 ### Security (admin consoles plan, Phase 0)
 
 - **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives

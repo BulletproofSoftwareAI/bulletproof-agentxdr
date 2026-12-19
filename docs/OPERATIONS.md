@@ -71,6 +71,28 @@ and counters (`judged`, `judge_unavailable`, `judge_unparseable`, `alerts`,
 `alerts_delivered`, `alerts_failed`, `alerts_dropped`). Watch
 `judge_unavailable`: a down judge never blocks ingest, it only stops tier 3.
 
+### Delegation (A2A) detections
+
+A step's `delegated_by` (the agent that handed it the work: `bulletproof.delegated_by`
+on an OTel span, or the parent decision's agent on the broker feed) is a delegation
+edge. Six rules read those edges (catalog version 2); all are alert-only
+(playbook `alert-delegation-abuse`), since an edge is the delegate's own claim.
+
+| Detection | Tier | Fires when |
+| --- | --- | --- |
+| `delegation_scope_escalation` | 2 | the delegate calls a tool outside its delegator's last granted scope, or holds a grant wider than it |
+| `delegation_principal_switch` | 2 | the delegate acts for a different human principal than its delegator (names neither) |
+| `unverified_delegator` | 1 | the delegator is one the broker could not verify (`unverified:` prefix) |
+| `delegation_cycle` | 2 | a new edge makes an agent its own ancestor (once per edge) |
+| `delegation_depth` | 2 | a new edge leaves more than `max_depth` (default 4, at most 9) hops above an agent |
+| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10) distinct agents within `window_seconds` (60) |
+
+A delegator's scope is learned from its own earlier steps on this node that carry
+a token (never from the broker feed, whose `scope` is one decision's verb); a
+delegator not yet seen does not fire scope or principal rules. Scope, principal,
+edge and fan-out state is per node and bounded (least recently seen dropped); with
+Memgraph, cycle and depth read the shared graph, so they span nodes.
+
 The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and
 tool content off the host.

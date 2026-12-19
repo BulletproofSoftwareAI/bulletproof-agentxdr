@@ -10,7 +10,7 @@ is set, so cascades can be traced across nodes.
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
-from typing import Iterable, Protocol
+from typing import Callable, Iterable, Protocol
 
 from ..models import AgentEvent
 
@@ -24,7 +24,31 @@ class GraphStore(Protocol):
     def any_tainted(self, digests: Iterable[str]) -> bool: ...
     def flag_agent(self, agent_id: str) -> None: ...
     def flagged_ancestors(self, agent_id: str) -> list[str]: ...
+    def chain(self, agent_id: str) -> tuple[int, bool]: ...
     def session(self, trace_id: str) -> list[AgentEvent]: ...
+
+
+def chain_depth_and_cycle(parents_of: Callable[[str], Iterable[str]], agent_id: str,
+                          max_depth: int = MAX_DELEGATION_DEPTH) -> tuple[int, bool]:
+    """How many delegation hops lie above ``agent_id`` (breadth-first, each agent
+    counted once, at most ``max_depth``), and whether the agent is its own ancestor
+    (a delegation cycle). Shared by both graph backends so they agree."""
+    depth, cyclic = 0, False
+    seen = {agent_id}
+    frontier = deque([(agent_id, 0)])
+    while frontier:
+        node, d = frontier.popleft()
+        if d >= max_depth:
+            continue
+        for parent in parents_of(node):
+            if parent == agent_id:
+                cyclic = True
+            if parent in seen:
+                continue
+            seen.add(parent)
+            depth = max(depth, d + 1)
+            frontier.append((parent, d + 1))
+    return depth, cyclic
 
 
 class InMemoryGraph:
@@ -88,6 +112,10 @@ class InMemoryGraph:
                     found.append(parent)
                 frontier.append((parent, depth + 1))
         return sorted(found)
+
+    def chain(self, agent_id: str) -> tuple[int, bool]:
+        """(hops of delegation above the agent, whether it is its own ancestor)."""
+        return chain_depth_and_cycle(lambda a: self._parents.get(a, ()), agent_id)
 
     def session(self, trace_id: str) -> list[AgentEvent]:
         return list(self._traces.get(trace_id, []))

@@ -62,4 +62,11 @@ class Catalog:
             entries[e.id] = e
         if not entries:
             raise CatalogError("catalog has no detections")
+        depth = entries.get("delegation_depth")
+        if depth is not None:
+            from ..graph.correlate import MAX_DELEGATION_DEPTH
+
+            limit = depth.params.get("max_depth")
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit < MAX_DELEGATION_DEPTH:
+                raise CatalogError(f"delegation_depth: max_depth must be an integer from 1 to {MAX_DELEGATION_DEPTH - 1}")
         return cls(version=version, entries=entries)

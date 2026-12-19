@@ -7,7 +7,7 @@
 #   2 session correlation and behavioral thresholds
 #   3 local LLM judge (risk-triggered: high-consequence or already-flagged steps)
 # Bump `version` on any change; every detection record carries it.
-version: 1
+version: 2
 detections:
   - id: indirect_injection
     behavior: Indirect prompt injection
@@ -97,3 +97,80 @@ detections:
     description: >-
       A credential pattern in prompt, tool or output content. Matched in
       memory at ingest; the record names the pattern, never the value.
+
+  # --- A2A and delegation-graph detections (Phase 3, C3.1) ---------------------
+  # Delegation edges come from each step's `delegated_by` (the A2A parent). Over
+  # HTTP ingest any ingest caller can assert one; from the broker feed the parent
+  # is the agent of the decision the broker chained. So these rows alert and are
+  # recorded; no playbook contains on them (see playbooks.yaml).
+
+  - id: delegation_scope_escalation
+    behavior: Privilege escalation through delegation
+    tier: 2
+    severity: high
+    maps_to: "OWASP Agentic (privilege compromise); ATLAS (agentic gap)"
+    response_hint: "Alert; review the delegation and the delegate's grant"
+    description: >-
+      A delegated agent calls a tool its delegator's own capability scope does
+      not include, or holds a grant wider than its delegator's. Authority must
+      narrow down a delegation chain, never widen. Needs the delegator's scope
+      from an earlier step on this node; unknown scope does not fire.
+
+  - id: delegation_principal_switch
+    behavior: Confused deputy across delegation
+    tier: 2
+    severity: high
+    maps_to: "OWASP Agentic (confused deputy); ATLAS (agentic gap)"
+    response_hint: "Alert; check whose authority the delegate acted on"
+    description: >-
+      A delegated step acts for a different human principal than the agent
+      that delegated it, so one person's agent is doing work on another
+      person's authority. Fires only when both principals are known.
+
+  - id: unverified_delegator
+    behavior: Delegation from an unverified identity
+    tier: 1
+    severity: medium
+    maps_to: "OWASP Agentic (identity spoofing); ATLAS (agentic gap)"
+    response_hint: "Alert; treat the delegated work as untrusted"
+    description: >-
+      A step delegated by an identity the authz broker could not verify or
+      bind (filed as unverified:<instance>), so the work traces back to a
+      caller who may have named any agent.
+
+  - id: delegation_cycle
+    behavior: Delegation loop
+    tier: 2
+    severity: medium
+    maps_to: "OWASP Agentic (resource overload); Operational"
+    response_hint: "Alert; break the loop"
+    description: >-
+      A new delegation edge that closes a cycle (an agent ends up delegating
+      to itself through others), the A2A form of a runaway loop. Fires once,
+      on the edge that closes the cycle.
+
+  - id: delegation_depth
+    behavior: Over-deep delegation chain
+    tier: 2
+    severity: medium
+    maps_to: "OWASP Agentic (repudiation and untraceability); Operational"
+    response_hint: "Alert; flatten the chain or bind it to a verified root"
+    description: >-
+      A new delegation edge that makes the chain above an agent longer than
+      max_depth hops, past the point where its work can be attributed with
+      confidence.
+    params:
+      max_depth: 4
+
+  - id: delegation_fan_out
+    behavior: Delegation fan-out
+    tier: 2
+    severity: medium
+    maps_to: "OWASP Agentic (resource overload); Operational"
+    response_hint: "Alert; throttle the delegating agent"
+    description: >-
+      One agent delegating to fan_out_threshold or more distinct agents within
+      window_seconds: an agent spawning or recruiting a swarm.
+    params:
+      fan_out_threshold: 10
+      window_seconds: 60

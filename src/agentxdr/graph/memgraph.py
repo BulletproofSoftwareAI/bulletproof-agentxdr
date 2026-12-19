@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from ..models import AgentEvent
-from .correlate import MAX_DELEGATION_DEPTH
+from .correlate import MAX_DELEGATION_DEPTH, chain_depth_and_cycle
 
 
 class MemgraphGraph:
@@ -89,6 +89,19 @@ class MemgraphGraph:
             id=agent_id,
         )
         return sorted(r["id"] for r in rows)
+
+    def chain(self, agent_id: str) -> tuple[int, bool]:
+        # The delegation edges above the agent, then the same walk as the in-memory graph.
+        rows = self._run(
+            f"MATCH path = (:AgentDRAgent)-[:DELEGATED_TO *1..{MAX_DELEGATION_DEPTH}]->(a:AgentDRAgent {{id: $id}}) "
+            "UNWIND relationships(path) AS r "
+            "RETURN DISTINCT startNode(r).id AS parent, endNode(r).id AS child",
+            id=agent_id,
+        )
+        parents: dict[str, list[str]] = {}
+        for r in rows:
+            parents.setdefault(r["child"], []).append(r["parent"])
+        return chain_depth_and_cycle(lambda a: parents.get(a, ()), agent_id)
 
     def session(self, trace_id: str) -> list[AgentEvent]:
         # Full events live in the ledger; the graph keeps structure only.

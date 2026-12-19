@@ -4,7 +4,7 @@ A compact adaptation of the broker's `ledger.py` (same record format and
 guarantees), used by the collector to persist every normalized agent-event as
 a tamper-evident record. Each record carries ``seq`` and ``prev_hash``
 (``sha256:`` of the previous full record, signature included) and is signed
-with the node's Ed25519 key over its canonical form without ``signature``.
+with the node's Ed25519 key over its canonical form, which is stored as the body.
 Deleting, reordering or editing any record breaks the chain; ``verify`` names
 the first broken ``seq``. SQLite triggers refuse UPDATE and DELETE as a second
 line of defence.
@@ -16,14 +16,16 @@ with Postgres when trace volume demands.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional, Sequence
 
-from .canonical import canonical_bytes, sha256_tagged, without
+from .canonical import canonical_bytes, sha256_tagged
 from .crypto import SigningKey, verify
 from .ids import new_id
 
@@ -45,6 +47,10 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind, seq);
 CREATE INDEX IF NOT EXISTS records_check_span ON records(json_extract(body, '$.payload.span_id')) WHERE kind = 'check';
 CREATE INDEX IF NOT EXISTS records_hold_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'hold';
+CREATE INDEX IF NOT EXISTS records_trace ON records(json_extract(body, '$.payload.trace_id'));
+CREATE INDEX IF NOT EXISTS records_detections_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'detections';
+CREATE INDEX IF NOT EXISTS records_triage_alert ON records(json_extract(body, '$.payload.alert_id')) WHERE kind = 'triage';
+CREATE INDEX IF NOT EXISTS records_case ON records(json_extract(body, '$.payload.case_id')) WHERE kind = 'case';
 CREATE TRIGGER IF NOT EXISTS records_no_update
     BEFORE UPDATE ON records BEGIN
     SELECT RAISE(ABORT, 'ledger records are append-only');
@@ -72,35 +78,45 @@ class Ledger:
     def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append one record and return it (seq, hashes and signature filled)."""
         with self._lock:
-            row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
-            seq = (row["seq"] + 1) if row else 1
-            prev_hash = row["hash"] if row else GENESIS_HASH
-            record: dict[str, Any] = {
-                "seq": seq,
-                "record_id": new_id("rec"),
-                "ts": _now(),
-                "kind": kind,
-                "prev_hash": prev_hash,
-                "payload": payload,
-            }
-            record_hash = sha256_tagged(canonical_bytes(record))
-            signature = self._key.sign(canonical_bytes(record))
-            self._db.execute(
-                "INSERT INTO records (seq, record_id, ts, kind, body, prev_hash, hash, signature)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    seq,
-                    record["record_id"],
-                    record["ts"],
-                    kind,
-                    canonical_bytes(record).decode("utf-8"),
-                    prev_hash,
-                    record_hash,
-                    signature,
-                ),
-            )
-            self._db.commit()
-            return {**record, "hash": record_hash, "signature": signature}
+            return self._append_locked(kind, payload)
+
+    def _append_locked(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
+        seq = (row["seq"] + 1) if row else 1
+        prev_hash = row["hash"] if row else GENESIS_HASH
+        record: dict[str, Any] = {
+            "seq": seq,
+            "record_id": new_id("rec"),
+            "ts": _now(),
+            "kind": kind,
+            "prev_hash": prev_hash,
+            "payload": payload,
+        }
+        record_hash = sha256_tagged(canonical_bytes(record))
+        signature = self._key.sign(canonical_bytes(record))
+        self._db.execute(
+            "INSERT INTO records (seq, record_id, ts, kind, body, prev_hash, hash, signature)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                seq,
+                record["record_id"],
+                record["ts"],
+                kind,
+                canonical_bytes(record).decode("utf-8"),
+                prev_hash,
+                record_hash,
+                signature,
+            ),
+        )
+        self._db.commit()
+        return {**record, "hash": record_hash, "signature": signature}
+
+    @contextmanager
+    def snapshot(self) -> Iterator["LedgerView"]:
+        """Hold the ledger for several reads and appends that must see one state: no other
+        append lands in between. Keep the work inside short; ingest waits on it."""
+        with self._lock:
+            yield LedgerView(self)
 
     # One connection is shared by the server's worker threads, so reads take the
     # same lock as append and fetch their rows before releasing it: two cursors
@@ -145,17 +161,125 @@ class Ledger:
 
     def verify(self, public_hex: str) -> Optional[int]:
         """Return the first broken ``seq``, or None if the chain is intact."""
-        prev_hash = GENESIS_HASH
-        for row in self:
-            import json
+        return verify_rows(self, public_hex)
 
+
+#: Most bound values in one IN (...) list (SQLite's limit is higher; this keeps queries small).
+_IN_CHUNK = 500
+#: Expressions a :meth:`LedgerView.where_in` may match on; each has an index.
+_INDEXED = {
+    # name: (expression, kind it is limited to, the index that serves it)
+    "trace_id": ("json_extract(body, '$.payload.trace_id')", None, "records_trace"),
+    "detections_ref": ("json_extract(body, '$.payload.record_id')", "detections", "records_detections_ref"),
+    "hold_ref": ("json_extract(body, '$.payload.record_id')", "hold", "records_hold_ref"),
+    "triage_alert": ("json_extract(body, '$.payload.alert_id')", "triage", "records_triage_alert"),
+    "case_id": ("json_extract(body, '$.payload.case_id')", "case", "records_case"),
+    "record_id": ("record_id", None, None),
+}
+
+
+def index_query(index: str, n: int) -> str:
+    """The SELECT for :meth:`LedgerView.where_in` over ``n`` values, pinned to its index
+    (INDEXED BY): with an IN list and no ANALYZE statistics, SQLite would otherwise
+    choose the (kind, seq) index and read every record of the kind."""
+    expr, kind, name = _INDEXED[index]
+    table = f"records INDEXED BY {name}" if name else "records"
+    where = f"kind = '{kind}' AND " if kind is not None else ""
+    return f"SELECT * FROM {table} WHERE {where}{expr} IN ({','.join('?' * n)})"
+
+
+class LedgerView:
+    """Reads and appends inside :meth:`Ledger.snapshot` (the ledger lock is held)."""
+
+    def __init__(self, ledger: Ledger):
+        self._ledger = ledger
+
+    def where_in(self, index: str, values: Sequence[Any]) -> list[dict[str, Any]]:
+        """Rows whose indexed value (one of ``_INDEXED``) is in ``values``, as stored."""
+        out: list[dict[str, Any]] = []
+        vals = list(dict.fromkeys(values))
+        for i in range(0, len(vals), _IN_CHUNK):
+            chunk = vals[i:i + _IN_CHUNK]
+            sql = index_query(index, len(chunk))
+            args: list[Any] = list(chunk)
+            out += [dict(r) for r in self._ledger._db.execute(sql, args).fetchall()]
+        return out
+
+    def exists(self, index: str, value: Any) -> bool:
+        """True when at least one row's indexed value equals ``value``."""
+        sql = index_query(index, 1).replace("SELECT *", "SELECT 1", 1) + " LIMIT 1"
+        return self._ledger._db.execute(sql, (value,)).fetchone() is not None
+
+    def of_kind(self, kind: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._ledger._db.execute(
+            "SELECT * FROM records WHERE kind = ? ORDER BY seq", (kind,)).fetchall()]
+
+    def head(self) -> int:
+        row = self._ledger._db.execute("SELECT MAX(seq) FROM records").fetchone()
+        return int(row[0] or 0)
+
+    def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._ledger._append_locked(kind, payload)
+
+    def get(self, record_id: str) -> Optional[dict[str, Any]]:
+        row = self._ledger._db.execute("SELECT * FROM records WHERE record_id = ?", (record_id,)).fetchone()
+        return dict(row) if row else None
+
+
+#: Stored columns that repeat a field of the signed body; they must agree with it.
+STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
+
+
+def verify_row(row: Any, public_hex: str) -> bool:
+    """One stored row on its own: its body is exactly the signed bytes, its hash covers
+    them, the node key signed them, and the stored columns that repeat body fields (seq,
+    record_id, ts, kind, prev_hash) agree with the body, since the node reads those
+    columns (by kind, for one). ``row`` is a stored row (a mapping with ``body``,
+    ``hash`` and ``signature``).
+
+    The body must be byte for byte the canonical JSON that was signed, not merely
+    parse to it: a body with a repeated key, extra space or an added field parses to
+    the signed record in Python (last key wins) but reads differently in SQLite's
+    ``json_extract`` (first key wins), which the node's indexes use."""
+    try:
+        body = row["body"]
+        if not isinstance(body, str):
+            return False
+        record = json.loads(body)
+        if not isinstance(record, dict):
+            return False
+        data = canonical_bytes(record)
+        if body.encode("utf-8") != data:
+            return False
+        # Same value and same JSON type (True is not 1): compared as canonical JSON.
+        if any(canonical_bytes(record.get(f)) != canonical_bytes(row[f]) for f in STORED_FIELDS):
+            return False
+        digest, signature = row["hash"], row["signature"]
+    # RecursionError: json.loads on a deeply nested body (untrusted offline input).
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, UnicodeEncodeError, RecursionError):
+        return False
+    if not isinstance(digest, str) or not isinstance(signature, str):
+        return False
+    return sha256_tagged(data) == digest and verify(public_hex, data, signature)
+
+
+def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
+    """The first broken position of a whole ledger's stored rows in order, or None if
+    the chain is intact. Rows must be seq 1, 2, 3... with no gap; the answer is always
+    the seq a row should have had (an int), never a value read from the row, so a
+    malformed row (a null or repeated seq, a missing field) fails rather than passes.
+    Used by :meth:`Ledger.verify` and by offline checks of a ledger export."""
+    prev_hash = GENESIS_HASH
+    expected = 0
+    for row in rows:
+        expected += 1
+        try:
+            seq = row["seq"]
             record = json.loads(row["body"])
-            if record.get("prev_hash") != prev_hash:
-                return row["seq"]
-            unsigned = without(record, "signature")
-            if sha256_tagged(canonical_bytes(unsigned)) != row["hash"]:
-                return row["seq"]
-            if not verify(public_hex, canonical_bytes(unsigned), row["signature"]):
-                return row["seq"]
-            prev_hash = row["hash"]
-        return None
+            linked = isinstance(record, dict) and record.get("prev_hash") == prev_hash
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
+            return expected
+        if type(seq) is not int or seq != expected or not linked or not verify_row(row, public_hex):
+            return expected
+        prev_hash = row["hash"]
+    return None

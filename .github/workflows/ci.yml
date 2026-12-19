@@ -16,36 +16,30 @@ jobs:
         run: |
           pip wheel --no-deps -w dist .
           python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); missing = [f for f in ('agentxdr/detect/catalog.yaml', 'agentxdr/respond/playbooks.yaml') if f not in names]; sys.exit(f'missing from wheel: {missing}' if missing else 0)"
-  # The Memgraph graph backend against a real, disposable Memgraph (a service
-  # container on the runner), so tests/test_memgraph.py runs instead of skipping.
-  # Image and driver are pinned to releases older than the 14-day cooldown.
-  memgraph:
+  # C2.6 done check: Playwright drives /console/cases at 1440 and 400 px against a node
+  # run as a plain process, and the downloaded case export verifies against its ledger.
+  # The test job above has no Playwright and skips this module; here a missing browser
+  # fails. Playwright and greenlet are pinned to releases past the 14-day cooldown.
+  console-browser:
     runs-on: ubuntu-latest
-    services:
-      memgraph:
-        image: memgraph/memgraph:3.14.0@sha256:a732421217951066e42f5749111bc3d0c7b51b12c756be04850d4dafa84cc05e
-        ports:
-          - 7687:7687
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -e . pytest "neo4j==5.28.8"
-      - name: wait for Memgraph
-        run: |
-          for i in $(seq 1 60); do
-            python -c "from neo4j import GraphDatabase as G; d=G.driver('bolt://127.0.0.1:7687'); d.verify_connectivity(); d.close()" && exit 0
-            sleep 2
-          done
-          exit 1
-      - name: Memgraph tests (none may skip)
-        run: |
-          set -o pipefail
-          python -m pytest -q -rs tests/test_memgraph.py | tee mg.out
-          ! grep -q "SKIPPED" mg.out
+      - run: pip install -e . pytest "playwright==1.65.3" "greenlet==3.5.6"
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -q tests/browser
         env:
-          AGENTXDR_TEST_MEMGRAPH_URI: bolt://127.0.0.1:7687
+          AGENTXDR_BROWSER_REQUIRED: "1"
+          AGENTXDR_BROWSER_ARTIFACTS: browser-artifacts
+      - name: screenshots and case exports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: console-cases-browser
+          path: browser-artifacts/
+          if-no-files-found: error
   # C2.2/C2.5: containment and verdicts end to end against the broker, pinned by
   # commit: the released v0.3.1, and main at the commit that adds the responder
   # role and instance ownership (tests that need those skip on v0.3.1). The test

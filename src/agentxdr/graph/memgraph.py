@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from ..models import AgentEvent
-from .correlate import MAX_LINEAGE_NODES, walk
+from .correlate import MAX_DELEGATION_DEPTH
 
 
 class MemgraphGraph:
@@ -83,31 +83,12 @@ class MemgraphGraph:
         self._run("MERGE (a:AgentDRAgent {id: $id}) SET a.flagged = true", id=agent_id)
 
     def flagged_ancestors(self, agent_id: str) -> list[str]:
-        # The ancestors by the level walk, then which of them are flagged: bounded work,
-        # where a variable-length path match grows exponentially on a dense graph.
-        up = [a for a in self.ancestors(agent_id) if a != agent_id]
-        if not up:
-            return []
-        rows = self._run("MATCH (f:AgentDRAgent) WHERE f.id IN $ids AND f.flagged = true RETURN f.id AS id", ids=up)
+        rows = self._run(
+            f"MATCH (f:AgentDRAgent)-[:DELEGATED_TO *1..{MAX_DELEGATION_DEPTH}]->(a:AgentDRAgent {{id: $id}}) "
+            "WHERE f.flagged = true AND f.id <> $id RETURN DISTINCT f.id AS id",
+            id=agent_id,
+        )
         return sorted(r["id"] for r in rows)
-
-    # One query per hop for a whole level (never a variable-length path match, whose
-    # path count grows exponentially on a dense graph), then the same walk as in memory.
-    def _level(self, ids: list[str], up: bool) -> dict[str, list[str]]:
-        query = ("MATCH (o:AgentDRAgent)-[:DELEGATED_TO]->(n:AgentDRAgent) WHERE n.id IN $ids "
-                 "RETURN n.id AS node, o.id AS other LIMIT $cap") if up else (
-                 "MATCH (n:AgentDRAgent)-[:DELEGATED_TO]->(o:AgentDRAgent) WHERE n.id IN $ids "
-                 "RETURN n.id AS node, o.id AS other LIMIT $cap")
-        out: dict[str, list[str]] = {}
-        for r in self._run(query, ids=ids, cap=MAX_LINEAGE_NODES):
-            out.setdefault(r["node"], []).append(r["other"])
-        return out
-
-    def ancestors(self, agent_id: str) -> dict[str, int]:
-        return walk(lambda level: self._level(level, up=True), agent_id)
-
-    def descendants(self, agent_id: str) -> dict[str, int]:
-        return walk(lambda level: self._level(level, up=False), agent_id)
 
     def session(self, trace_id: str) -> list[AgentEvent]:
         # Full events live in the ledger; the graph keeps structure only.

@@ -12,7 +12,7 @@
 <body>
   <section class="signin" id="signin" hidden>
     <h1>AgentXDR console</h1>
-    <p>Sign in with an auditor (read), analyst (read and triage) or operator (read, triage and release) token. It is kept in this page's memory only: reloading the page signs you out.</p>
+    <p>Sign in with an auditor (read), analyst (read, triage and cases) or operator (read, triage, cases and release) token. It is kept in this page's memory only: reloading the page signs you out.</p>
     <form id="auth">
       <label for="token">Token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" required />
@@ -35,6 +35,7 @@
 
     <nav class="tabs" role="tablist">
       <button type="button" role="tab" id="tab-alerts" aria-controls="view-alerts" aria-selected="true">Alerts</button>
+      <button type="button" role="tab" id="tab-cases" aria-controls="view-cases" aria-selected="false">Cases</button>
       <button type="button" role="tab" id="tab-sessions" aria-controls="view-sessions" aria-selected="false">Sessions</button>
       <button type="button" role="tab" id="tab-holds" aria-controls="view-holds" aria-selected="false">Holds</button>
       <button type="button" role="tab" id="tab-responses" aria-controls="view-responses" aria-selected="false">Responses</button>
@@ -53,6 +54,32 @@
             <thead><tr><th id="alert-select-head" hidden><span class="sr">Select</span></th><th>Time</th><th>Severity</th><th>Signals</th><th>Agent</th><th>Session</th><th>Mode</th><th>Triage</th><th id="alert-triage-head" hidden><span class="sr">Action</span></th></tr></thead>
             <tbody id="alert-rows"></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-cases" role="tabpanel" aria-labelledby="tab-cases" hidden>
+      <div class="sessions">
+        <div class="panel">
+          <div class="toolbar" id="case-filter"></div>
+          <div class="toolbar" id="case-new-bar" hidden><button type="button" class="primary" id="case-new">New case</button></div>
+          <div class="slist" id="case-list"></div>
+        </div>
+        <div class="panel" id="case-panel">
+          <div class="toolbar" id="case-head"><span class="label">Case</span></div>
+          <div class="toolbar" id="case-actions" hidden>
+            <button type="button" id="case-note">Add note</button>
+            <button type="button" id="case-status">Close case</button>
+            <button type="button" id="case-export">Export</button>
+            <span class="muted small" id="case-msg" role="status"></span>
+          </div>
+          <div class="case-body">
+            <dl class="case-facts" id="case-facts"></dl>
+            <h3 class="sub-head">Notes</h3>
+            <ol class="notes" id="case-notes"></ol>
+            <h3 class="sub-head" id="case-timeline-head">Timeline</h3>
+            <ol class="timeline" id="case-timeline"></ol>
+          </div>
         </div>
       </div>
     </section>
@@ -145,11 +172,40 @@
       <select id="triage-status"></select>
       <label for="triage-note">Note (optional, up to 1000 characters)</label>
       <textarea id="triage-note" rows="3" maxlength="1000"></textarea>
-      <p class="muted small">Escalated is a status only for now: cases arrive in a later phase.</p>
+      <p class="muted small">Opening a case from alerts marks them escalated, with the case named in the note.</p>
       <p class="err" id="triage-err" role="alert"></p>
       <div class="actions">
         <button type="button" id="triage-cancel">Cancel</button>
         <button type="submit" class="primary" id="triage-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="case-dialog" aria-labelledby="case-title">
+    <form id="case-form">
+      <h2 id="case-title">Open a case</h2>
+      <p class="muted small" id="case-target"></p>
+      <label for="case-title-input">Title (up to 200 characters)</label>
+      <input id="case-title-input" type="text" maxlength="200" required autocomplete="off" />
+      <label for="case-open-note">First note (optional, up to 4000 characters)</label>
+      <textarea id="case-open-note" rows="3" maxlength="4000"></textarea>
+      <p class="err" id="case-err" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="case-cancel">Cancel</button>
+        <button type="submit" class="primary" id="case-save">Open case</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="case-note-dialog" aria-labelledby="case-note-title">
+    <form id="case-note-form">
+      <h2 id="case-note-title">Add a note</h2>
+      <label for="case-note-text" id="case-note-label">Note (up to 4000 characters, signed on the ledger)</label>
+      <textarea id="case-note-text" rows="4" maxlength="4000"></textarea>
+      <p class="err" id="case-note-err" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="case-note-cancel">Cancel</button>
+        <button type="submit" class="primary" id="case-note-save">Save</button>
       </div>
     </form>
   </dialog>

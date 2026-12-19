@@ -212,7 +212,7 @@ class Engine:
             return []
         out: list[Detection] = []
         found = self.delegation.delegator_grant(trace, parent) if self._rule("delegation_scope_escalation") else None
-        if found is not None:
+        if found is not None and found[1] is not None:  # None: a grant too wide to judge against
             granted_by, pscope = found
             via = {"delegator": parent, **({"granted_by": granted_by} if granted_by != parent else {})}
             if raw.tool and raw.tool not in pscope:

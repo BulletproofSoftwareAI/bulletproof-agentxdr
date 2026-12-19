@@ -23,7 +23,9 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   - A loop of any length is a cycle.
   - A delegate is compared with the nearest delegator above it that holds a grant or
     principal.
-  - State is capped per session and per node, with counters for what was not kept.
+  - State is capped per session and per node (every session, agent, edge, delegate,
+    alert and grant tool counts), with counters for what was not kept. A grant too
+    wide to track judges nothing rather than flagging tools the delegator held.
 - **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
 

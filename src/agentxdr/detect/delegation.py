@@ -30,7 +30,14 @@ Per session:
 
 Bounds: a session stops taking new agents, edges or delegates at its limits (counted
 as ``delegation_session_full``), and when the node-wide budget is exceeded the least
-recently active sessions are dropped whole (counted as ``delegation_evictions``).
+recently active sessions are dropped whole (counted as ``delegation_evictions``). The
+budget counts every session, agent, edge, tracked delegate, remembered alert and grant
+tool, so no kind of state (not even an empty session) grows outside it.
+
+A grant wider than ``MAX_GRANT_TOOLS`` tools (or one that would take the session past
+``MAX_SESSION_GRANT_TOOLS``) is kept as "wide": too wide to track, so a delegate is not
+judged against it (neither flagged for a tool it may well hold, nor for a wider grant).
+That is counted as ``delegation_grant_too_wide``.
 """
 
 from __future__ import annotations
@@ -43,11 +50,13 @@ from typing import Any, Optional
 #: Per-session limits.
 MAX_SESSION_AGENTS = 1024
 MAX_SESSION_EDGES = 4096
-MAX_GRANT_TOOLS = 256
+MAX_GRANT_TOOLS = 1024  # per agent
+MAX_SESSION_GRANT_TOOLS = 16_384
 MAX_DELEGATES_TRACKED = 256  # per delegator; also the largest fan_out_threshold accepted
 #: Fan-out alerts remembered per delegator (their times and levels).
 MAX_ALERTS_REMEMBERED = 64
-#: Node-wide budget, in units (one per agent, edge or tracked delegate).
+#: Node-wide budget, in units (one per session, agent, edge, tracked delegate,
+#: remembered alert and grant tool).
 MAX_UNITS = 500_000
 #: Chain lengths saturate here (one more than the largest max_depth the catalog accepts).
 DEPTH_CAP = 10
@@ -55,7 +64,8 @@ DEPTH_CAP = 10
 
 @dataclass
 class _Session:
-    grants: dict[str, frozenset[str]] = field(default_factory=dict)
+    grants: dict[str, Optional[frozenset[str]]] = field(default_factory=dict)  # None: too wide to track
+    grant_tools: int = 0
     principals: dict[str, str] = field(default_factory=dict)
     parents: dict[str, set[str]] = field(default_factory=dict)  # the DAG, both ways
     children: dict[str, set[str]] = field(default_factory=dict)
@@ -90,6 +100,9 @@ class DelegationTracker:
         s = self._sessions.get(trace)
         if s is None:
             s = self._sessions[trace] = _Session()
+            self._sessions.move_to_end(trace)
+            self._grow(s, 1)  # a session costs a unit even while it holds nothing
+            return s
         self._sessions.move_to_end(trace)
         return s
 
@@ -129,19 +142,31 @@ class DelegationTracker:
             return
         added = 0
         if grant is not None:
-            old = s.grants.get(agent)
-            union = grant if old is None else old | grant
-            if len(union) > MAX_GRANT_TOOLS:
-                self._count("delegation_session_full")
-            elif union != old:
-                added += 0 if old is not None else 1
-                s.grants[agent] = union
+            added += self._hold(s, agent, grant)
         if principal is not None:
             if agent not in s.principals:
                 added += 1
             s.principals[agent] = principal
         if added:
             self._grow(s, added)
+
+    def _hold(self, s: _Session, agent: str, grant: frozenset[str]) -> int:
+        """Add ``grant`` to what ``agent`` held; returns the units it added."""
+        if agent in s.grants and s.grants[agent] is None:
+            return 0  # already too wide to track
+        old = s.grants.get(agent)
+        union = grant if old is None else old | grant
+        if union == old:
+            return 0
+        before = len(old) if old is not None else 0
+        if len(union) > MAX_GRANT_TOOLS or s.grant_tools - before + len(union) > MAX_SESSION_GRANT_TOOLS:
+            self._count("delegation_grant_too_wide")
+            s.grants[agent] = None
+            s.grant_tools -= before
+            return (1 if old is None else 0) - before  # one unit for the agent, its tools freed
+        s.grants[agent] = union
+        s.grant_tools += len(union) - before
+        return (1 if old is None else 0) + len(union) - before
 
     def _nearest(self, s: _Session, start: str, known: dict[str, Any]) -> Optional[tuple[str, Any]]:
         """The nearest agent at or above ``start`` in the session's DAG that ``known``
@@ -161,7 +186,9 @@ class DelegationTracker:
             frontier = nxt
         return None
 
-    def delegator_grant(self, trace: str, parent: str) -> Optional[tuple[str, frozenset[str]]]:
+    def delegator_grant(self, trace: str, parent: str) -> Optional[tuple[str, Optional[frozenset[str]]]]:
+        """The nearest grant at or above ``parent``: (agent, tools), with tools None when
+        that grant is too wide to track (judge nothing against it)."""
         s = self._sessions.get(trace)
         return self._nearest(s, parent, s.grants) if s else None
 
@@ -259,6 +286,8 @@ class DelegationTracker:
             return None
         while level * 2 <= best:
             level *= 2
+        if len(fired) < MAX_ALERTS_REMEMBERED:
+            self._grow(s, 1)  # a full deque drops its oldest as it takes this one
         fired.append((at, level))
         return best
 

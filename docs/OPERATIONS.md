@@ -134,9 +134,14 @@ timestamps.
 - **Per session:** at most 1,024 agents, 4,096 edges and 256 tracked delegates per
   delegator. At a limit, new ones are not tracked (`delegation_session_full` in
   `/v1/stats`).
-- **Per node:** a budget of 500,000 entries. Past it, the least recently active
-  sessions are dropped whole (`delegation_evictions`), so a flood of new sessions can
-  push out an old session's state.
+- **Grants:** at most 1,024 tools per agent and 16,384 per session. A grant past
+  either is kept as too wide to track, and its delegates are not judged against it
+  (`delegation_grant_too_wide`): a truncated grant would flag tools the delegator
+  did hold.
+- **Per node:** a budget of 500,000 entries, counting every session (even an empty
+  one), agent, edge, tracked delegate, remembered alert and grant tool. Past it, the
+  least recently active sessions are dropped whole (`delegation_evictions`), so a
+  flood of new sessions can push out an old session's state.
 
 **Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`, and a caller
 can avoid the matching rule by:

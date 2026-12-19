@@ -563,3 +563,114 @@ def test_a_loop_does_not_make_the_agents_on_it_look_deep(engine, clock):
     assert hits(run(engine, ev(clock, agent="a", delegated_by="b")), "delegation_cycle")
     for parent, child in (("p", "a"), ("a", "z")):  # p -> a -> b and p -> a -> z: 2 hops
         assert not hits(run(engine, ev(clock, agent=child, delegated_by=parent)), "delegation_depth")
+
+
+# -- independent review, round 3: regressions ------------------------------------------
+
+def _tools(n, prefix="t"):
+    return frozenset(f"{prefix}{i}" for i in range(n))
+
+
+def test_sessions_that_hold_nothing_still_count_toward_the_budget():
+    # Reviewer's reproduction: a grant too wide to keep stored nothing, so its session
+    # cost no units and was never evicted.
+    from agentxdr.detect.delegation import DelegationTracker, MAX_GRANT_TOOLS
+
+    t = DelegationTracker(max_units=100)
+    for i in range(1000):
+        t.observe(f"trc_{i}", "planner", _tools(MAX_GRANT_TOOLS + 1), None)
+    assert t.sessions() <= 100 and t.units() <= 100
+    assert t.counters["delegation_evictions"] > 0 and t.counters["delegation_grant_too_wide"] == 1000
+
+
+def test_grant_tools_count_toward_the_budget():
+    # Reviewer's reproduction: one unit per agent however many tools its grant held.
+    from agentxdr.detect.delegation import DelegationTracker
+
+    t = DelegationTracker(max_units=2000)
+    for i in range(100):
+        t.observe(f"trc_{i}", "planner", _tools(256), None)
+    assert t.units() <= 2000 and t.sessions() <= 2000 // 256
+    held = sum(len(g) for s in t._sessions.values() for g in s.grants.values() if g)
+    assert held <= 2000
+
+
+def test_a_grant_past_the_per_agent_cap_judges_nothing(engine, clock):
+    from agentxdr.detect.delegation import MAX_GRANT_TOOLS
+
+    wide = " ".join(sorted(_tools(MAX_GRANT_TOOLS)))
+    run(engine, ev(clock, agent="planner", scope=wide))
+    run(engine, ev(clock, agent="planner", token="tok_2", scope="summarize"))  # now past the cap
+    # The planner did hold summarize: no false finding from a truncated grant...
+    r = run(engine, ev(clock, agent="worker", delegated_by="planner", tool="summarize", token=None))
+    assert not hits(r, "delegation_scope_escalation")
+    r = run(engine, ev(clock, agent="worker2", delegated_by="planner", tool="t5", token="tok_w", scope="anything"))
+    assert not hits(r, "delegation_scope_escalation")
+    assert engine.counters["delegation_grant_too_wide"] == 1
+    assert engine.delegation.delegator_grant("trc_1", "planner") == ("planner", None)
+
+
+def test_a_grant_of_a_few_hundred_tools_is_still_judged(engine, clock):
+    # Reviewer's reproduction: a planner holding 257 tools silenced the rule.
+    run(engine, ev(clock, agent="planner", scope=" ".join(sorted(_tools(257)))))
+    r = run(engine, ev(clock, agent="worker", delegated_by="planner", tool="summarize", token=None))
+    assert len(hits(r, "delegation_scope_escalation")) == 1
+    r = run(engine, ev(clock, agent="worker", delegated_by="planner", tool="t256", token=None))
+    assert not hits(r, "delegation_scope_escalation")  # control: a tool it held
+
+
+def test_a_session_stops_tracking_grants_past_its_grant_budget(monkeypatch, engine, clock):
+    from agentxdr.detect import delegation
+
+    monkeypatch.setattr(delegation, "MAX_SESSION_GRANT_TOOLS", 10)
+    run(engine, ev(clock, agent="a", scope="t1 t2 t3 t4 t5 t6"))
+    run(engine, ev(clock, agent="b", scope="u1 u2 u3 u4 u5 u6"))  # 12 > 10: b is too wide to track
+    sess = engine.delegation._sessions["trc_1"]
+    assert sess.grants["a"] == _tools(7, "t") - {"t0"} and sess.grants["b"] is None and sess.grant_tools == 6
+    assert hits(run(engine, ev(clock, agent="x", delegated_by="a", tool="pay", token=None)),
+                "delegation_scope_escalation")
+    assert not hits(run(engine, ev(clock, agent="y", delegated_by="b", tool="pay", token=None)),
+                    "delegation_scope_escalation")
+
+
+def test_a_grant_going_wide_frees_its_tools_from_the_budget():
+    from agentxdr.detect.delegation import DelegationTracker, MAX_GRANT_TOOLS
+
+    t = DelegationTracker()
+    t.observe("trc", "a", _tools(MAX_GRANT_TOOLS), None)
+    assert t.units() == 1 + 1 + MAX_GRANT_TOOLS  # the session, the agent, its tools
+    t.observe("trc", "a", frozenset({"one_more"}), None)
+    assert t.units() == 2 and t._sessions["trc"].grant_tools == 0
+    t.observe("trc", "a", frozenset({"and_another"}), None)
+    assert t.units() == 2
+
+
+def test_remembered_fan_out_alerts_count_toward_the_budget():
+    from agentxdr.detect.delegation import DelegationTracker
+
+    t = DelegationTracker()
+    for i in range(9):
+        assert t.fan_out("trc", "hub", f"w{i}", 0.0, 10, 60.0) is None
+    before = t.units()
+    assert t.fan_out("trc", "hub", "w9", 0.0, 10, 60.0) == 10
+    assert t.units() == before + 2  # the delegate and the alert remembered
+
+
+def test_the_delegation_rules_read_nothing_from_the_graph_store(clock):
+    # Round 2's version of this test never reached the stub (a read-only step skips the
+    # cascade rule). Every graph read now raises, and the delegation rules run alone.
+    class Down(InMemoryGraph):
+        def __getattribute__(self, name):
+            if not name.startswith("_") and name not in ("add_event",):
+                raise RuntimeError(f"graph down: {name}")
+            return super().__getattribute__(name)
+
+    e = Engine(graph=Down())
+    for step in (ev(clock, agent="b", delegated_by="a", scope="search"),
+                 ev(clock, agent="a", delegated_by="b", tool="pay")):
+        e.graph.add_event(step)
+        out = e._delegation(step)
+        e.delegation.observe(step.trace_id, step.identity.agent_id, e._grant(step), e._principal(step))
+    assert {d.signal for d in out} == {"delegation_cycle", "delegation_scope_escalation"}
+    with pytest.raises(RuntimeError, match="graph down"):  # control: the stub does raise
+        e.graph.flagged_ancestors("a")

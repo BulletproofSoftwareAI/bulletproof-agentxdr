@@ -52,8 +52,9 @@ def test_steps_taint_and_cascade(g):
     assert g.flagged_ancestors(c) == [a]
 
 
-def test_chain_depth_and_cycle_match_the_in_memory_graph(g):
-    # C3.1: the delegation rules read chain() from whichever backend is configured.
+def test_lineage_matches_the_in_memory_graph(g):
+    # C3.1: the delegation rules read ancestors()/descendants() from whichever backend
+    # is configured; both walk one level per query and must agree.
     from agentxdr.graph import InMemoryGraph
 
     run = uuid.uuid4().hex[:8]
@@ -63,10 +64,28 @@ def test_chain_depth_and_cycle_match_the_in_memory_graph(g):
         for graph in (g, mem):
             graph.add_event(ev(child, parent))
     for name in names:
-        assert g.chain(name) == mem.chain(name), name
-    assert g.chain(names[-1]) == (6, False)
+        assert g.ancestors(name) == mem.ancestors(name), name
+        assert g.descendants(name) == mem.descendants(name), name
+    assert max(g.ancestors(names[-1]).values()) == 6
     loop = [f"l{i}-{run}" for i in range(3)]
     for parent, child in zip(loop, loop[1:] + loop[:1]):
         for graph in (g, mem):
             graph.add_event(ev(child, parent))
-    assert g.chain(loop[0]) == mem.chain(loop[0]) == (2, True)
+    assert g.ancestors(loop[0]) == mem.ancestors(loop[0]) == {loop[2]: 1, loop[1]: 2, loop[0]: 3}
+
+
+def test_a_dense_delegation_graph_stays_cheap(g):
+    # A complete directed graph on 7 agents has tens of millions of paths of length <= 10;
+    # the level walk answers in a few queries.
+    import time
+
+    run = uuid.uuid4().hex[:8]
+    agents = [f"k{i}-{run}" for i in range(7)]
+    for a in agents:
+        for b in agents:
+            if a != b:
+                g.add_event(ev(b, a))
+    t0 = time.monotonic()
+    up = g.ancestors(agents[0])
+    assert set(up) == set(agents) and time.monotonic() - t0 < 10
+    assert g.flagged_ancestors(agents[0]) == []

@@ -17,8 +17,15 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   and a control (`tests/test_delegation.py`).
 - **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
-- **`GraphStore.chain(agent)`** returns the hops above an agent and whether it is its own
-  ancestor, for both the in-memory graph and Memgraph.
+- **`GraphStore.ancestors(agent)` / `descendants(agent)`** walk the delegation graph one
+  level per query (at most 10 hops and 10,000 agents) on both backends. Memgraph's
+  `flagged_ancestors` now uses the same walk instead of a variable-length path match,
+  whose path count grows exponentially on a dense graph.
+- **Bounded graph and rate state.** The in-memory graph's delegation edges and flagged
+  agents, and the engine's per-agent call times, are now bounded (least recently seen
+  dropped); they grew without limit before.
+- **A graph error never stops ingest.** The cycle and depth rules count it
+  (`graph_errors`) and check the edge again on its next step.
 
 ### Security (admin consoles plan, Phase 0)
 

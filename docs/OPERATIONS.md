@@ -80,18 +80,38 @@ edge. Six rules read those edges (catalog version 2); all are alert-only
 
 | Detection | Tier | Fires when |
 | --- | --- | --- |
-| `delegation_scope_escalation` | 2 | the delegate calls a tool outside its delegator's last granted scope, or holds a grant wider than it |
-| `delegation_principal_switch` | 2 | the delegate acts for a different human principal than its delegator (names neither) |
+| `delegation_scope_escalation` | 2 | in one session, the delegate calls a tool outside its delegator's last granted scope, or holds a grant wider than it |
+| `delegation_principal_switch` | 2 | in one session, the delegate acts for a different human principal than its delegator (names neither) |
 | `unverified_delegator` | 1 | the delegator is one the broker could not verify (`unverified:` prefix) |
-| `delegation_cycle` | 2 | a new edge makes an agent its own ancestor (once per edge) |
-| `delegation_depth` | 2 | a new edge leaves more than `max_depth` (default 4, at most 9) hops above an agent |
-| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10) distinct agents within `window_seconds` (60) |
+| `delegation_cycle` | 2 | a new edge whose delegate already (transitively) delegates to its delegator: the edge that closes a loop, once |
+| `delegation_depth` | 2 | a new edge makes a chain through it longer than `max_depth` (default 4, 1 to 9) hops, whichever end arrived first |
+| `delegation_fan_out` | 2 | one agent delegates to `fan_out_threshold` (10, 2 to 256) distinct agents within `window_seconds` (60); at most once per window per delegator |
 
-A delegator's scope is learned from its own earlier steps on this node that carry
-a token (never from the broker feed, whose `scope` is one decision's verb); a
-delegator not yet seen does not fire scope or principal rules. Scope, principal,
-edge and fan-out state is per node and bounded (least recently seen dropped); with
-Memgraph, cycle and depth read the shared graph, so they span nodes.
+**What is compared with what.**
+- **Per session.** A delegator's grant and principal are learned from its own earlier
+  steps in the same session (trace). One agent serving two people or two tasks at once
+  is compared per session, never across sessions.
+- **Grants.** A grant comes only from a step that carries a token. It never comes from
+  the broker feed, whose `scope` is one decision's verb. A blank scope is no grant.
+- **Unseen delegators.** A delegator not yet seen in the session fires neither the
+  scope nor the principal rule.
+
+**Cycle and depth.** These walk the delegation graph one level per query, up to 10
+hops and at most 10,000 agents per walk. With Memgraph they read the shared graph,
+so they span nodes.
+- **Graph errors:** an error is counted (`graph_errors` in `/v1/stats`) and never
+  stops ingest. The edge is checked again on its next step.
+
+**Fan-out windows** use each step's own timestamp. Delegates stamped more than a
+window away from the current step, in either direction, are dropped.
+
+**Bounds.** Scope, principal, edge, fan-out and graph state is per node and bounded:
+the least recently seen entries are dropped first.
+
+**Limits.** Every edge is the delegate's own claim on `/v1/ingest/*`. A caller that
+leaves `delegated_by`, `scope` or `principal` out, stamps steps further apart than
+the window, or adds a shortcut edge to shorten a chain avoids the matching rule. The
+same holds for a cycle longer than 10 agents. That is why all six rules only alert.
 
 The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and
@@ -406,7 +426,7 @@ responder`, the class stays frozen (and stays in `contained`), and health check
 release again. An `operator` contain token works for both freeze and release only
 on brokers 0.4.0 and older.
 
-Defaults in version 1: `exfiltration` alerts and contains; every other
+Defaults in version 2: `exfiltration` alerts and contains; every other
 detection alerts only. `multi_agent_cascade` (PRD: "contain identity") stays
 alert-only until the delegation graph keeps verified edges apart from asserted
 ones; `runaway_loop` and `goal_drift` (PRD: "freeze session") until a loop

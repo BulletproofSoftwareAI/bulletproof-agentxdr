@@ -43,7 +43,7 @@ UNVERIFIED_PREFIX = "unverified:"
 MAX_AGENTS = 100_000
 MAX_EDGES = 200_000
 MAX_DELEGATORS = 10_000
-MAX_DELEGATES_TRACKED = 1_000
+MAX_DELEGATES_TRACKED = 256  # also the largest fan_out_threshold the catalog accepts
 #: The broker feed's emitter. Its steps carry one decision's verb as ``scope``, not the
 #: agent's grant, so they never set or widen a delegator's known scope.
 BROKER_EMITTER = "authz-broker"
@@ -116,12 +116,14 @@ class Engine:
         self.graph: GraphStore = graph or InMemoryGraph()
         self.judge = judge
         self.objectives = objectives or Objectives()
-        self._calls: dict[str, deque[float]] = defaultdict(deque)
+        self._calls: OrderedDict[str, deque[float]] = OrderedDict()  # bounded: MAX_AGENTS keys
         # Delegation state, per node and bounded: each agent's last granted scope and
-        # principal, the delegation edges seen, and each delegator's recent delegates.
-        self._agents: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # principal within a session, the delegation edges seen, each delegator's recent
+        # delegates, and when its fan-out last fired.
+        self._agents: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._edges: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._delegates: OrderedDict[str, OrderedDict[str, float]] = OrderedDict()
+        self._fan_out_fired: OrderedDict[str, float] = OrderedDict()
         self.counters: dict[str, int] = defaultdict(int)
         self.judge_ok: Optional[bool] = None  # outcome of the last judge call (None: not called yet)
 
@@ -145,7 +147,8 @@ class Engine:
             out.append(self._det("scope_violation", "tool outside the token's granted scope",
                                  context={"tool": raw.tool}))
         parent = raw.identity.delegated_by
-        if parent and parent != raw.identity.agent_id and parent.startswith(UNVERIFIED_PREFIX):
+        if (parent and parent != raw.identity.agent_id and parent.startswith(UNVERIFIED_PREFIX)
+                and self._rule("unverified_delegator")):
             out.append(self._det("unverified_delegator", "step delegated by an identity the broker did not verify",
                                  context={"delegator": parent}))
         if raw.sink_trust == SinkTrust.untrusted and raw.data_sensitivity in (Sensitivity.sensitive, Sensitivity.secret):
@@ -168,7 +171,10 @@ class Engine:
         key = raw.fingerprint or raw.identity.agent_id
         window = int(params.get("rate_window_seconds", 60))
         now = _epoch(raw.ts)
-        calls = self._calls[key]
+        calls = self._calls.get(key)
+        if calls is None:
+            calls = deque()
+        self._lru_put(self._calls, key, calls, MAX_AGENTS)
         calls.append(now)
         while calls and now - calls[0] > window:
             calls.popleft()
@@ -199,16 +205,32 @@ class Engine:
         while len(store) > cap:
             store.popitem(last=False)
 
+    @staticmethod
+    def _grant(raw: AgentEvent) -> Optional[frozenset[str]]:
+        """The step's granted scope: only from a step with a token, not from the broker
+        feed (whose scope is one decision's verb), and never empty."""
+        if not raw.identity.token_id or raw.emitter == BROKER_EMITTER:
+            return None
+        tools = frozenset((raw.identity.scope or "").split())
+        return tools or None
+
     def _remember_agent(self, raw: AgentEvent) -> None:
-        """Keep the agent's latest granted scope (only from a step with a token, and not from
-        the broker feed, whose scope is one decision's verb) and principal."""
-        info = dict(self._agents.get(raw.identity.agent_id) or {})
-        if raw.identity.token_id and raw.identity.scope and raw.emitter != BROKER_EMITTER:
-            info["scope"] = frozenset(raw.identity.scope.split())
+        """Keep the agent's latest grant and principal in this session. Keyed by session:
+        one agent serving two people or two tasks at once has a grant and a principal per
+        session, and a delegate is compared with its delegator in the same session."""
+        key = (raw.trace_id, raw.identity.agent_id)
+        info = dict(self._agents.get(key) or {})
+        grant = self._grant(raw)
+        if grant is not None:
+            info["scope"] = grant
         if raw.identity.principal:
             info["principal"] = raw.identity.principal
         if info:
-            self._lru_put(self._agents, raw.identity.agent_id, info, MAX_AGENTS)
+            self._lru_put(self._agents, key, info, MAX_AGENTS)
+
+    def _rule(self, signal: str) -> bool:
+        # A catalog without a row (an older or trimmed catalog) runs without its rule.
+        return signal in self.catalog.entries
 
     def _delegation(self, raw: AgentEvent) -> list[Detection]:
         """Rules over the delegation edge a step asserts (its ``delegated_by``)."""
@@ -216,57 +238,86 @@ class Engine:
         if not parent or parent == agent:
             return []
         out: list[Detection] = []
-        delegator = self._agents.get(parent) or {}
+        delegator = self._agents.get((raw.trace_id, parent)) or {}
         pscope = delegator.get("scope")
-        if pscope is not None:
+        if pscope is not None and self._rule("delegation_scope_escalation"):
             if raw.tool and raw.tool not in pscope:
                 out.append(self._det("delegation_scope_escalation",
                                      "delegate called a tool outside its delegator's scope",
                                      context={"tool": raw.tool, "delegator": parent}))
-            own = (set(raw.identity.scope.split())
-                   if raw.identity.token_id and raw.identity.scope and raw.emitter != BROKER_EMITTER else set())
-            widened = sorted(own - pscope)
+            widened = sorted((self._grant(raw) or frozenset()) - pscope)
             if widened:
                 out.append(self._det("delegation_scope_escalation",
                                      "delegate holds a grant wider than its delegator's",
                                      context={"widened": widened[:20], "delegator": parent}))
         pprincipal = delegator.get("principal")
-        if pprincipal and raw.identity.principal and raw.identity.principal != pprincipal:
+        if (pprincipal and raw.identity.principal and raw.identity.principal != pprincipal
+                and self._rule("delegation_principal_switch")):
             # Principals are people: the record names the delegator agent, never them.
             out.append(self._det("delegation_principal_switch",
                                  "delegated step acts for a different principal than its delegator",
                                  context={"delegator": parent}))
+        out += self._new_edge(parent, agent)
+        out += self._fan_out(parent, agent, _epoch(raw.ts))
+        return out
+
+    def _new_edge(self, parent: str, agent: str) -> list[Detection]:
+        """Cycle and depth, once per new edge (add_event has already put it in the graph).
+        A graph error never breaks ingest: it is counted, and the edge is looked at again
+        on its next step."""
         edge = (parent, agent)
-        new_edge = edge not in self._edges
+        if edge in self._edges or not (self._rule("delegation_cycle") or self._rule("delegation_depth")):
+            return []
+        try:
+            above = self.graph.ancestors(parent)   # who delegated to the delegator, transitively
+            below = self.graph.descendants(agent)  # who the delegate delegated to, transitively
+        except Exception:  # noqa: BLE001 - fail open: detection must not stop ingest
+            self.counters["graph_errors"] += 1
+            return []
         self._lru_put(self._edges, edge, None, MAX_EDGES)
-        if new_edge:
-            # add_event has already put this edge in the graph.
-            depth, cyclic = self.graph.chain(agent)
-            if cyclic:
-                out.append(self._det("delegation_cycle", "delegation edge closes a cycle",
-                                     context={"delegator": parent}))
-            max_depth = int(self.catalog["delegation_depth"].params.get("max_depth", 4))
-            if depth > max_depth:
-                out.append(self._det("delegation_depth", "delegation chain deeper than the limit",
-                                     context={"depth": depth, "max_depth": max_depth}))
+        if agent in above:
+            # The delegate already (transitively) delegates to its delegator: this edge
+            # closes the loop. Edges into an agent that is merely on some loop do not.
+            if self._rule("delegation_cycle"):
+                return [self._det("delegation_cycle", "delegation edge closes a cycle",
+                                  context={"delegator": parent})]
+            return []
+        if not self._rule("delegation_depth"):
+            return []
+        # The longest chain through this edge, whichever end of it arrived first
+        # (a child's span often arrives before its parent's).
+        depth = max(above.values(), default=0) + 1 + max(below.values(), default=0)
+        max_depth = int(self.catalog["delegation_depth"].params.get("max_depth", 4))
+        if depth > max_depth:
+            return [self._det("delegation_depth", "delegation chain deeper than the limit",
+                              context={"depth": depth, "max_depth": max_depth})]
+        return []
+
+    def _fan_out(self, parent: str, agent: str, now: float) -> list[Detection]:
+        """Distinct delegates of one delegator within the window; fires at most once per
+        window per delegator. Entries more than a window away from this step's time in
+        either direction are dropped, so a step stamped far in the future cannot pin them."""
+        if not self._rule("delegation_fan_out"):
+            return []
         params = self.catalog["delegation_fan_out"].params
         window = float(params.get("window_seconds", 60))
         threshold = int(params.get("fan_out_threshold", 10))
-        now = _epoch(raw.ts)
         delegates = self._delegates.get(parent)
         if delegates is None:
             delegates = OrderedDict()
         for child, seen in list(delegates.items()):
-            if now - seen > window:
+            if abs(now - seen) > window:
                 del delegates[child]
         was_new = agent not in delegates
         self._lru_put(delegates, agent, now, MAX_DELEGATES_TRACKED)
         self._lru_put(self._delegates, parent, delegates, MAX_DELEGATORS)
-        if was_new and len(delegates) == threshold:
-            out.append(self._det("delegation_fan_out", "one agent delegated to many agents in a short window",
-                                 context={"delegator": parent, "delegates": len(delegates),
-                                          "window_seconds": int(window)}))
-        return out
+        last = self._fan_out_fired.get(parent)
+        if was_new and len(delegates) >= threshold and (last is None or abs(now - last) > window):
+            self._lru_put(self._fan_out_fired, parent, now, MAX_DELEGATORS)
+            return [self._det("delegation_fan_out", "one agent delegated to many agents in a short window",
+                              context={"delegator": parent, "delegates": len(delegates),
+                                       "window_seconds": int(window)})]
+        return []
 
     def tier3(self, raw: AgentEvent, text: str, prior: list[Detection]) -> Evaluation:
         risky = raw.consequence in CONSEQUENTIAL or any(d.severity in ("high", "medium") for d in prior)

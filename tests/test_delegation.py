@@ -7,7 +7,7 @@ import pytest
 
 from agentxdr.detect import Catalog, CatalogError, Engine
 from agentxdr.graph import InMemoryGraph
-from agentxdr.graph.correlate import chain_depth_and_cycle
+from agentxdr.graph.correlate import walk
 from agentxdr.models import AgentEvent, Identity, SpanKind
 from agentxdr.privacy import ContentHasher
 from agentxdr.respond.playbooks import Playbooks
@@ -174,11 +174,17 @@ def test_depth_control_at_the_limit(engine, clock):
         assert not hits(run(engine, ev(clock, agent=child, delegated_by=parent)), "delegation_depth")
 
 
-def test_depth_counts_the_shortest_attribution_once_per_agent():
+def level_of(graph):
+    return lambda level: {a: graph.get(a, ()) for a in level}
+
+
+def test_the_walk_counts_the_fewest_hops_once_per_agent():
     parents = {"x": ["p", "q"], "p": ["r"], "q": ["r"], "r": []}
-    assert chain_depth_and_cycle(lambda a: parents.get(a, ()), "x") == (2, False)
+    assert walk(level_of(parents), "x") == {"p": 1, "q": 1, "r": 2}
     loop = {"x": ["y"], "y": ["x"]}
-    assert chain_depth_and_cycle(lambda a: loop.get(a, ()), "x") == (1, True)
+    assert walk(level_of(loop), "x") == {"y": 1, "x": 2}  # the start appears only via a cycle
+    long = {f"n{i}": [f"n{i + 1}"] for i in range(30)}
+    assert max(walk(level_of(long), "n0").values()) == 10  # bounded by MAX_DELEGATION_DEPTH
 
 
 def test_catalog_rejects_a_max_depth_the_graph_cannot_see(tmp_path):
@@ -298,3 +304,138 @@ def test_delegation_findings_reach_the_ledger_as_alerts_and_alert_only_responses
     mine = [r for r in responses if r["playbook"] == "alert-delegation-abuse"]
     assert mine and all(step["action"] == "alert" for r in mine for step in r["steps"])
     assert client.get("/v1/ledger/verify", headers=rd).json()["intact"] is True
+
+
+
+# -- independent review, round 1: regressions ------------------------------------------
+
+def test_a_shared_agent_serving_two_sessions_raises_nothing(engine, clock):
+    # One assistant works for Alice and for Bob at once, with different grants. Each
+    # delegate is compared with its delegator in its own session, so nothing fires.
+    run(engine, ev(clock, agent="assistant", principal="alice@example.org", scope="search read_doc",
+                   trace="trc_alice"))
+    run(engine, ev(clock, agent="assistant", principal="bob@example.org", scope="search", trace="trc_bob"))
+    r = run(engine, ev(clock, agent="worker", delegated_by="assistant", principal="alice@example.org",
+                       scope="read_doc", tool="read_doc", trace="trc_alice"))
+    assert not hits(r, "delegation_principal_switch") and not hits(r, "delegation_scope_escalation")
+    # Control: in Bob's session the same step is outside his grant and for another person.
+    r = run(engine, ev(clock, agent="worker", delegated_by="assistant", principal="alice@example.org",
+                       scope="read_doc", tool="read_doc", trace="trc_bob"))
+    assert hits(r, "delegation_principal_switch") and hits(r, "delegation_scope_escalation")
+
+
+def test_a_blank_scope_is_no_grant(engine, clock):
+    run(engine, ev(clock, agent="planner", scope="   "))
+    assert not hits(run(engine, ev(clock, agent="worker", delegated_by="planner", tool="search")),
+                    "delegation_scope_escalation")
+
+
+def test_fan_out_does_not_refire_while_the_window_slides(engine, clock):
+    fired = []
+    for i in range(10):
+        if hits(run(engine, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(i))), "delegation_fan_out"):
+            fired.append(i)
+    for i in range(61, 65):  # reviewer's case: one old delegate expires per new one
+        if hits(run(engine, ev(clock, agent=f"x{i}", delegated_by="sp", ts=_at(i))), "delegation_fan_out"):
+            fired.append(i)
+    assert fired == [9]
+
+
+def test_future_stamped_delegates_cannot_pin_the_window(engine, clock):
+    for i in range(9):
+        run(engine, ev(clock, agent=f"forged{i}", delegated_by="victim", ts="2099-01-01T00:00:00Z"))
+    fired = [m for m in range(5)
+             if hits(run(engine, ev(clock, agent=f"real{m}", delegated_by="victim", ts=_at(m * 61))),
+                     "delegation_fan_out")]
+    assert fired == []
+
+
+def test_an_edge_into_an_agent_already_on_a_loop_is_not_blamed(engine, clock):
+    run(engine, ev(clock, agent="b", delegated_by="a"))
+    assert hits(run(engine, ev(clock, agent="a", delegated_by="b")), "delegation_cycle")
+    assert not hits(run(engine, ev(clock, agent="a", delegated_by="unrelated")), "delegation_cycle")
+
+
+def test_depth_fires_when_the_chain_arrives_child_first(engine, clock):
+    agents = [f"a{i}" for i in range(7)]
+    fired = []
+    for parent, child in reversed(list(zip(agents, agents[1:]))):  # a5->a6 first, a0->a1 last
+        r = run(engine, ev(clock, agent=child, delegated_by=parent))
+        fired += [d.context["depth"] for d in hits(r, "delegation_depth")]
+    assert fired == [5, 6]
+
+
+def test_a_graph_error_never_breaks_ingest_and_the_edge_is_checked_again(clock):
+    class Flaky(InMemoryGraph):
+        fail = True
+
+        def ancestors(self, agent_id):
+            if Flaky.fail:
+                raise RuntimeError("graph down")
+            return super().ancestors(agent_id)
+
+    e = Engine(graph=Flaky())
+    run(e, ev(clock, agent="b", delegated_by="a"))
+    r = run(e, ev(clock, agent="a", delegated_by="b"))  # closes a -> b -> a while the graph is down
+    assert not hits(r, "delegation_cycle") and e.counters["graph_errors"] >= 1
+    Flaky.fail = False
+    assert hits(run(e, ev(clock, agent="a", delegated_by="b")), "delegation_cycle")
+
+
+def test_a_catalog_without_the_delegation_rows_still_evaluates(tmp_path, clock):
+    import yaml
+
+    from agentxdr.detect.catalog import DEFAULT_PATH
+
+    doc = yaml.safe_load(DEFAULT_PATH.read_text())
+    doc["detections"] = [d for d in doc["detections"] if d["id"] not in DELEGATION_ROWS]
+    p = tmp_path / "v1.yaml"
+    p.write_text(yaml.safe_dump(doc))
+    e = Engine(catalog=Catalog.load(p), graph=InMemoryGraph())
+    for i in range(12):
+        r = run(e, ev(clock, agent=f"w{i}", delegated_by="unverified:x", tool="pay"))
+        assert not {d.signal for d in r.detections} & set(DELEGATION_ROWS)
+
+
+@pytest.mark.parametrize("params", ["{fan_out_threshold: 1, window_seconds: 60}",
+                                    "{fan_out_threshold: 100000, window_seconds: 60}",
+                                    "{fan_out_threshold: 10, window_seconds: 0}",
+                                    "{fan_out_threshold: '10', window_seconds: 60}"])
+def test_catalog_rejects_bad_fan_out_params(tmp_path, params):
+    from agentxdr.detect.catalog import DEFAULT_PATH
+
+    p = tmp_path / "c.yaml"
+    text = DEFAULT_PATH.read_text()
+    old = "    params:\n      fan_out_threshold: 10\n      window_seconds: 60\n"
+    assert old in text
+    p.write_text(text.replace(old, f"    params: {params}\n"))
+    with pytest.raises(CatalogError):
+        Catalog.load(p)
+
+
+def test_per_delegator_delegates_are_bounded(monkeypatch, clock):
+    from agentxdr.detect import engine as eng
+
+    monkeypatch.setattr(eng, "MAX_DELEGATES_TRACKED", 20)
+    e = Engine(graph=InMemoryGraph())
+    for i in range(200):
+        run(e, ev(clock, agent=f"w{i}", delegated_by="sp", ts=_at(0)))
+    assert len(e._delegates["sp"]) == 20
+
+
+def test_graph_and_rate_state_are_bounded(clock, monkeypatch):
+    from agentxdr.detect import engine as eng
+
+    monkeypatch.setattr(eng, "MAX_AGENTS", 50)
+    g = InMemoryGraph(max_agents=50)
+    e = Engine(graph=g)
+    run(e, ev(clock, agent="seed", scope="search"))
+    for i in range(500):  # each one escalates scope (high), so each is flagged
+        run(e, ev(clock, agent=f"att_{i}", delegated_by="seed", tool="send_payment"))
+    assert len(g._flagged) > 0
+    assert len(g._parents) <= 50 and len(g._children) <= 50 and len(g._flagged) <= 50
+    assert len(e._calls) <= 50
+
+
+def _at(seconds):
+    return (T0 + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")

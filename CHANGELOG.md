@@ -6,6 +6,21 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: SIEM federation, C3.2)
+
+- **Alert export to OpenTelemetry and syslog**, both off by default:
+  - `AGENTXDR_SIEM_OTLP_URL` (+ `AGENTXDR_SIEM_OTLP_HEADERS`) POSTs each alert as an
+    OTLP/HTTP JSON log record;
+  - `AGENTXDR_SIEM_SYSLOG_URL` (`udp://`, `tcp://`, `tls://`; + `_FACILITY`, `_CA_FILE`)
+    sends each alert as an RFC 5424 message, octet-counted on TCP and TLS.
+- **Exported alerts are the signed `alert` records**, with their ledger `seq` and
+  `hash`. Export is best effort from a bounded queue that never blocks ingest. Counters
+  are in `/v1/stats` (`siem_*`), and `/health` has `siem_otlp` and `siem_syslog` checks.
+  A bad setting stops the node at start.
+- **No product-specific wiring.** Any collector or SIEM that reads OTLP or syslog
+  takes the alerts from there. Tests use a local collector stand-in and UDP, TCP and
+  TLS syslog sinks, and show that nothing is sent with export off.
+
 ### Security (admin consoles plan, Phase 0)
 
 - **The console token is in page memory only.** It was kept in `sessionStorage`; it now lives

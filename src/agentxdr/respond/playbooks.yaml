@@ -30,8 +30,10 @@
 # alert-only until the delegation graph keeps verified edges apart from
 # asserted ones: today any ingest caller can assert a delegation. runaway_loop
 # and goal_drift (PRD: "freeze session") are alert-only: a loop threshold or an
-# LLM judge verdict is not trusted to freeze an identity on its own.
-version: 1
+# LLM judge verdict is not trusted to freeze an identity on its own. The
+# delegation-abuse rows (C3.1) are alert-only for the same reason as the cascade:
+# a delegation edge can be asserted by any ingest caller.
+version: 2
 playbooks:
   - id: contain-exfiltration
     signals: [exfiltration]
@@ -77,3 +79,9 @@ playbooks:
     signals: [secret_in_content]
     actions: [alert]
     description: A credential pattern in content.
+
+  - id: alert-delegation-abuse
+    signals: [delegation_scope_escalation, delegation_principal_switch, unverified_delegator, delegation_cycle,
+              delegation_depth, delegation_fan_out]
+    actions: [alert]
+    description: A2A and delegation-graph detections (C3.1). Delegation edges can be asserted; alert-only.

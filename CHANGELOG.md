@@ -27,6 +27,30 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   unless `--unpinned` is passed. An empty ledger never passes, and bad input
   (including a malformed key or pin) exits 2.
 
+### Added (Phase 3: A2A and delegation-graph detections, C3.1)
+
+- **Six delegation detections** (catalog version 2): `delegation_scope_escalation`
+  (a delegate acts outside, or holds more than, its delegator's granted scope),
+  `delegation_principal_switch` (a delegate acts for another person than its delegator),
+  `unverified_delegator` (tier 1: the delegator is an identity the broker did not verify),
+  `delegation_cycle`, `delegation_depth` (`max_depth`, default 4) and `delegation_fan_out`
+  (`fan_out_threshold` distinct delegates in `window_seconds`). Each has a firing test
+  and a control (`tests/test_delegation.py`).
+- **Per session, bounded, and apart from the graph store** (`detect/delegation.py`).
+  The five tier-2 rules compare steps of one session only, so reusable agents across
+  tasks raise no cycle, depth or fan-out, and they read nothing from the graph store,
+  so a restart or a second node neither re-fires nor silences them.
+  - Depth is the longest chain through an edge.
+  - A loop of any length is a cycle.
+  - A delegate is compared with the nearest delegator above it that holds a grant or
+    principal.
+  - State is capped per session and per node, and one step adds fewer than 30 units of
+    it. Counters record what was not kept.
+  - Grants over 16 tools are kept as a fixed-size keyed filter, which never flags a
+    tool the delegator held. Long strings are kept as digests.
+- **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
+  alert only: a delegation edge is the delegate's own claim, never grounds to contain.
+
 ### Added (Phase 3: SIEM federation, C3.2)
 
 - **Alert export to OpenTelemetry and syslog**, both off by default:

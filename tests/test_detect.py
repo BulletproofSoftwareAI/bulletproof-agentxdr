@@ -245,9 +245,11 @@ def test_merge_keeps_highest_severity_in_either_order():
 # -- catalog ----------------------------------------------------------------
 
 def test_every_catalog_entry_is_tested():
+    from tests.test_delegation import DELEGATION_ROWS  # the A2A rows are tested there
+
     tested = {"indirect_injection", "unauthorized_action", "scope_violation", "exfiltration",
               "secret_in_content", "runaway_loop", "memory_poisoning", "multi_agent_cascade", "goal_drift"}
-    assert set(Catalog.load().entries) == tested
+    assert set(Catalog.load().entries) == tested | set(DELEGATION_ROWS)
 
 
 def test_catalog_rejects_bad_entries(tmp_path):

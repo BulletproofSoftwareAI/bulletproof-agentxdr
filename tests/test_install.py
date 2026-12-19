@@ -40,7 +40,7 @@ def test_compose_passes_the_memory_link_settings_into_the_service():
     embedded = script.split("cat > compose.yaml <<'COMPOSE'\n", 1)[1].split("\nCOMPOSE\n", 1)[0]
     for text in ((ROOT / "compose.yaml").read_text(), embedded):
         env = yaml.safe_load(text)["services"]["agentxdr"]["environment"]
-        for var in ("AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY"):
+        for var in ("AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY", "AGENTXDR_MEMORY_ROLLBACK"):
             assert env[var] == f"${{{var}:-}}"
 
 

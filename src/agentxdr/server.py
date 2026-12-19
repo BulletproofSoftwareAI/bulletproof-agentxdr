@@ -78,7 +78,7 @@ from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
 from .respond.actions import Responder, broker_refusal
 from .respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff, MemoryRollback,
-                             NotRolledBackHere)
+                             MemoryRollbackOff, NotRolledBackHere)
 from .respond.hold import decide
 from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
 
@@ -270,8 +270,9 @@ class Plane:
             link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
                                        client=broker_client)
         # Memory rollback (C2.4) needs both a memory URL and the bridge key; without
-        # them the rollback action records not_acted and the node calls nothing.
-        memory = MemoryLink()
+        # them the rollback action records not_acted and the node calls nothing. It is
+        # experimental and off unless AGENTXDR_MEMORY_ROLLBACK=experimental.
+        memory = MemoryLink(enabled=config.memory_rollback)
         if config.memory_url and config.memory_key:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
@@ -485,7 +486,10 @@ class Plane:
                            "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
                                                                          else ", shadow: will not act")})
         memory = self.responses.memory
-        if not memory.configured:
+        if not memory.enabled:
+            checks.append({"name": "memory_rollback", "status": "off",
+                           "detail": "experimental, off (AGENTXDR_MEMORY_ROLLBACK=experimental turns it on)"})
+        elif not memory.configured:
             checks.append({"name": "memory_rollback", "status": "off", "detail": "not configured (no memory link)"})
         elif memory.last_ok is False:
             checks.append({"name": "memory_rollback", "status": "degraded",
@@ -1037,6 +1041,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         except NotRolledBackHere:
             raise HTTPException(409, "not rolled back by this node; undo a rollback made elsewhere "
                                      "at the memory bridge") from None
+        except MemoryRollbackOff:
+            raise HTTPException(409, "memory rollback is off: it is experimental and undo runs only with "
+                                     "AGENTXDR_MEMORY_ROLLBACK=experimental") from None
         except MemoryLinkOff:
             raise HTTPException(409, "memory link not configured (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY)") from None
         except MemoryBridgeError as err:

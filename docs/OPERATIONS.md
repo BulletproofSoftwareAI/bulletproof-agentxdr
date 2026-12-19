@@ -18,7 +18,7 @@ the `agentxdr-data` volume. Settings are environment variables, set in `.env` be
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
-| `memory_rollback` | no | `off` with no memory link; `degraded` after a failed bridge call (a refused key is named); `ok` with the rollbacks held and retires owed |
+| `memory_rollback` | no | `off` while the rollback is off (experimental; see `AGENTXDR_MEMORY_ROLLBACK`) or with no memory link; `degraded` after a failed bridge call (a refused key is named); `ok` with the rollbacks held and retires owed |
 | `alert_webhook` | no | `off` if not configured; `degraded` after a failed delivery |
 | `siem_otlp`, `siem_syslog` | no | `off` if not configured; `degraded` after a failed export (see [SIEM export](#siem-export)) |
 
@@ -50,6 +50,7 @@ Environment:
 | `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `responder` role only (brokers after 0.3.1), used only for `/v1/freeze` and `/v1/unfreeze` of an agent class. Responder-only is required for release on brokers after 0.4.0: an `operator` token there still freezes, but the broker refuses its unfreeze (step-up required). `operator` works for both only on brokers 0.4.0 and older, and is the only choice on 0.3.1 and older (see [Response playbooks](#response-playbooks)) |
 | `AGENTXDR_MEMORY_URL` | — (rollback off) | the memory governance bridge's base URL (bulletproof-memory's rollback API, `POST /memory/rollback`); with the key and enforce mode, the `rollback` action retires the memory ids a poisoned write names (see [Memory rollback](#memory-rollback)) |
 | `AGENTXDR_MEMORY_KEY` | — (rollback off) | the bridge's `x-api-key`. It is an admin credential at the bridge (it can retire and restore any memory): keep it in a secrets store, never in a file under version control. AgentXDR never logs or records it |
+| `AGENTXDR_MEMORY_ROLLBACK` | — (rollback off) | **experimental.** `experimental` turns the memory rollback on; any other value, or unset, leaves it off: the `rollback` action records `not_acted` / `memory_rollback_off`, no retire, owed retry or undo reaches the bridge, and existing records still replay (see [Memory rollback](#memory-rollback), including its known gaps) |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
@@ -750,6 +751,16 @@ which comes from bulletproof-memory's rollback (OWASP Agent Memory Guard P2 item
 retire marks every copy of each named memory retired: it stays stored, and no
 read path returns it. One undo restores exactly the same id set.
 
+**Experimental, off by default.** The rollback runs only with
+`AGENTXDR_MEMORY_ROLLBACK=experimental`; any other value, or unset, leaves it off.
+Off, the `rollback` action records `not_acted` with `why` `memory_rollback_off`, owed
+retires are kept but not sent, and `POST /v1/memory/rollbacks/{rollback_id}/undo`
+answers 409 (`memory rollback is off`), all without a bridge call. Existing
+`response` and `memory_intent` records still replay at start, so nothing is lost:
+`GET /v1/memory/rollbacks` still lists what is held and owed (read-only), and turning
+the setting on later resumes from that state. Health check `memory_rollback` reads
+`off`. See [known gaps](#memory-rollback-known-gaps) before turning it on.
+
 **What a step must carry.** The memory ids the write stored, as `memory_ids`
 in an event-router payload with `kind: memory_write` (or
 `bulletproof.memory_ids`; OTel spans carry the attribute too, but no OTel
@@ -800,9 +811,9 @@ after a restart sends the same request. Ids are compared in the bridge's spellin
 (lower-case UUIDs, integers without leading zeros). The check, the retire and its
 record are one step under the memory lock, so an undo lands wholly before or
 after them. The set is rebuilt from the signed records at start.
-With those met, `rollback` acts only when all three hold: `AGENTXDR_MODE=enforce`,
-`AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY`. Otherwise it records `not_acted` with
-`why` (`shadow`, `no_memory_link`) and makes no call, so a node with no memory
+With those met, `rollback` acts only when all four hold: `AGENTXDR_MEMORY_ROLLBACK=experimental`,
+`AGENTXDR_MODE=enforce`, `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY`. Otherwise it records `not_acted` with
+`why` (`memory_rollback_off`, `shadow`, `no_memory_link`) and makes no call, so a node with no memory
 bridge configured never calls one.
 
 Each retire sends `predicate: {"ids": [...]}`, `max` = the number of ids,
@@ -857,7 +868,7 @@ recorded `failed` / `undo_unresolved` and owed. Retry the undo to settle it; thi
 state is rebuilt from the signed undo records at start. Every undo that reaches the bridge is signed. Only
 a rollback this node recorded may be undone here (rebuilt from the ledger at
 start); others answer 409, as does a second undo (`already undone by this node`)
-or a node with no memory link. Those 409 refusals call nothing and write no
+or a node with the rollback off or no memory link. Those 409 refusals call nothing and write no
 record. An undo also cancels any retry still owed for the step that started that
 rollback (matched by the rollback id and by that step, so an order rebuilt after
 a restart is cancelled too), which would otherwise retire the restored memories
@@ -870,6 +881,14 @@ bridge's own limit). A memory the retired one had superseded stays hidden
 admin credential at the bridge, and the actor a retire or undo names is
 asserted by its holder: the bridge records it, it does not prove it. Retires
 are by id only; AgentXDR has no time-window or source rollback.
+
+#### Memory rollback: known gaps
+
+Exactly-once rollback across a crash or a lost bridge reply is not yet guaranteed
+end to end, which is why the rollback is experimental and off by default. The
+write-ahead intent, the reconciling probe and the `undo_unresolved` hold narrow
+the window but do not close every interleaving of a node crash, a lost retire or
+undo reply, and an operator undo. See the exactly-once rollback design issue, #19.
 
 ### The broker's check (`POST /v1/check`)
 

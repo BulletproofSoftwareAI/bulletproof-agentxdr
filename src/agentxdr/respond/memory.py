@@ -37,6 +37,10 @@ class MemoryLinkOff(Exception):
     """No memory link: AGENTXDR_MEMORY_URL or AGENTXDR_MEMORY_KEY is not set."""
 
 
+class MemoryRollbackOff(Exception):
+    """Memory rollback is experimental and off: AGENTXDR_MEMORY_ROLLBACK is not ``experimental``."""
+
+
 class NotRolledBackHere(KeyError):
     """An undo of a rollback this node did not record as rolled back."""
 

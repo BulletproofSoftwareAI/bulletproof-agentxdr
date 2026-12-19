@@ -209,7 +209,7 @@ class Clock:
         return self.t
 
 
-def mrunner(fake=None, clock=None, link=True):
+def mrunner(fake=None, clock=None, link=True, enabled=True):
     records = []
 
     def append(kind, payload):
@@ -217,7 +217,7 @@ def mrunner(fake=None, clock=None, link=True):
         return {"record_id": f"rec_{len(records)}"}
 
     counters = defaultdict(int)
-    memory = MemoryLink()
+    memory = MemoryLink(enabled=enabled)  # AGENTXDR_MEMORY_ROLLBACK=experimental unless a test turns it off
     if link:
         memory.client = MemoryRollback("http://memory", CREDENTIAL, client=(fake or FakeBridge()).client())
     return (PlaybookRunner(PLAYBOOKS, Link(), append, counters, clock=clock or Clock(), memory=memory),
@@ -676,10 +676,11 @@ def test_the_bounds_are_inclusive():
 # -- through the node ----------------------------------------------------------------
 
 
-def node(tmp_path, monkeypatch, *, mode="enforce", fake=None, memory=True, tag=""):
+def node(tmp_path, monkeypatch, *, mode="enforce", fake=None, memory=True, tag="", rollback=True):
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url=None, broker_token=None,
-                 memory_url="http://memory" if memory else None, memory_key=CREDENTIAL if memory else None)
+                 memory_url="http://memory" if memory else None, memory_key=CREDENTIAL if memory else None,
+                 memory_rollback=rollback)
     toks = {r: add_token(cfg.tokens_path, r + tag, [r]) for r in ("ingest", "auditor", "analyst", "operator")}
     toks["operator2"] = add_token(cfg.tokens_path, "operator2" + tag, ["operator"])
     fake = fake or FakeBridge()
@@ -739,7 +740,8 @@ def test_a_node_with_no_sibling_services_makes_no_outbound_call(tmp_path, monkey
     # No broker, router, memory bridge, judge, webhook or SIEM: ingest a poisoning write
     # and nothing leaves the process.
     monkeypatch.setenv("AGENTXDR_MODE", "enforce")
-    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url=None, broker_token=None)
+    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url=None, broker_token=None,
+                 memory_rollback=True)
     plane = build_app(cfg).state.plane
     sent = []
 
@@ -1377,3 +1379,71 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
     assert hidden in fresh.memory.rolled_back and fresh.memory.pending == {}
     assert fresh.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
     assert fake.memories[y] is None
+
+
+# -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------
+
+
+def test_the_setting_turns_rollback_on_only_when_it_is_experimental(monkeypatch):
+    monkeypatch.delenv("AGENTDR_MEMORY_ROLLBACK", raising=False)
+    monkeypatch.delenv("AGENTXDR_MEMORY_ROLLBACK", raising=False)
+    assert Config.from_env().memory_rollback is False and MemoryLink().enabled is False
+    for value in ("", "on", "true", "1", "Experimental", " experimental"):
+        monkeypatch.setenv("AGENTXDR_MEMORY_ROLLBACK", value)
+        assert Config.from_env().memory_rollback is False, value
+    monkeypatch.setenv("AGENTXDR_MEMORY_ROLLBACK", "experimental")
+    assert Config.from_env().memory_rollback is True
+
+
+def test_off_the_playbook_records_not_acted_and_calls_no_bridge():
+    fake = FakeBridge()
+    r, records, counters = mrunner(fake, enabled=False)
+    step = rb(poison(r))
+    assert step["outcome"] == "not_acted" and step["why"] == ["memory_rollback_off"]
+    assert rb(poison(r, mode="shadow", record_id="rec_2"))["why"] == ["memory_rollback_off", "shadow"]
+    assert fake.requests == [] and counters["would_rollback"] == 2
+    assert [kind for kind, _ in records] == ["response", "response"]  # no write-ahead intent either
+
+
+def test_a_node_left_at_the_default_never_calls_the_bridge(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTXDR_MODE", "enforce")
+    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url=None, broker_token=None,
+                 memory_url="http://memory", memory_key=CREDENTIAL)  # no memory_rollback: the default
+    auditor = add_token(cfg.tokens_path, "auditor", ["auditor"])
+    fake = FakeBridge()
+    c = TestClient(build_app(cfg, memory_client=fake.client()))
+    feed(c, _write(IDS[:2]))
+    assert node_rb(c, {"auditor": auditor})[0]["why"] == ["memory_rollback_off"] and fake.requests == []
+    assert health(c)["memory_rollback"]["status"] == "off"
+    assert "AGENTXDR_MEMORY_ROLLBACK" in health(c)["memory_rollback"]["detail"]
+
+
+def test_off_owed_retires_replay_but_are_not_sent(tmp_path, monkeypatch):
+    fake = FakeBridge()
+    fake.down = True
+    c, t, _ = node(tmp_path, monkeypatch, fake=fake)
+    rid = feed(c, _write(IDS[:2]))["record_id"]
+    fake.down = False
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2", rollback=False)
+    plane = c2.app.state.plane
+    assert set(plane.responses.memory.pending) == {f"agentxdr:{rid}"}  # the ledger still replays
+    c2.post("/v1/ingest/router", json=_write(span="spn_other", kind="tool_call"), headers=H(t2["ingest"]))
+    assert len(fake.retires()) == 1 and set(plane.responses.memory.pending) == {f"agentxdr:{rid}"}
+    owed = c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).json()["owed"]
+    assert [o["request_id"] for o in owed] == [f"agentxdr:{rid}"]
+
+
+def test_off_the_console_undo_is_refused_and_the_list_stays_readable(tmp_path, monkeypatch):
+    c, t, fake = node(tmp_path, monkeypatch)
+    feed(c, _write(IDS[:2]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+    c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2", rollback=False)
+    before = len(responses(c2, t2))
+    listing = c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).json()
+    assert [h["rollback_id"] for h in listing["held"]] == [rid]
+    r = _undo(c2, rid, t2["operator"])
+    assert r.status_code == 409 and "memory rollback is off" in r.json()["detail"]
+    assert "AGENTXDR_MEMORY_ROLLBACK=experimental" in r.json()["detail"]
+    assert not [b for _, _, b in fake.requests if b and b.get("operation") == "undo"]
+    assert len(responses(c2, t2)) == before and fake.held(rid) == IDS[:2]
+    assert rid in c2.app.state.plane.responses.memory.rolled_back

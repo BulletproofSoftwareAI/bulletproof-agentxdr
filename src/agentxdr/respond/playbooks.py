@@ -41,7 +41,10 @@ itself names (``bulletproof.memory_ids``), and nothing else: never by time windo
 or source. It is reversible (one undo restores the same id set), so it comes
 before ``contain`` in order of force. It acts only in enforce mode with a memory
 link (``AGENTXDR_MEMORY_URL`` and ``AGENTXDR_MEMORY_KEY``); otherwise it records
-``not_acted``. A step that is not a write (a recall of a tainted write), names no
+``not_acted``. It is experimental and off unless ``AGENTXDR_MEMORY_ROLLBACK=experimental``
+(:attr:`MemoryLink.enabled`): off, the action records ``not_acted`` /
+``memory_rollback_off``, owed retires are kept but not sent, and an undo is refused,
+all without a bridge call; the records still replay at start. A step that is not a write (a recall of a tainted write), names no
 ids, or comes from an unattributable identity records ``skipped``. So does a step
 posted to ``/v1/ingest/*`` (``not_from_a_feed``): its ids are whatever the ingest
 caller wrote, and the bridge retires by id alone, so only a memory step read from
@@ -74,7 +77,8 @@ from ..detect.catalog import Catalog
 from ..normalizer.schema import UNVERIFIED_PREFIX
 from .actions import Responder, broker_refusal
 from .memory import (BRIDGE_ERROR_NAMES, MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
-                     MemoryRollback, NotRolledBackHere, canonical_id, clean_copies, clean_id, clean_ids)
+                     MemoryRollback, MemoryRollbackOff, NotRolledBackHere, canonical_id, clean_copies, clean_id,
+                     clean_ids)
 
 DEFAULT_PATH = Path(__file__).with_name("playbooks.yaml")
 # Actions this version can run, in order of force. An action outside this set
@@ -211,6 +215,7 @@ class MemoryLink:
     """The memory rollback link: set only when a memory URL and a memory key are both configured."""
 
     client: Optional[MemoryRollback] = None
+    enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
     last_refusal: Optional[str] = None  # MEMORY_REFUSAL when the bridge last refused the key
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
@@ -476,7 +481,8 @@ class PlaybookRunner:
         if skip:
             self._counters["rollback_skipped"] += 1
             return {**step, "outcome": "skipped", "why": skip}
-        why = ([] if mode == "enforce" else ["shadow"]) + ([] if self.memory.configured else ["no_memory_link"])
+        why = (([] if self.memory.enabled else ["memory_rollback_off"])
+               + ([] if mode == "enforce" else ["shadow"]) + ([] if self.memory.configured else ["no_memory_link"]))
         if why:
             self._counters["would_rollback"] += 1
             return {**step, "outcome": "not_acted", "why": why}
@@ -648,7 +654,8 @@ class PlaybookRunner:
         return self.memory.failed_at is not None and self._clock() - self.memory.failed_at < BACKOFF_S
 
     def _retry_rollbacks(self, mode: str) -> list[dict[str, Any]]:
-        if mode != "enforce" or not self.memory.pending or not self.memory.configured:
+        if (mode != "enforce" or not self.memory.pending or not self.memory.configured
+                or not self.memory.enabled):
             return []
         out = []
         with self._mlock:
@@ -763,11 +770,13 @@ class PlaybookRunner:
 
         Only a rollback this node recorded and has not undone (rebuilt from the
         ledger at start): raises :class:`NotRolledBackHere` or
-        :class:`AlreadyUndone` otherwise, and :class:`MemoryLinkOff` with no link,
-        all without a call. The bridge's 404 (nothing retired by that id any
+        :class:`AlreadyUndone` otherwise, :class:`MemoryRollbackOff` with the rollback
+        off and :class:`MemoryLinkOff` with no link, all without a call. The bridge's 404 (nothing retired by that id any
         more: undone elsewhere) is recorded as ``already_undone``. A failed undo is
         recorded, then raised.
         """
+        if not self.memory.enabled:
+            raise MemoryRollbackOff("memory rollback is off")
         if not self.memory.configured:
             raise MemoryLinkOff("memory link not configured")
         m = self.memory

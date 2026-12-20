@@ -108,6 +108,7 @@ if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1/no
     printf '\nExisting node found, but no tokens file at %s. Keeping the node key and creating\n' "$T"
     printf 'new tokens; they are shown ONCE, store them now.\n'
     docker compose run --rm --no-deps agentxdr init node
+    NEW_TOKENS=1
   fi
 elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(ls -A /data) && [ -z "$L" ]'; then
   die "the agentxdr-data volume holds files (or cannot be listed) but there is no node key at $D/node.key. Not starting a new identity over them: point AGENTXDR_DATA_DIR at the old node's folder under /data, or remove the volume yourself if its files are not needed."
@@ -115,7 +116,7 @@ else
   printf '\nFirst start. These tokens are shown ONCE; store them now.\n'
   docker compose run --rm --no-deps agentxdr init node
 fi
-docker compose up -d
+if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate; else docker compose up -d; fi
 
 i=0
 until curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; do

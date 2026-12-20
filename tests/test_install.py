@@ -146,7 +146,7 @@ def test_install_keeps_whatever_the_node_uses_on_the_volume(tmp_path):
     # No path is pinned: an upgrade keeps the node's own folder, so nothing is stranded.
     for env, want in (({}, "D=/data T=/data/tokens.yaml"),
                       ({"AGENTXDR_DATA_DIR": "/data/node"}, "D=/data/node T=/data/node/tokens.yaml"),
-                      ({"AGENTXDR_DATA_DIR": "/data/"}, "D=/data/ T=/data//tokens.yaml"),
+                      ({"AGENTXDR_DATA_DIR": "/data/"}, "D=/data"),
                       ({"AGENTXDR_TOKENS_FILE": "/data/operator.yaml"}, "D=/data T=/data/operator.yaml"),
                       ({"AGENTXDR_TOKENS_FILE": "", "AGENTDR_TOKENS_FILE": "/data/old.yaml"},
                        "D=/data T=/data/old.yaml")):
@@ -189,3 +189,11 @@ def test_install_follows_symlinks_inside_the_container(tmp_path):
 def test_install_creates_missing_tokens_for_an_existing_node():
     script = (ROOT / "install.sh").read_text()
     assert "Existing node found, but no tokens file at" in script
+
+
+def test_install_restarts_the_service_after_creating_tokens():
+    # The service loads its tokens at startup, so newly printed tokens only work once it is
+    # recreated; a plain `up -d` would leave the old container running.
+    script = (ROOT / "install.sh").read_text()
+    assert "NEW_TOKENS=1" in script
+    assert 'if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate' in script

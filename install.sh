@@ -18,6 +18,13 @@ PORT=${AGENTXDR_PORT:-8701}
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 command -v docker >/dev/null 2>&1 || die "docker is not installed"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not installed"
+# compose.yaml loads its settings file with `env_file: required: false`, which Compose
+# reads from 2.24 on; an older one would refuse the file with a parse error.
+CV=$(docker compose version --short 2>/dev/null | sed 's/^v//')
+CMAJ=${CV%%.*}; CMIN=${CV#*.}; CMIN=${CMIN%%.*}
+case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($CV)";; esac
+[ "$CMAJ" -gt 2 ] || { [ "$CMAJ" -eq 2 ] && [ "$CMIN" -ge 24 ]; } \
+  || die "docker compose $CV is too old: 2.24 or later is needed"
 
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
@@ -37,30 +44,31 @@ services:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"
     volumes:
       - agentxdr-data:/data
+    # Every setting in the .env file beside this one reaches the container as written
+    # (AGENTXDR_MODE, the pre-0.4.0 AGENTDR_ names, ...). A service env_file added by an
+    # override still applies; the entries below win over both. Needs Compose 2.24+.
+    env_file:
+      - path: .env
+        required: false
     environment:
-      AGENTXDR_MODE: ${AGENTXDR_MODE:-${AGENTDR_MODE:-}}
-      AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-${AGENTDR_JUDGE_URL:-}}
-      AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-${AGENTDR_JUDGE_MODEL:-llama3.2}}
-      AGENTXDR_JUDGE_TIMEOUT_S: ${AGENTXDR_JUDGE_TIMEOUT_S:-${AGENTDR_JUDGE_TIMEOUT_S:-20}}
-      AGENTXDR_FEED_INTERVAL_S: ${AGENTXDR_FEED_INTERVAL_S:-${AGENTDR_FEED_INTERVAL_S:-5}}
-      AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-${AGENTDR_BROKER_URL:-}}
-      AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-${AGENTDR_BROKER_TOKEN:-}}
-      AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-${AGENTDR_BROKER_CONTAIN_TOKEN:-}}
-      AGENTXDR_MEMORY_URL: ${AGENTXDR_MEMORY_URL:-${AGENTDR_MEMORY_URL:-}}
-      AGENTXDR_MEMORY_KEY: ${AGENTXDR_MEMORY_KEY:-${AGENTDR_MEMORY_KEY:-}}
-      AGENTXDR_MEMORY_ROLLBACK: ${AGENTXDR_MEMORY_ROLLBACK:-${AGENTDR_MEMORY_ROLLBACK:-}}
-      AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-${AGENTDR_ROUTER_URL:-}}
-      AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-${AGENTDR_ROUTER_TOKEN:-}}
-      AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-${AGENTDR_ALERT_THRESHOLD:-high}}
-      AGENTXDR_ALERT_WEBHOOK: ${AGENTXDR_ALERT_WEBHOOK:-${AGENTDR_ALERT_WEBHOOK:-}}
-      AGENTXDR_ALERT_WEBHOOK_TOKEN: ${AGENTXDR_ALERT_WEBHOOK_TOKEN:-${AGENTDR_ALERT_WEBHOOK_TOKEN:-}}
-      AGENTXDR_SIEM_OTLP_URL: ${AGENTXDR_SIEM_OTLP_URL:-${AGENTDR_SIEM_OTLP_URL:-}}
-      AGENTXDR_SIEM_OTLP_HEADERS: ${AGENTXDR_SIEM_OTLP_HEADERS:-${AGENTDR_SIEM_OTLP_HEADERS:-}}
-      AGENTXDR_SIEM_SYSLOG_URL: ${AGENTXDR_SIEM_SYSLOG_URL:-${AGENTDR_SIEM_SYSLOG_URL:-}}
-      AGENTXDR_SIEM_SYSLOG_FACILITY: ${AGENTXDR_SIEM_SYSLOG_FACILITY:-${AGENTDR_SIEM_SYSLOG_FACILITY:-}}
-      AGENTXDR_SIEM_SYSLOG_CA_FILE: ${AGENTXDR_SIEM_SYSLOG_CA_FILE:-${AGENTDR_SIEM_SYSLOG_CA_FILE:-}}
-      AGENTXDR_CONSOLE_IDLE_MINUTES: ${AGENTXDR_CONSOLE_IDLE_MINUTES:-${AGENTDR_CONSOLE_IDLE_MINUTES:-}}
-      AGENTXDR_CONSOLE_ORIGINS: ${AGENTXDR_CONSOLE_ORIGINS:-${AGENTDR_CONSOLE_ORIGINS:-}}
+      # Fixed: the node key and tokens stay on the /data volume, and the stock image has
+      # no Memgraph driver. These win over the env_file, so the settings file can't move them.
+      AGENTXDR_DATA_DIR: /data
+      AGENTXDR_TOKENS_FILE: /data/tokens.yaml
+      AGENTXDR_MEMGRAPH_URI: ""
+      AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
+      AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
+      AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
+      AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-}
+      AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-}
+      AGENTXDR_MEMORY_URL: ${AGENTXDR_MEMORY_URL:-}
+      AGENTXDR_MEMORY_KEY: ${AGENTXDR_MEMORY_KEY:-}
+      AGENTXDR_MEMORY_ROLLBACK: ${AGENTXDR_MEMORY_ROLLBACK:-}
+      AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-}
+      AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-}
+      AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-high}
+      AGENTXDR_ALERT_WEBHOOK: ${AGENTXDR_ALERT_WEBHOOK:-}
+      AGENTXDR_ALERT_WEBHOOK_TOKEN: ${AGENTXDR_ALERT_WEBHOOK_TOKEN:-}
     read_only: true
     tmpfs:
       - /tmp

@@ -14,8 +14,9 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   The same was true of `JUDGE_TIMEOUT_S`, `FEED_INTERVAL_S`, `SIEM_*` and `CONSOLE_*`.
   The compose file now passes every setting the config reads, except the two data paths
   and `MEMGRAPH_*` (the standalone image has no Memgraph driver), and a test fails if a new
-  setting is not passed. Each is passed blank when unset, and an empty value now counts
-  as unset, so the config's own defaults and the pre-0.4.0 `AGENTDR_*` names still apply.
+  setting is not passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting
+  from the settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has
+  no compose default, so an `AGENTDR_MODE` supplied another way still applies.
 - **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
   meaning shadow; `" Enforce "` now counts as `enforce`.
 

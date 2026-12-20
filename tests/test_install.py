@@ -41,7 +41,7 @@ def test_compose_passes_the_memory_link_settings_into_the_service():
     for text in ((ROOT / "compose.yaml").read_text(), embedded):
         env = yaml.safe_load(text)["services"]["agentxdr"]["environment"]
         for var in ("AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY", "AGENTXDR_MEMORY_ROLLBACK"):
-            assert env[var] == f"${{{var}:-}}"
+            assert env[var] == f"${{{var}:-${{AGENTDR_{var[9:]}:-}}}}"
 
 
 def test_image_base_is_pinned_by_digest_and_runs_unprivileged():
@@ -103,12 +103,32 @@ def test_compose_passes_every_setting_the_config_reads():
         assert not _CONTAINER_ONLY & set(env)
 
 
-def test_compose_passes_settings_blank_so_config_keeps_its_defaults_and_the_old_names():
-    # A default in compose (`:-shadow`) would always set AGENTXDR_MODE, masking an
-    # AGENTDR_MODE=enforce a deployment still supplies: it would silently stop enforcing.
+# Defaults compose must fill in itself: an image older than the empty-is-unset _env
+# (0.4.5 and before) would get "" and fail (float("")) or run with an empty model.
+_COMPOSE_DEFAULTS = {"AGENTXDR_FEED_INTERVAL_S": "5", "AGENTXDR_JUDGE_TIMEOUT_S": "20",
+                     "AGENTXDR_JUDGE_MODEL": "llama3.2", "AGENTXDR_ALERT_THRESHOLD": "high"}
+
+
+def test_compose_resolves_the_old_name_and_leaves_mode_blank():
+    # Compose reads the settings file itself, so it must resolve the pre-0.4.0 AGENTDR_
+    # name there: the container never sees that file. MODE has no compose default, so an
+    # AGENTDR_MODE=enforce supplied another way (env_file, an override) is not masked by
+    # AGENTXDR_MODE=shadow; empty counts as unset and _env falls back to it.
     for env in _compose_environments():
         for var, value in env.items():
-            assert value == f"${{{var}:-}}", (var, value)
+            old = "AGENTDR_" + var.removeprefix("AGENTXDR_")
+            assert value == f"${{{var}:-${{{old}:-{_COMPOSE_DEFAULTS.get(var, '')}}}}}", (var, value)
+        assert env["AGENTXDR_MODE"] == "${AGENTXDR_MODE:-${AGENTDR_MODE:-}}"
+
+
+def test_compose_defaults_match_the_config_defaults(monkeypatch):
+    from agentxdr.config import Config
+    for var in list(_compose_environments()[0]) + ["AGENTDR_" + v[9:] for v in _compose_environments()[0]]:
+        monkeypatch.delenv(var, raising=False)
+    cfg = Config.from_env()
+    assert (str(int(cfg.feed_interval_s)), str(int(cfg.judge_timeout_s)), cfg.judge_model, cfg.alert_threshold) \
+        == tuple(_COMPOSE_DEFAULTS[k] for k in ("AGENTXDR_FEED_INTERVAL_S", "AGENTXDR_JUDGE_TIMEOUT_S",
+                                                 "AGENTXDR_JUDGE_MODEL", "AGENTXDR_ALERT_THRESHOLD"))
 
 
 def test_a_setting_compose_passes_blank_falls_back_to_the_old_name_then_the_default(monkeypatch):

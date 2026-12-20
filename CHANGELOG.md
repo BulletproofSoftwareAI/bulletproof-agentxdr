@@ -4,6 +4,28 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
+
+A hotfix cut from 0.4.5. It carries only this fix; the features merged on main since
+0.4.5 ship in a later release.
+
+### Fixed
+
+- **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
+  compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
+  container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
+  `JUDGE_TIMEOUT_S` and `FEED_INTERVAL_S` were dropped the same way. The compose file now
+  passes every setting the config reads, except the two data paths and `MEMGRAPH_*` (the
+  standalone image has no Memgraph driver), and a test fails if a new setting is not
+  passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting from the
+  settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has no
+  compose default, so an `AGENTDR_MODE` supplied another way still applies. (#20, #21)
+- **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
+  meaning shadow; `" Enforce "` now counts as `enforce`.
+
+Known: `AGENTXDR_MODE` set in a service `env_file` added by your own override is masked
+by the compose `environment:` entry; set it in `.env` (#22).
+
 ## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
 
 A patch version, as chosen for this release (0.5.0 stays the release that removes the

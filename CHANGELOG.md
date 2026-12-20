@@ -4,6 +4,20 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## 0.4.8 — 2026-12-20 — the node refuses to start with its state off the data volume
+
+A hotfix cut from 0.4.7.
+
+### Fixed
+
+- **The node refuses to start with its state off the data volume, however it is
+  started.** The image sets `AGENTXDR_STATE_ROOT=/data`; `init`, `token`, `serve` and
+  `verify-ledger` then check that the data folder, node key, privacy key, ledger and
+  tokens file all resolve under `/data`, on that mount, following symlinks (through
+  folders that do not exist yet) and relative paths, and stop with exit code 2
+  otherwise. This covers a plain `docker compose up -d` or `run`, which never goes
+  through `install.sh`'s check. (#25, #26)
+
 ## 0.4.7 — 2026-12-20 — the installer keeps the node's files on the data volume
 
 A hotfix cut from 0.4.6.

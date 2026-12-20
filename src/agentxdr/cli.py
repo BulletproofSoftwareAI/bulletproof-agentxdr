@@ -101,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     config = Config.from_env()
+    if args.cmd in ("init", "token", "serve", "verify-ledger"):
+        try:
+            config.check_state_paths()
+        except ValueError as exc:
+            print(f"agentxdr: {exc}", file=sys.stderr)
+            return 2
 
     if args.cmd == "init":
         return _init_node(config)

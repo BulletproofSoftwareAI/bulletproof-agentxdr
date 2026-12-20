@@ -41,9 +41,12 @@ compose file loads that file as an `env_file` (Compose 2.24 or later), so every 
 it reaches the container as written, the pre-0.4.0 `AGENTDR_` names included; before
 0.4.6 `AGENTXDR_MODE`, `AGENTXDR_FEED_INTERVAL_S` and `AGENTXDR_JUDGE_TIMEOUT_S` set there
 were dropped. A service `env_file` you add in an override is read after it and wins. Leave
-`AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset (they stay on the `/data` volume), and
-the `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
-does not install.
+`AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset, or set them to paths under `/data`:
+anywhere else the node key, tokens and ledger are lost when the container is replaced.
+`install.sh` refuses to go on, and from 0.4.8 the node itself refuses to start: the image
+sets `AGENTXDR_STATE_ROOT=/data`, and every state file must resolve under it, on that
+mount (symlinks followed). The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra,
+which the standalone image does not install.
 
 From 0.4.6, AgentXDR refuses to start when `AGENTXDR_MODE` is
 anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can't leave it

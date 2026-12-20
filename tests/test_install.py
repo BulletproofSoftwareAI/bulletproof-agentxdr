@@ -114,7 +114,8 @@ def test_compose_environment_keeps_its_listed_entries():
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY",
             "AGENTXDR_MEMORY_ROLLBACK", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
-            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN"}
+            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
+            "AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTXDR_MEMGRAPH_URI"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -128,3 +129,13 @@ def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatc
     assert Config.from_env().mode == "enforce"
 
 
+
+
+def test_compose_pins_the_data_paths_and_memgraph_off_over_the_env_file():
+    # The env_file delivers whatever the settings file holds; an AGENTXDR_DATA_DIR there
+    # would put the node key in the container's tmpfs and lose it. environment: wins.
+    for svc in _compose_services():
+        env = svc["environment"]
+        assert env["AGENTXDR_DATA_DIR"] == "/data"
+        assert env["AGENTXDR_TOKENS_FILE"] == "/data/tokens.yaml"
+        assert env["AGENTXDR_MEMGRAPH_URI"] == ""

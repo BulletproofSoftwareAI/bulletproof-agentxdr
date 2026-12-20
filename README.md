@@ -54,7 +54,9 @@ sh install.sh
 The script puts `compose.yaml` in `~/agentxdr` (`AGENTXDR_HOME` to change it), checks the
 image's cosign signature when cosign is installed, initializes the node and prints the
 first `collector` and `operator` tokens **once**, starts it on `127.0.0.1:8701`, and waits
-for `/health`. Re-running it upgrades in place and keeps the data. Each release also
+for `/health`. With `--tokens-out FILE` it writes those tokens to `FILE` (mode 0600, which
+must not exist yet) instead of printing them, and prints only where they are; use it when the
+output goes to a log. Re-running it upgrades in place and keeps the data. Each release also
 carries `SHA256SUMS` for `install.sh`, `compose.yaml`, the SBOM and the image digest.
 
 The image is `ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:<version>` (amd64 and

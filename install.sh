@@ -1,11 +1,15 @@
 #!/bin/sh
-# AgentXDR one-command install: sh install.sh
+# AgentXDR one-command install:
+#
+#   sh install.sh                      install (or upgrade in place), start, wait for health
+#   sh install.sh --tokens-out FILE    when new tokens are created: write them to FILE
+#                                      (mode 0600) instead of printing them
 #
 # Writes compose.yaml into $AGENTXDR_HOME (default ~/agentxdr), verifies the image's
 # signature when cosign is installed, pulls the image, initializes the node once
-# (the first collector and operator tokens are printed ONCE, here), starts it and
-# waits until GET /health answers. Re-running it upgrades in place and keeps the
-# data volume. Needs Docker with the compose plugin.
+# (the first collector and operator tokens are printed ONCE, here, or written to the
+# --tokens-out file), starts it and waits until GET /health answers. Re-running it
+# upgrades in place and keeps the data volume. Needs Docker with the compose plugin.
 set -eu
 
 VERSION=0.4.8
@@ -16,6 +20,44 @@ HOME_DIR=${AGENTXDR_HOME:-$HOME/agentxdr}
 PORT=${AGENTXDR_PORT:-8701}
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+Usage: sh install.sh [--tokens-out FILE]
+
+  --tokens-out FILE  when the node's tokens are created, write them to FILE (0600)
+                     instead of printing them; FILE must not exist yet
+
+Environment: AGENTXDR_HOME (~/agentxdr), AGENTXDR_PORT (8701),
+             AGENTXDR_SKIP_VERIFY=1 (do not check the image signature).
+USAGE
+}
+
+TOKENS_OUT=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --tokens-out)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--tokens-out needs a file name"
+      TOKENS_OUT=$2
+      shift
+      ;;
+    --tokens-out=*)
+      TOKENS_OUT=${1#*=}
+      [ -n "$TOKENS_OUT" ] || die "--tokens-out needs a file name"
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) die "unknown option: $1 (see --help)" ;;
+  esac
+  shift
+done
+case $TOKENS_OUT in
+  '' | /*) ;;
+  *) TOKENS_OUT=$(pwd)/$TOKENS_OUT ;;
+esac
+
 command -v docker >/dev/null 2>&1 || die "docker is not installed"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not installed"
 # compose.yaml loads its settings file with `env_file: required: false`, which Compose
@@ -107,20 +149,39 @@ on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *
 on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '${D:-the app relative default}', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
+# init_node TERMINAL_NOTE FILE_NOTE: run `agentxdr init node`, whose output carries the new
+# tokens. Without --tokens-out it is printed here, once. With it, it goes to that file,
+# created 0600 and never over an existing file or link, and only the file's name is printed.
+init_node() {
+  if [ -z "$TOKENS_OUT" ]; then
+    printf '%s\n' "$1"
+    docker compose run --rm --no-deps agentxdr init node
+    return
+  fi
+  printf '%s\n' "$2"
+  if [ -e "$TOKENS_OUT" ] || [ -L "$TOKENS_OUT" ]; then
+    die "$TOKENS_OUT already exists; no tokens were created. Re-run with another --tokens-out path."
+  fi
+  if ! (umask 077 && set -C && docker compose run --rm --no-deps -T agentxdr init node > "$TOKENS_OUT"); then
+    [ ! -s "$TOKENS_OUT" ] || die "agentxdr init node failed (see the error above); what it printed, tokens included, is in $TOKENS_OUT"
+    die "could not write $TOKENS_OUT or run agentxdr init node (see the error above)"
+  fi
+  [ -s "$TOKENS_OUT" ] || die "$TOKENS_OUT is empty: agentxdr init node printed no tokens"
+  printf 'First-run tokens written to %s (mode 0600): store them in your vault, then delete the file.\n' "$TOKENS_OUT"
+}
 if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1/node.key"' sh "$D"; then
   if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1"' sh "$T"; then
     printf 'Existing node found: keeping its keys, tokens and ledger.\n'
   else
     printf '\nExisting node found, but no tokens file at %s. Keeping the node key and creating\n' "$T"
-    printf 'new tokens; they are shown ONCE, store them now.\n'
-    docker compose run --rm --no-deps agentxdr init node
+    init_node 'new tokens; they are shown ONCE, store them now.' 'new tokens.'
     NEW_TOKENS=1
   fi
 elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(ls -A /data) && [ -z "$L" ]'; then
   die "the agentxdr-data volume holds files (or cannot be listed) but there is no node key at $D/node.key. Not starting a new identity over them: point AGENTXDR_DATA_DIR at the old node's folder under /data, or remove the volume yourself if its files are not needed."
 else
-  printf '\nFirst start. These tokens are shown ONCE; store them now.\n'
-  docker compose run --rm --no-deps agentxdr init node
+  printf '\n'
+  init_node 'First start. These tokens are shown ONCE; store them now.' 'First start.'
 fi
 if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate; else docker compose up -d; fi
 

@@ -6,6 +6,13 @@
 the `agentxdr-data` volume. Settings are environment variables, set in `.env` beside
 `compose.yaml`. Back up the volume; it holds the keys and the ledger.
 
+When `install.sh` creates tokens (on the first start, or for an existing node whose tokens
+file is missing) it prints them once. `sh install.sh --tokens-out FILE` writes that output
+to `FILE` instead, created with mode 0600, and prints only the file's name: store the tokens
+in your vault, then delete the file. `FILE` must not exist yet, and a symlink is refused too;
+a relative name is taken from the folder you run `install.sh` in. A run that creates no
+tokens writes no file. Any other argument is refused.
+
 ## Health
 
 `GET /health` is public and speaks the draft `health/v1` contract: `contract`, `name`,

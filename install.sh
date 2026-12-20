@@ -89,17 +89,26 @@ fi
 # The node key, tokens and ledger must live on the agentxdr-data volume (/data); anywhere
 # else they vanish when the container is replaced. Ask the image just pinned and checked
 # where the app will put them, resolving the settings as the app does (current name, then
-# old name; an empty data dir means the app's relative default), and refuse anything else.
-NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; printf "%s\n%s\n" "$d" "${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}"'
+# old name; an empty data dir means the app's relative default) and following symlinks and
+# relative paths inside the container, and refuse anything that does not land under /data.
+NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}; [ -z "$d" ] || d=$(readlink -f -- "$d" 2>/dev/null || printf %s "$d"); t=$(readlink -f -- "$t" 2>/dev/null || printf %s "$t"); printf "%s\n%s\n" "$d" "$t"'
 CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") \
   || die "cannot read the node's settings with docker compose; not installing"
+[ "$(printf '%s\n' "$CUR" | wc -l | tr -d ' ')" = 2 ] \
+  || die "AGENTXDR_DATA_DIR or AGENTXDR_TOKENS_FILE spans more than one line; set each to a single path under /data"
 D=$(printf '%s\n' "$CUR" | sed -n 1p); T=$(printf '%s\n' "$CUR" | sed -n 2p)
 on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *) return 1 ;; esac; }
 on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '${D:-the app relative default}', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
 if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1/node.key"' sh "$D"; then
-  printf 'Existing node found: keeping its keys, tokens and ledger.\n'
+  if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1"' sh "$T"; then
+    printf 'Existing node found: keeping its keys, tokens and ledger.\n'
+  else
+    printf '\nExisting node found, but no tokens file at %s. Keeping the node key and creating\n' "$T"
+    printf 'new tokens; they are shown ONCE, store them now.\n'
+    docker compose run --rm --no-deps agentxdr init node
+  fi
 elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(ls -A /data) && [ -z "$L" ]'; then
   die "the agentxdr-data volume holds files (or cannot be listed) but there is no node key at $D/node.key. Not starting a new identity over them: point AGENTXDR_DATA_DIR at the old node's folder under /data, or remove the volume yourself if its files are not needed."
 else

@@ -166,7 +166,26 @@ def test_install_checks_paths_with_the_verified_image_and_never_inits_over_files
     check = script.index("# BEGIN path-check")
     assert script.index("cosign verify") < script.index("docker compose pull --quiet") < check
     key = script.index('test -f "$1/node' + '.key"')
+    assert script.index("-c 'test -f \"$1\"' sh \"$T\"", key) < script.index("ls -A /data")
     guard = script.index("ls -A /data")
-    init = script.index("agentxdr init node\n", check)
+    init = script.rindex("agentxdr init node\n")
     assert check < key < guard < init
     assert "Not starting a new identity over them" in script
+
+
+def test_install_refuses_a_multi_line_path_setting(tmp_path):
+    r = _path_check(tmp_path, {"AGENTXDR_DATA_DIR": "/data/a\n/data/b"})
+    assert r.returncode == 1
+    assert "more than one line" in r.stderr
+
+
+def test_install_follows_symlinks_inside_the_container(tmp_path):
+    # The probe resolves paths where the app runs, so a symlink out of the volume is caught.
+    script = (ROOT / "install.sh").read_text()
+    probe = script.split("NODE_PATHS='", 1)[1].split("'\n", 1)[0]
+    assert 'readlink -f -- "$d"' in probe and 'readlink -f -- "$t"' in probe
+
+
+def test_install_creates_missing_tokens_for_an_existing_node():
+    script = (ROOT / "install.sh").read_text()
+    assert "Existing node found, but no tokens file at" in script

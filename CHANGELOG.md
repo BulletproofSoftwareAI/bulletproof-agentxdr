@@ -23,7 +23,11 @@ A hotfix cut from 0.4.6.
 - **`install.sh` looks for the node key in the node's own data folder, and never starts a
   new node on a data volume that already holds files.** If there is no key at
   `<data folder>/node.key` but the volume is not empty (or cannot be listed), it stops
-  instead of creating a new identity and ledger beside the old ones.
+  instead of creating a new identity and ledger beside the old ones. If the key is there
+  but the tokens file is not, it keeps the key and creates new tokens (shown once). Paths
+  are resolved inside the container, so a symlink out of the volume is refused and a
+  relative path that lands under `/data` is accepted; a setting that spans several lines
+  is refused.
 
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 

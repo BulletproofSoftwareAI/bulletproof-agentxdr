@@ -28,6 +28,9 @@ AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
 AGENTXDR_TOKENS_FILE   this node's API tokens (default <data dir>/tokens.yaml)
+AGENTXDR_STATE_ROOT    when set, the node key, privacy key, ledger and tokens file must
+                    resolve under this folder, on its mount, or the node refuses to
+                    start (the image sets /data, its volume; unset = no check)
 AGENTXDR_JUDGE_URL     Ollama base url for the tier-3 judge (unset = judge off)
 AGENTXDR_JUDGE_MODEL   model the judge uses (default llama3.2)
 AGENTXDR_JUDGE_TIMEOUT_S  seconds per judge call (default 20)
@@ -121,6 +124,49 @@ def _env(name: str, default: str | None = None) -> str | None:
     return value if value else default
 
 
+def _device(path: str) -> int:
+    return os.stat(path).st_dev
+
+
+def _nearest_existing(path: str) -> str:
+    while not os.path.lexists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path
+
+
+def check_state_root(root: str, paths: dict[str, Path]) -> None:
+    """Refuse state files that would not land on the state root's own mount.
+
+    Each path is resolved as the OS will open it: relative to the working folder, through
+    every symlink that exists, with missing folders kept as written. It must then be the
+    root or under it, and the deepest part that exists must be on the root's mount (a
+    tmpfs or other mount nested under the root is refused). Raises ``ValueError``."""
+    if "\n" in root:
+        raise ValueError("AGENTXDR_STATE_ROOT contains a line break")
+    real_root = os.path.realpath(root)
+    if not os.path.isdir(real_root):
+        raise ValueError(f"AGENTXDR_STATE_ROOT {root!r} is not a folder")
+    root_dev = _device(real_root)
+    for what, path in paths.items():
+        text = os.fspath(path)
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"the {what} path contains a line break: {text!r}")
+        real = os.path.realpath(text)
+        if os.path.commonpath([real, real_root]) != real_root:
+            raise ValueError(
+                f"the {what} resolves to {real}, outside {real_root} (AGENTXDR_STATE_ROOT); "
+                f"it would be lost when the container is replaced. Set AGENTXDR_DATA_DIR "
+                f"(and AGENTXDR_TOKENS_FILE, if set) to a path under {real_root}.")
+        if _device(_nearest_existing(real)) != root_dev:
+            raise ValueError(
+                f"the {what} resolves to {real}, which is on a different mount from "
+                f"{real_root} (AGENTXDR_STATE_ROOT); its files would not be shared with "
+                f"the running node. Use a folder on the {real_root} mount itself.")
+
+
 def _default_data_dir() -> Path:
     """``.agentxdr``; an existing pre-0.4.0 ``.agentdr`` is kept when ``.agentxdr`` is absent."""
     new, old = Path(".agentxdr"), Path(".agentdr")
@@ -186,6 +232,15 @@ class Config:
     @property
     def tokens_path(self) -> Path:
         return self.tokens_file or self.data_dir / "tokens.yaml"
+
+    def check_state_paths(self) -> None:
+        """Apply ``AGENTXDR_STATE_ROOT`` (if set) to every state file; ``ValueError`` if one is off it."""
+        root = _env("STATE_ROOT")
+        if root:
+            check_state_root(root, {
+                "data folder": self.data_dir, "node key": self.key_path,
+                "privacy key": self.privacy_key_path, "ledger": self.ledger_path,
+                "tokens file": self.tokens_path})
 
     @classmethod
     def from_env(cls) -> "Config":

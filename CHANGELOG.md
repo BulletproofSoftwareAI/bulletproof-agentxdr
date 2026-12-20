@@ -8,6 +8,14 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
+- **The node refuses to start with its state off the data volume, however it is
+  started.** The image sets `AGENTXDR_STATE_ROOT=/data`; `init`, `token`, `serve` and
+  `verify-ledger` then check that the data folder, node key, privacy key, ledger and
+  tokens file all resolve under `/data`, on that mount, following symlinks (through
+  folders that do not exist yet) and relative paths, and stop with exit code 2
+  otherwise. This covers a plain `docker compose up -d` or `run`, which never goes
+  through `install.sh`'s check. (#25)
+
 - **Main installs the latest release, 0.4.7, and its installer check.** The
   `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
   the node's files land instead, so a node under `/data/node` is never moved);

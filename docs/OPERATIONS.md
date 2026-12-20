@@ -45,7 +45,9 @@ reaches the container as written, the pre-0.4.0 `AGENTDR_` names included. A ser
 `env_file` you add in an override is read after it and wins. Three groups need care:
 - Leave `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset, or set them to paths under
   `/data`: anywhere else the node key, tokens and ledger are lost when the container is
-  replaced, and `install.sh` refuses to go on.
+  replaced. `install.sh` refuses to go on, and the node itself refuses to start: the
+  image sets `AGENTXDR_STATE_ROOT=/data`, and every state file must resolve under it,
+  on that mount (symlinks followed).
 - The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
   does not install; its compose file keeps `AGENTXDR_MEMGRAPH_URI` empty. With your own
   image, set it in a `compose.override.yaml`.

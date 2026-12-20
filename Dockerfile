@@ -8,7 +8,7 @@ FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c9
 
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
-    AGENTXDR_DATA_DIR=/data
+    AGENTXDR_DATA_DIR=/data AGENTXDR_STATE_ROOT=/data
 
 # Debian security fixes published after the pinned base (the release scan fails on any
 # fixable HIGH or CRITICAL left in the image).

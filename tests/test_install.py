@@ -168,7 +168,7 @@ def test_install_checks_paths_with_the_verified_image_and_never_inits_over_files
     key = script.index('test -f "$1/node' + '.key"')
     assert script.index("-c 'test -f \"$1\"' sh \"$T\"", key) < script.index("ls -A /data")
     guard = script.index("ls -A /data")
-    init = script.rindex("agentxdr init node\n")
+    init = script.rindex("init_node '")  # the first-start call; the function runs `agentxdr init node`
     assert check < key < guard < init
     assert "Not starting a new identity over them" in script
 
@@ -197,3 +197,129 @@ def test_install_restarts_the_service_after_creating_tokens():
     script = (ROOT / "install.sh").read_text()
     assert "NEW_TOKENS=1" in script
     assert 'if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate' in script
+
+
+DOCKER_STUB = '''#!{python}
+# Stands in for `docker compose` as install.sh calls it. The data volume is $FAKE_DATA:
+# programs run with --entrypoint sh see it at /data. `init node` creates the node and
+# prints tokens the way the app does.
+import os, subprocess, sys
+args, data = sys.argv[1:], os.environ["FAKE_DATA"]
+log = open(os.environ["FAKE_LOG"], "a")
+assert args[0] == "compose", args
+args = args[1:]
+if args[0] == "version":
+    print("2.29.1" if "--short" in args else "Docker Compose version v2.29.1")
+    sys.exit(0)
+log.write(" ".join(args) + "\\n")
+if args[0] in ("pull", "up"):
+    sys.exit(0)
+assert args[0] == "run", args
+args, entrypoint = args[1:], None
+while args[0] != "agentxdr":
+    if args[0] == "--entrypoint":
+        entrypoint, args = args[1], args[2:]
+    else:
+        args = args[1:]
+args = args[1:]
+if entrypoint is None:
+    assert args == ["init", "node"], args
+    os.makedirs(data, exist_ok=True)
+    for name in ("node.key", "tokens.yaml"):
+        open(os.path.join(data, name), "w").close()
+    print("created node key at /data/node.key")
+    print("tokens (shown once, stored only as hashes):")
+    print("  collector  [ingest]    adr_COLLECTOR_TOKEN")
+    print("  operator   [operator]  adr_OPERATOR_TOKEN")
+    sys.exit(0)
+assert entrypoint == "sh" and args[0] == "-c", args
+to_fake = lambda s: s.replace("/data", data)
+env = {{**os.environ, "AGENTXDR_DATA_DIR": "/data"}}  # the image's own default
+sys.exit(subprocess.run(["sh", "-c", to_fake(args[1]), *map(to_fake, args[2:])], env=env).returncode)
+'''
+
+
+def _install(tmp_path, *args, data=None):
+    """Runs install.sh end to end against stub `docker` and `curl`; the volume is ``data``."""
+    import os
+    import subprocess
+    import sys
+    stubs = tmp_path / "stubs"
+    stubs.mkdir(exist_ok=True)
+    (stubs / "docker").write_text(DOCKER_STUB.format(python=sys.executable))
+    (stubs / "curl").write_text("#!/bin/sh\nexit 0\n")
+    for stub in ("docker", "curl"):
+        (stubs / stub).chmod(0o755)
+    if data is None:  # an empty volume, as Docker creates it
+        data = tmp_path / "volume"
+        data.mkdir(exist_ok=True)
+    log = tmp_path / "docker.log"
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
+    env = {**clean, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path),
+           "AGENTXDR_HOME": str(tmp_path / "home"), "AGENTXDR_SKIP_VERIFY": "1",
+           "FAKE_DATA": str(data), "FAKE_LOG": str(log)}
+    r = subprocess.run(["sh", str(ROOT / "install.sh"), *args], cwd=tmp_path, capture_output=True,
+                       text=True, env=env)
+    return r, (log.read_text() if log.exists() else "")
+
+
+def test_install_prints_first_run_tokens_once_without_tokens_out(tmp_path):
+    r, log = _install(tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "These tokens are shown ONCE" in r.stdout and "adr_OPERATOR_TOKEN" in r.stdout
+    assert "run --rm --no-deps agentxdr init node" in log
+
+
+def test_install_writes_first_run_tokens_to_the_tokens_out_file(tmp_path):
+    # bulletproofsoftware#176: automation logs the installer's output, so with --tokens-out
+    # the tokens go to a 0600 file and the output names only the file.
+    r, log = _install(tmp_path, "--tokens-out", "first-run-tokens")
+    assert r.returncode == 0, r.stderr
+    out = tmp_path / "first-run-tokens"
+    assert "adr_" not in r.stdout + r.stderr
+    assert f"First-run tokens written to {out} (mode 0600)" in r.stdout
+    assert "adr_COLLECTOR_TOKEN" in out.read_text() and "adr_OPERATOR_TOKEN" in out.read_text()
+    assert oct(out.stat().st_mode & 0o777) == "0o600"
+    assert "run --rm --no-deps -T agentxdr init node" in log  # no terminal: plain lines in the file
+
+
+def test_install_writes_new_tokens_for_an_existing_node_to_the_tokens_out_file(tmp_path):
+    (tmp_path / "volume").mkdir()
+    (tmp_path / "volume" / "node.key").write_text("")
+    r, _ = _install(tmp_path, "--tokens-out=tokens.txt")
+    assert r.returncode == 0, r.stderr
+    assert "no tokens file at /data/tokens.yaml" in r.stdout and "adr_" not in r.stdout
+    assert "adr_OPERATOR_TOKEN" in (tmp_path / "tokens.txt").read_text()
+
+
+def test_install_writes_no_tokens_out_file_when_the_node_keeps_its_tokens(tmp_path):
+    (tmp_path / "volume").mkdir()
+    for name in ("node.key", "tokens.yaml"):
+        (tmp_path / "volume" / name).write_text("")
+    r, log = _install(tmp_path, "--tokens-out", "tokens.txt")
+    assert r.returncode == 0, r.stderr
+    assert "Existing node found: keeping" in r.stdout
+    assert not (tmp_path / "tokens.txt").exists() and "init node" not in log
+
+
+def test_install_refuses_a_tokens_out_file_or_link_that_already_exists(tmp_path):
+    (tmp_path / "old").write_text("keep me\n")
+    (tmp_path / "link").symlink_to(tmp_path / "elsewhere")
+    for name in ("old", "link"):
+        r, log = _install(tmp_path, "--tokens-out", name)
+        assert r.returncode == 1, name
+        assert "already exists; no tokens were created" in r.stderr, name
+        assert "init node" not in log, name
+    assert (tmp_path / "old").read_text() == "keep me\n"
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_install_rejects_unknown_arguments_before_doing_anything(tmp_path):
+    for args, message in ((["--token-out", "x"], "unknown option: --token-out"),
+                          (["--tokens-out"], "--tokens-out needs a file name"),
+                          (["--tokens-out="], "--tokens-out needs a file name"),
+                          (["install"], "unknown option: install")):
+        r, log = _install(tmp_path, *args)
+        assert r.returncode == 1, args
+        assert message in r.stderr, args
+        assert log == "" and not (tmp_path / "home").exists(), args

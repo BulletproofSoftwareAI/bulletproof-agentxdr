@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import tempfile
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,9 +110,16 @@ def add_token(path: str | os.PathLike, name: str, roles: list[str]) -> str:
     doc = {"tokens": [{"name": e.name, "sha256": e.sha256.hex(), "roles": sorted(e.roles)}
                       for e in existing.entries]}
     doc["tokens"].append({"name": name, "sha256": digest, "roles": sorted(roles)})
-    tmp = p.with_suffix(p.suffix + ".tmp")
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(p)
+    # A fresh, exclusive temp file beside the store (created 0600): a stale or planted
+    # "<name>.tmp" link can't redirect the write, and the rename stays on the store's folder.
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(yaml.safe_dump(doc, sort_keys=False))
+        os.replace(tmp, p)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
     return token

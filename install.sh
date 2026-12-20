@@ -28,6 +28,25 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
+# BEGIN path-check
+# compose.yaml fixes the node's data at /data and its tokens at /data/tokens.yaml. A
+# settings file that points them elsewhere (0.4.6 honoured it) would make this upgrade
+# start a new identity and ledger and leave the old ones unused, so stop instead.
+if [ -f .env ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#export }
+    k=${line%%=*}; v=${line#*=}
+    [ "$k" != "$line" ] || continue
+    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+    case "$k" in
+      AGENTXDR_DATA_DIR|AGENTDR_DATA_DIR) want=/data ;;
+      AGENTXDR_TOKENS_FILE|AGENTDR_TOKENS_FILE) want=/data/tokens.yaml ;;
+      *) continue ;;
+    esac
+    [ -z "$v" ] || [ "$v" = "$want" ] || die "$HOME_DIR/.env sets $k=$v, but the node's files now always live at $want. Move the keys, tokens and ledger there (inside the agentxdr-data volume), remove that line, and run install.sh again."
+  done < .env
+fi
+# END path-check
 cat > compose.yaml <<'COMPOSE'
 # AgentXDR, standalone. `sh install.sh` writes this file and runs it; or by hand:
 #   docker compose run --rm agentxdr init node   # once: keys, ledger, first tokens (printed once)
@@ -56,6 +75,7 @@ services:
       AGENTXDR_DATA_DIR: /data
       AGENTXDR_TOKENS_FILE: /data/tokens.yaml
       AGENTXDR_MEMGRAPH_URI: ""
+      AGENTDR_MEMGRAPH_URI: ""
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}

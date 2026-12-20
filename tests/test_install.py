@@ -102,7 +102,7 @@ def test_compose_environment_is_unchanged_from_0_4_5():
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
             "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
-            "AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTXDR_MEMGRAPH_URI"}
+            "AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTXDR_MEMGRAPH_URI", "AGENTDR_MEMGRAPH_URI"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -126,3 +126,30 @@ def test_compose_pins_the_data_paths_and_memgraph_off_over_the_env_file():
         assert env["AGENTXDR_DATA_DIR"] == "/data"
         assert env["AGENTXDR_TOKENS_FILE"] == "/data/tokens.yaml"
         assert env["AGENTXDR_MEMGRAPH_URI"] == ""
+        assert env["AGENTDR_MEMGRAPH_URI"] == ""
+
+
+def _path_check(tmp_path, settings):
+    import subprocess
+    script = (ROOT / "install.sh").read_text()
+    block = script.split("# BEGIN path-check\n", 1)[1].split("# END path-check\n", 1)[0]
+    (tmp_path / ".env").write_text(settings)
+    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\nHOME_DIR=.\n" + block
+    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True)
+
+
+def test_install_refuses_a_settings_file_that_moves_the_node_files(tmp_path):
+    # Upgrading a 0.4.6 node whose settings file put its data elsewhere must not silently
+    # start a new identity and ledger at /data.
+    for line in ("AGENTXDR_DATA_DIR=/data/node", "export AGENTDR_DATA_DIR='/srv/x'",
+                 'AGENTXDR_TOKENS_FILE="/tmp/t.yaml"', "AGENTDR_TOKENS_FILE=/data/other.yaml"):
+        r = _path_check(tmp_path, "AGENTXDR_MODE=enforce\n" + line + "\n")
+        assert r.returncode == 1, line
+        assert "now always live at" in r.stderr, line
+
+
+def test_install_accepts_the_default_or_unset_node_paths(tmp_path):
+    for text in ("", "AGENTXDR_MODE=enforce\n", "AGENTXDR_DATA_DIR=/data\nAGENTXDR_TOKENS_FILE=/data/tokens.yaml\n",
+                 "AGENTXDR_DATA_DIR=\n# AGENTXDR_DATA_DIR=/elsewhere\n", "AGENTXDR_DATA_DIR=/data"):
+        r = _path_check(tmp_path, text)
+        assert r.returncode == 0, (text, r.stderr)

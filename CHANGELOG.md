@@ -4,24 +4,26 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## 0.4.7 — 2026-12-20 — the settings file cannot move the node key
+## 0.4.7 — 2026-12-20 — the installer keeps the node's files on the data volume
 
 A hotfix cut from 0.4.6.
 
 ### Fixed
 
-- **The standalone compose file pins `AGENTXDR_DATA_DIR=/data`,
-  `AGENTXDR_TOKENS_FILE=/data/tokens.yaml` and an empty `AGENTXDR_MEMGRAPH_URI`** under
-  `environment:`, which wins over the `.env` file that 0.4.6 loads as an `env_file`. In
-  0.4.6, a data path set in `.env` would have put the node key and tokens in the init
-  container's temporary storage, where they are lost, and a Memgraph URI would have
-  selected a driver the image lacks. The values are the ones the image already used. (#23)
-  The legacy `AGENTDR_MEMGRAPH_URI` is pinned empty too.
-- **`install.sh` refuses to upgrade a node whose settings point `AGENTXDR_DATA_DIR` or
-  `AGENTXDR_TOKENS_FILE` (or their `AGENTDR_` names) anywhere other than `/data` and
-  `/data/tokens.yaml`.** Without the check, a 0.4.6 node that kept its files at, for
-  example, `/data/node` would start with a new identity and ledger. The message says how to
-  move the files and run the installer again. It reads the deployed container's recorded settings (no image is run for this), so `.env`, override files and service env files all count. It also never starts a new node on a data volume that already holds files.
+- **`install.sh` refuses a data folder or tokens file that is not on the `agentxdr-data`
+  volume.** Since 0.4.6 loads the `.env` file beside the compose file as an `env_file`, an
+  `AGENTXDR_DATA_DIR` or `AGENTXDR_TOKENS_FILE` set there reaches the app. Pointed outside
+  `/data` (or set empty, which means the app's relative default), it put the node key,
+  tokens and ledger in the container's own storage, lost when the container is replaced,
+  while the installer still looked for `/data/node.key`. The installer now asks the image
+  it has just pinned and checked where the app will put them, resolving the settings as
+  the app does (current name, then the old `AGENTDR_` name), and stops with a message when
+  either is off the volume. A folder under `/data`, such as `/data/node`, is kept as it is:
+  nothing is pinned, so an upgrade never moves a node's files. (#23)
+- **`install.sh` looks for the node key in the node's own data folder, and never starts a
+  new node on a data volume that already holds files.** If there is no key at
+  `<data folder>/node.key` but the volume is not empty (or cannot be listed), it stops
+  instead of creating a new identity and ledger beside the old ones.
 
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 

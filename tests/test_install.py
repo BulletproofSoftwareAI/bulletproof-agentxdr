@@ -101,8 +101,7 @@ def test_compose_environment_is_unchanged_from_0_4_5():
         assert set(svc["environment"]) == {
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
-            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
-            "AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTXDR_MEMGRAPH_URI", "AGENTDR_MEMGRAPH_URI"}
+            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -118,66 +117,56 @@ def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatc
 
 
 
-def test_compose_pins_the_data_paths_and_memgraph_off_over_the_env_file():
-    # The env_file delivers whatever the settings file holds; an AGENTXDR_DATA_DIR there
-    # would put the node key in the container's tmpfs and lose it. environment: wins.
-    for svc in _compose_services():
-        env = svc["environment"]
-        assert env["AGENTXDR_DATA_DIR"] == "/data"
-        assert env["AGENTXDR_TOKENS_FILE"] == "/data/tokens.yaml"
-        assert env["AGENTXDR_MEMGRAPH_URI"] == ""
-        assert env["AGENTDR_MEMGRAPH_URI"] == ""
-
-
-def _path_check(tmp_path, env_lines, existing=True):
-    # Runs the installer's path check with Docker stood in for: `compose ps` reports a
-    # container when `existing`, and `inspect` prints env_lines as Docker records them.
+def _path_check(tmp_path, env):
+    # Runs the installer's path check with `docker compose run` stood in for by running the
+    # probe under `env`, which is what the pinned, verified image would see.
+    import os
     import subprocess
     script = (ROOT / "install.sh").read_text()
     block = script.split("# BEGIN path-check\n", 1)[1].split("# END path-check\n", 1)[0]
-    (tmp_path / "env.txt").write_text("".join(l + "\n" for l in env_lines))
-    fake = 'docker() { if [ "$1" = compose ]; then %s; else cat env.txt; fi; }\n' % (
-        "echo abc123" if existing else ":")
-    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\n" + fake + block
-    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True)
+    fake = 'docker() { for a; do s=$a; done; sh -c "$s"; }\n'
+    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\n" + fake + block + 'echo "D=$D T=$T"\n'
+    clean = {k: v for k, v in os.environ.items() if "DATA_DIR" not in k and "TOKENS_FILE" not in k}
+    image = {"AGENTXDR_DATA_DIR": "/data"}  # the image's own default
+    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True,
+                          env={**clean, **image, **env})
 
 
-IMAGE_ENV = ["PATH=/usr/bin", "AGENTXDR_DATA_DIR=/data"]
+def test_install_refuses_node_files_off_the_data_volume(tmp_path):
+    for env in ({"AGENTXDR_DATA_DIR": "/tmp/agentxdr"}, {"AGENTXDR_DATA_DIR": ""},
+                {"AGENTXDR_DATA_DIR": "", "AGENTDR_DATA_DIR": "/srv/x"},
+                {"AGENTXDR_TOKENS_FILE": "/tmp/t.yaml"}, {"AGENTDR_TOKENS_FILE": "/etc/t.yaml"},
+                {"AGENTXDR_DATA_DIR": "/data/../etc"}):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 1, env
+        assert "not on the agentxdr-data volume" in r.stderr, env
 
 
-def test_install_refuses_an_upgrade_that_would_move_the_node_files(tmp_path):
-    # Upgrading a node whose deployed settings put its files elsewhere must not silently
-    # start a new identity and ledger at /data.
-    for extra in (["AGENTXDR_DATA_DIR=/data/node"], ["AGENTXDR_DATA_DIR=", "AGENTDR_DATA_DIR=/srv/x"],
-                  ["AGENTXDR_TOKENS_FILE=/tmp/t.yaml"], ["AGENTDR_TOKENS_FILE=/data/other.yaml"],
-                  ["AGENTXDR_DATA_DIR="]):
-        r = _path_check(tmp_path, IMAGE_ENV + extra)
-        assert r.returncode == 1, extra
-        assert "always live at /data" in r.stderr, extra
+def test_install_keeps_whatever_the_node_uses_on_the_volume(tmp_path):
+    # No path is pinned: an upgrade keeps the node's own folder, so nothing is stranded.
+    for env, want in (({}, "D=/data T=/data/tokens.yaml"),
+                      ({"AGENTXDR_DATA_DIR": "/data/node"}, "D=/data/node T=/data/node/tokens.yaml"),
+                      ({"AGENTXDR_DATA_DIR": "/data/"}, "D=/data/ T=/data//tokens.yaml"),
+                      ({"AGENTXDR_TOKENS_FILE": "/data/operator.yaml"}, "D=/data T=/data/operator.yaml"),
+                      ({"AGENTXDR_TOKENS_FILE": "", "AGENTDR_TOKENS_FILE": "/data/old.yaml"},
+                       "D=/data T=/data/old.yaml")):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 0, (env, r.stderr)
+        assert want in r.stdout, (env, r.stdout)
 
 
-def test_install_accepts_the_default_paths_however_spelled(tmp_path):
-    for extra in ([], ["AGENTXDR_DATA_DIR=/data/"], ["AGENTXDR_TOKENS_FILE=/data/./tokens.yaml"],
-                  ["AGENTXDR_TOKENS_FILE="], ["AGENTDR_DATA_DIR=/srv/old"],
-                  ["AGENTXDR_TOKENS_FILE=/data/tokens.yaml", "AGENTDR_TOKENS_FILE=/data/old.yaml"]):
-        r = _path_check(tmp_path, IMAGE_ENV + extra)
-        assert r.returncode == 0, (extra, r.stderr)
+def test_compose_pins_no_node_path():
+    for svc in _compose_services():
+        for var in ("AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTDR_DATA_DIR", "AGENTDR_TOKENS_FILE"):
+            assert var not in svc["environment"], var
 
 
-def test_install_skips_the_path_check_without_a_deployed_container(tmp_path):
-    r = _path_check(tmp_path, IMAGE_ENV + ["AGENTXDR_DATA_DIR=/data/node"], existing=False)
-    assert r.returncode == 0, r.stderr
-
-
-def test_install_reads_container_metadata_and_never_runs_an_image_for_the_path_check():
-    block = (ROOT / "install.sh").read_text().split("# BEGIN path-check\n", 1)[1].split("# END path-check\n", 1)[0]
-    assert "docker inspect" in block and "compose ps -a" in block
-    assert "compose run" not in block and "docker run" not in block and "pull" not in block
-
-
-def test_install_will_not_start_a_new_node_over_a_volume_that_holds_files():
+def test_install_checks_paths_with_the_verified_image_and_never_inits_over_files():
     script = (ROOT / "install.sh").read_text()
-    init = script.index("agentxdr init node\n", script.index("# END path-check"))
+    check = script.index("# BEGIN path-check")
+    assert script.index("cosign verify") < script.index("docker compose pull --quiet") < check
+    key = script.index('test -f "$1/node' + '.key"')
     guard = script.index("ls -A /data")
-    assert script.index("cosign verify") < guard < init
-    assert "not starting a new identity over them" in script.lower()
+    init = script.index("agentxdr init node\n", check)
+    assert check < key < guard < init
+    assert "Not starting a new identity over them" in script

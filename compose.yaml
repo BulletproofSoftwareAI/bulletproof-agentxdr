@@ -7,7 +7,7 @@
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.7}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.8}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"

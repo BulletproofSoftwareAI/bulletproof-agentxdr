@@ -8,15 +8,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
-- **The node refuses to start with its state off the data volume, however it is
-  started.** The image sets `AGENTXDR_STATE_ROOT=/data`; `init`, `token`, `serve` and
-  `verify-ledger` then check that the data folder, node key, privacy key, ledger and
-  tokens file all resolve under `/data`, on that mount, following symlinks (through
-  folders that do not exist yet) and relative paths, and stop with exit code 2
-  otherwise. This covers a plain `docker compose up -d` or `run`, which never goes
-  through `install.sh`'s check. (#25)
-
-- **Main installs the latest release, 0.4.7, and its installer check.** The
+- **Main installs the latest release, 0.4.8, with 0.4.7's installer check and 0.4.8's
+  startup guard (#25).** The
   `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
   the node's files land instead, so a node under `/data/node` is never moved);
   `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
@@ -273,6 +266,20 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `operator` contain token there still freezes, but release fails (502, the class stays frozen).
   Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
   contain token works for both freeze and release only with brokers 0.4.0 and older.
+
+## 0.4.8 — 2026-12-20 — the node refuses to start with its state off the data volume
+
+A hotfix cut from 0.4.7.
+
+### Fixed
+
+- **The node refuses to start with its state off the data volume, however it is
+  started.** The image sets `AGENTXDR_STATE_ROOT=/data`; `init`, `token`, `serve` and
+  `verify-ledger` then check that the data folder, node key, privacy key, ledger and
+  tokens file all resolve under `/data`, on that mount, following symlinks (through
+  folders that do not exist yet) and relative paths, and stop with exit code 2
+  otherwise. This covers a plain `docker compose up -d` or `run`, which never goes
+  through `install.sh`'s check. (#25, #26)
 
 ## 0.4.7 — 2026-12-20 — the installer keeps the node's files on the data volume
 

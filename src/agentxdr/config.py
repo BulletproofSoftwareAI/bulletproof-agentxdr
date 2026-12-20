@@ -57,6 +57,7 @@ AGENTXDR_CONSOLE_ORIGINS  comma-separated exact origins (scheme://host[:port])
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -128,6 +129,36 @@ def _device(path: str) -> int:
     return os.stat(path).st_dev
 
 
+def _mount_points() -> list[str] | None:
+    """Mount points from ``/proc/self/mountinfo`` (field 5, octal escapes decoded); None off Linux."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    points = []
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) > 4:
+            points.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+    return points
+
+
+def _mount(path: str):
+    """The mount ``path`` is on: its mount point where mountinfo exists, else its device.
+
+    Two mounts backed by the same filesystem share a device number, so the mount point is
+    the reliable identity on Linux; the device is the fallback elsewhere."""
+    points = _mount_points()
+    if points is None:
+        return ("dev", _device(path))
+    best = "/"
+    for point in points:
+        if (path == point or path.startswith(point.rstrip("/") + "/")) and len(point) > len(best):
+            best = point
+    return ("mount", best)
+
+
 def _nearest_existing(path: str) -> str:
     while not os.path.lexists(path):
         parent = os.path.dirname(path)
@@ -142,29 +173,42 @@ def check_state_root(root: str, paths: dict[str, Path]) -> None:
 
     Each path is resolved as the OS will open it: relative to the working folder, through
     every symlink that exists, with missing folders kept as written. It must then be the
-    root or under it, and the deepest part that exists must be on the root's mount (a
-    tmpfs or other mount nested under the root is refused). Raises ``ValueError``."""
+    root or under it, and the deepest part that exists must be on the root's own mount (a
+    tmpfs, volume or bind mount nested under the root is refused). For a file, the folder
+    it is written in must pass too, since files are replaced by writing a sibling and
+    renaming it over the name as given. Raises ``ValueError``."""
     if "\n" in root:
         raise ValueError("AGENTXDR_STATE_ROOT contains a line break")
     real_root = os.path.realpath(root)
     if not os.path.isdir(real_root):
         raise ValueError(f"AGENTXDR_STATE_ROOT {root!r} is not a folder")
-    root_dev = _device(real_root)
+    root_mount = _mount(real_root)
     for what, path in paths.items():
         text = os.fspath(path)
         if "\n" in text or "\r" in text:
             raise ValueError(f"the {what} path contains a line break: {text!r}")
-        real = os.path.realpath(text)
-        if os.path.commonpath([real, real_root]) != real_root:
-            raise ValueError(
-                f"the {what} resolves to {real}, outside {real_root} (AGENTXDR_STATE_ROOT); "
-                f"it would be lost when the container is replaced. Set AGENTXDR_DATA_DIR "
-                f"(and AGENTXDR_TOKENS_FILE, if set) to a path under {real_root}.")
-        if _device(_nearest_existing(real)) != root_dev:
-            raise ValueError(
-                f"the {what} resolves to {real}, which is on a different mount from "
-                f"{real_root} (AGENTXDR_STATE_ROOT); its files would not be shared with "
-                f"the running node. Use a folder on the {real_root} mount itself.")
+        checks = [(what, text)]
+        if what != "data folder":
+            # As given, not normalized: the OS follows a link before a "..", so must we.
+            checks.append((f"folder the {what} is written in", os.path.dirname(text) or "."))
+        for label, candidate in checks:
+            try:
+                real = os.path.realpath(candidate)
+                os.stat(_nearest_existing(real))  # surfaces a symlink loop (ELOOP)
+                outside = os.path.commonpath([real, real_root]) != real_root
+                other_mount = not outside and _mount(_nearest_existing(real)) != root_mount
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"the {label} ({candidate!r}) cannot be resolved: {exc}") from None
+            if outside:
+                raise ValueError(
+                    f"the {label} resolves to {real}, outside {real_root} (AGENTXDR_STATE_ROOT); "
+                    f"it would be lost when the container is replaced. Set AGENTXDR_DATA_DIR "
+                    f"(and AGENTXDR_TOKENS_FILE, if set) to a path under {real_root}.")
+            if other_mount:
+                raise ValueError(
+                    f"the {label} resolves to {real}, which is on a different mount from "
+                    f"{real_root} (AGENTXDR_STATE_ROOT); its files would not be shared with "
+                    f"the running node. Use a folder on the {real_root} mount itself.")
 
 
 def _default_data_dir() -> Path:
@@ -240,7 +284,7 @@ class Config:
             check_state_root(root, {
                 "data folder": self.data_dir, "node key": self.key_path,
                 "privacy key": self.privacy_key_path, "ledger": self.ledger_path,
-                "tokens file": self.tokens_path})
+                "tokens file": self.tokens_path, "feed cursor file": self.feeds_path})
 
     @classmethod
     def from_env(cls) -> "Config":

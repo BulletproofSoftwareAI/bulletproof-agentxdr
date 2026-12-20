@@ -17,11 +17,11 @@ A hotfix cut from 0.4.6.
   container's temporary storage, where they are lost, and a Memgraph URI would have
   selected a driver the image lacks. The values are the ones the image already used. (#23)
   The legacy `AGENTDR_MEMGRAPH_URI` is pinned empty too.
-- **`install.sh` refuses to upgrade a node whose `.env` points `AGENTXDR_DATA_DIR` or
+- **`install.sh` refuses to upgrade a node whose settings point `AGENTXDR_DATA_DIR` or
   `AGENTXDR_TOKENS_FILE` (or their `AGENTDR_` names) anywhere other than `/data` and
   `/data/tokens.yaml`.** Without the check, a 0.4.6 node that kept its files at, for
   example, `/data/node` would start with a new identity and ledger. The message says how to
-  move the files and run the installer again.
+  move the files and run the installer again. It asks the current container, so `.env`, override files and service env files all count.
 
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 

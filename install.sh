@@ -29,22 +29,19 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
 # BEGIN path-check
-# compose.yaml fixes the node's data at /data and its tokens at /data/tokens.yaml. A
-# settings file that points them elsewhere (0.4.6 honoured it) would make this upgrade
-# start a new identity and ledger and leave the old ones unused, so stop instead.
-if [ -f .env ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=${line#export }
-    k=${line%%=*}; v=${line#*=}
-    [ "$k" != "$line" ] || continue
-    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
-    case "$k" in
-      AGENTXDR_DATA_DIR|AGENTDR_DATA_DIR) want=/data ;;
-      AGENTXDR_TOKENS_FILE|AGENTDR_TOKENS_FILE) want=/data/tokens.yaml ;;
-      *) continue ;;
-    esac
-    [ -z "$v" ] || [ "$v" = "$want" ] || die "$HOME_DIR/.env sets $k=$v, but the node's files now always live at $want. Move the keys, tokens and ledger there (inside the agentxdr-data volume), remove that line, and run install.sh again."
-  done < .env
+# compose.yaml fixes the node's data at /data and its tokens at /data/tokens.yaml. An
+# existing install whose settings (its .env, an override file, an env_file) put them
+# elsewhere would, after this upgrade, start a new identity and ledger and leave the old
+# ones unused, so stop instead. The current container is asked, so Compose's own parsing,
+# override files and the current-name-before-old-name fallback all apply.
+NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-/data}}; printf "%s\n%s\n" "$d" "${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-$d/tokens.yaml}}"'
+if [ -f compose.yaml ]; then
+  CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") \
+    || die "cannot read the current node's settings with docker compose in $HOME_DIR; not upgrading"
+  CUR_DATA=$(printf '%s\n' "$CUR" | sed -n 1p)
+  CUR_TOKENS=$(printf '%s\n' "$CUR" | sed -n 2p)
+  { [ "$CUR_DATA" = /data ] && [ "$CUR_TOKENS" = /data/tokens.yaml ]; } \
+    || die "the current node keeps its data at $CUR_DATA and its tokens at $CUR_TOKENS, but from 0.4.7 they always live at /data and /data/tokens.yaml. Move the keys, tokens and ledger there (inside the agentxdr-data volume), remove the setting that moves them, and run install.sh again."
 fi
 # END path-check
 cat > compose.yaml <<'COMPOSE'

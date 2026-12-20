@@ -129,27 +129,39 @@ def test_compose_pins_the_data_paths_and_memgraph_off_over_the_env_file():
         assert env["AGENTDR_MEMGRAPH_URI"] == ""
 
 
-def _path_check(tmp_path, settings):
+def _path_check(tmp_path, env, existing=True):
+    # Runs the installer's path check with `docker compose run` stood in for by running the
+    # probe under `env`, which is what the current container would see.
+    import os
     import subprocess
     script = (ROOT / "install.sh").read_text()
     block = script.split("# BEGIN path-check\n", 1)[1].split("# END path-check\n", 1)[0]
-    (tmp_path / ".env").write_text(settings)
-    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\nHOME_DIR=.\n" + block
-    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True)
+    if existing:
+        (tmp_path / "compose.yaml").write_text("services: {}\n")
+    fake = 'docker() { for a; do s=$a; done; sh -c "$s"; }\n'
+    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\nHOME_DIR=.\n" + fake + block
+    clean = {k: v for k, v in os.environ.items() if "DATA_DIR" not in k and "TOKENS_FILE" not in k}
+    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True, env={**clean, **env})
 
 
-def test_install_refuses_a_settings_file_that_moves_the_node_files(tmp_path):
-    # Upgrading a 0.4.6 node whose settings file put its data elsewhere must not silently
-    # start a new identity and ledger at /data.
-    for line in ("AGENTXDR_DATA_DIR=/data/node", "export AGENTDR_DATA_DIR='/srv/x'",
-                 'AGENTXDR_TOKENS_FILE="/tmp/t.yaml"', "AGENTDR_TOKENS_FILE=/data/other.yaml"):
-        r = _path_check(tmp_path, "AGENTXDR_MODE=enforce\n" + line + "\n")
-        assert r.returncode == 1, line
-        assert "now always live at" in r.stderr, line
+def test_install_refuses_an_upgrade_that_would_move_the_node_files(tmp_path):
+    # Upgrading a node whose settings put its files elsewhere must not silently start a new
+    # identity and ledger at /data.
+    for env in ({"AGENTXDR_DATA_DIR": "/data/node"}, {"AGENTDR_DATA_DIR": "/srv/x"},
+                {"AGENTXDR_TOKENS_FILE": "/tmp/t.yaml"}, {"AGENTDR_TOKENS_FILE": "/data/other.yaml"}):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 1, env
+        assert "always live at /data" in r.stderr, env
 
 
-def test_install_accepts_the_default_or_unset_node_paths(tmp_path):
-    for text in ("", "AGENTXDR_MODE=enforce\n", "AGENTXDR_DATA_DIR=/data\nAGENTXDR_TOKENS_FILE=/data/tokens.yaml\n",
-                 "AGENTXDR_DATA_DIR=\n# AGENTXDR_DATA_DIR=/elsewhere\n", "AGENTXDR_DATA_DIR=/data"):
-        r = _path_check(tmp_path, text)
-        assert r.returncode == 0, (text, r.stderr)
+def test_install_accepts_the_default_paths_and_a_shadowed_old_name(tmp_path):
+    for env in ({}, {"AGENTXDR_DATA_DIR": "/data"}, {"AGENTXDR_DATA_DIR": "", "AGENTXDR_TOKENS_FILE": ""},
+                {"AGENTXDR_TOKENS_FILE": "/data/tokens.yaml", "AGENTDR_TOKENS_FILE": "/data/old.yaml"},
+                {"AGENTXDR_DATA_DIR": "/data", "AGENTDR_DATA_DIR": "/srv/old"}):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 0, (env, r.stderr)
+
+
+def test_install_skips_the_path_check_on_a_first_install(tmp_path):
+    r = _path_check(tmp_path, {"AGENTXDR_DATA_DIR": "/data/node"}, existing=False)
+    assert r.returncode == 0, r.stderr

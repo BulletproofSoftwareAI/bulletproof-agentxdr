@@ -47,7 +47,8 @@ reaches the container as written, the pre-0.4.0 `AGENTDR_` names included. A ser
   `/data`: anywhere else the node key, tokens and ledger are lost when the container is
   replaced, and `install.sh` refuses to go on.
 - The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
-  does not install.
+  does not install; its compose file keeps `AGENTXDR_MEMGRAPH_URI` empty. With your own
+  image, set it in a `compose.override.yaml`.
 - `AGENTXDR_SIEM_SYSLOG_CA_FILE` is a path inside the container. Mount the bundle
   read-only, for example `- ./syslog-ca.pem:/run/syslog-ca.pem:ro` under `volumes:` in a
   `compose.override.yaml`, and set the setting to `/run/syslog-ca.pem`.

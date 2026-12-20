@@ -8,6 +8,11 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
+- **Main installs the latest release, 0.4.7, and its installer check.** The
+  `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
+  the node's files land instead, so a node under `/data/node` is never moved);
+  `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
+
 - **The standalone compose file loads `.env` as an `env_file`**, the design 0.4.6 shipped
   (#22). The `environment:` entries are back to those before #21, so a service `env_file`
   added by an override keeps its precedence for `AGENTXDR_MODE` and the timings, and every

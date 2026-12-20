@@ -8,7 +8,7 @@
 # data volume. Needs Docker with the compose plugin.
 set -eu
 
-VERSION=0.4.5
+VERSION=0.4.7
 IMAGE=ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:$VERSION
 IDENTITY='^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v'
 ISSUER=https://token.actions.githubusercontent.com
@@ -38,7 +38,7 @@ cat > compose.yaml <<'COMPOSE'
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.5}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.7}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"
@@ -51,6 +51,9 @@ services:
       - path: .env
         required: false
     environment:
+      # The stock image has no Memgraph driver: a URI from .env would stop it at startup.
+      # To use Memgraph, build with the memgraph extra and override this in compose.override.yaml.
+      AGENTXDR_MEMGRAPH_URI: ""
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}

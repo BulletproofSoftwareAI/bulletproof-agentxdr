@@ -114,7 +114,8 @@ def test_compose_environment_keeps_its_listed_entries():
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY",
             "AGENTXDR_MEMORY_ROLLBACK", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
-            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN"}
+            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
+            "AGENTXDR_MEMGRAPH_URI"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -208,3 +209,9 @@ def test_install_restarts_the_service_after_creating_tokens():
     script = (ROOT / "install.sh").read_text()
     assert "NEW_TOKENS=1" in script
     assert 'if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate' in script
+
+
+def test_compose_keeps_memgraph_off_for_the_stock_image():
+    # The stock image has no neo4j driver, so a Memgraph URI from .env must not reach it.
+    for svc in _compose_services():
+        assert svc["environment"]["AGENTXDR_MEMGRAPH_URI"] == ""

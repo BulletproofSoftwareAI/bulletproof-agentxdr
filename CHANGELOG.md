@@ -8,8 +8,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
-- **Main installs the latest release, 0.4.8, with 0.4.7's installer check and 0.4.8's
-  startup guard (#25).** The
+- **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
+  startup guard (#25) and 0.4.9's fixes.** The
   `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
   the node's files land instead, so a node under `/data/node` is never moved);
   `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
@@ -266,6 +266,45 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `operator` contain token there still freezes, but release fails (502, the class stays frozen).
   Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
   contain token works for both freeze and release only with brokers 0.4.0 and older.
+
+## 0.4.9 — 2026-12-20 — first-run tokens to a file; stricter data-volume checks
+
+A hotfix cut from 0.4.8.
+
+### Added
+
+- **`install.sh --tokens-out FILE`.** When the installer creates tokens (on the first
+  start, or for an existing node whose tokens file is missing), the `agentxdr init node`
+  output that carries them goes to `FILE` instead of the terminal, and the installer
+  prints only where it is. `FILE` is created with mode 0600; an existing file or a
+  symlink there is refused before any token is created. Without the flag the tokens are
+  printed once, as before. Any other argument is now refused. As in the authz-broker's
+  installer, this keeps tokens out of an install log. (bulletproofsoftware#176)
+
+### Fixed
+
+- **`install.sh` refuses a path setting that ends in a line break.** The probe checks
+  `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` as the container holds them; before,
+  command substitution stripped a trailing line break, so the check passed a path the app
+  would not use. (#25)
+- **`install.sh` counts a file named only with line breaks as a file.** The empty-volume
+  check now prints a fixed marker for each entry it finds under `/data`, so such a name no
+  longer makes the volume look empty; a volume that cannot be listed still stops the
+  install. (#25)
+- **`install.sh` says how to move a node at the app's relative default onto `/data`.** An
+  empty `AGENTXDR_DATA_DIR` is still refused; the message now gives the command that copies
+  the running node's files onto the volume. (#25)
+- **The feed cursor file is written through a fresh temp file.** It used a fixed
+  `feeds.tmp` beside it, so a link planted there could send cursor writes off the volume.
+  The temp file is removed if the write fails, and the cursor file is now created 0600.
+  (#25)
+- **State temp files stay in the folder that was checked.** The token store and the feed
+  cursor create their temp files in the real folder of the state file, so a `..` after a
+  link no longer moves them elsewhere. (#25)
+- **A mount name that is not UTF-8 no longer stops the state-root check.** Mount points
+  are read from `/proc/self/mountinfo` as bytes and decoded as the OS decodes paths. (#25)
+- **Starting `agentxdr.server:build_app` as a Uvicorn factory runs the state-root check.**
+  It runs before any state is opened, as `agentxdr serve` does. (#25)
 
 ## 0.4.8 — 2026-12-20 — the node refuses to start with its state off the data volume
 

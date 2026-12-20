@@ -4,6 +4,19 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## 0.4.7 — 2026-12-20 — the settings file cannot move the node key
+
+A hotfix cut from 0.4.6.
+
+### Fixed
+
+- **The standalone compose file pins `AGENTXDR_DATA_DIR=/data`,
+  `AGENTXDR_TOKENS_FILE=/data/tokens.yaml` and an empty `AGENTXDR_MEMGRAPH_URI`** under
+  `environment:`, which wins over the `.env` file that 0.4.6 loads as an `env_file`. In
+  0.4.6, a data path set in `.env` would have put the node key and tokens in the init
+  container's temporary storage, where they are lost, and a Memgraph URI would have
+  selected a driver the image lacks. The values are the ones the image already used. (#23)
+
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 
 A hotfix cut from 0.4.5. It carries only this fix; the features merged on main since

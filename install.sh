@@ -8,7 +8,7 @@
 # data volume. Needs Docker with the compose plugin.
 set -eu
 
-VERSION=0.4.6
+VERSION=0.4.7
 IMAGE=ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:$VERSION
 IDENTITY='^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v'
 ISSUER=https://token.actions.githubusercontent.com
@@ -38,7 +38,7 @@ cat > compose.yaml <<'COMPOSE'
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.6}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.7}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"
@@ -51,6 +51,11 @@ services:
       - path: .env
         required: false
     environment:
+      # Fixed: the node key and tokens stay on the /data volume, and the stock image has
+      # no Memgraph driver. These win over the env_file, so the settings file can't move them.
+      AGENTXDR_DATA_DIR: /data
+      AGENTXDR_TOKENS_FILE: /data/tokens.yaml
+      AGENTXDR_MEMGRAPH_URI: ""
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}

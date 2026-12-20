@@ -90,3 +90,37 @@ def test_the_image_sets_the_state_root_to_its_volume():
     from pathlib import Path
     dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
     assert "AGENTXDR_STATE_ROOT=/data" in dockerfile and 'VOLUME ["/data"]' in dockerfile
+
+
+def test_a_tokens_file_symlinked_in_from_outside_is_refused(tmp_path):
+    # The token store replaces the file by renaming a sibling over the name as given, so a
+    # link outside the root pointing in would leave the new tokens outside.
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir(); out.mkdir()
+    (root / "tokens.yaml").write_text("tokens: []\n")
+    (out / "tokens.yaml").symlink_to(root / "tokens.yaml")
+    with pytest.raises(ValueError, match="written in resolves"):
+        check_state_root(str(root), _paths(root, tokens=out / "tokens.yaml"))
+
+
+def test_a_mount_on_the_same_filesystem_is_told_apart_by_its_mount_point(tmp_path, monkeypatch):
+    (tmp_path / "node").mkdir()
+    points = ["/", str(tmp_path), str(tmp_path / "node")]
+    monkeypatch.setattr(cfg, "_mount_points", lambda: points)
+    with pytest.raises(ValueError, match="different mount"):
+        check_state_root(str(tmp_path), _paths(tmp_path / "node"))
+    check_state_root(str(tmp_path), _paths(tmp_path / "other"))
+
+
+def test_mountinfo_escapes_are_decoded(monkeypatch, tmp_path):
+    info = tmp_path / "mountinfo"
+    info.write_text("36 35 98:0 / /data rw - ext4 /dev/x rw\n37 36 98:0 / /data/my\\040node rw - ext4 /dev/x rw\n")
+    real_open = open
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: real_open(info, *a, **k) if p == "/proc/self/mountinfo" else real_open(p, *a, **k))
+    assert cfg._mount_points() == ["/data", "/data/my node"]
+
+
+def test_a_symlink_loop_is_refused_cleanly(tmp_path):
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    with pytest.raises(ValueError):
+        check_state_root(str(tmp_path), _paths(tmp_path, tokens=tmp_path / "loop" / "tokens.yaml"))

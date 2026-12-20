@@ -113,7 +113,8 @@ def add_token(path: str | os.PathLike, name: str, roles: list[str]) -> str:
     p.parent.mkdir(parents=True, exist_ok=True)
     # A fresh, exclusive temp file beside the store (created 0600): a stale or planted
     # "<name>.tmp" link can't redirect the write, and the rename stays on the store's folder.
-    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
+    # realpath: mkstemp would collapse a ".." after a link, leaving the validated folder.
+    fd, tmp = tempfile.mkstemp(dir=os.path.realpath(p.parent), prefix=p.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(yaml.safe_dump(doc, sort_keys=False))

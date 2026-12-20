@@ -8,7 +8,7 @@
 # data volume. Needs Docker with the compose plugin.
 set -eu
 
-VERSION=0.4.5
+VERSION=0.4.7
 IMAGE=ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:$VERSION
 IDENTITY='^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v'
 ISSUER=https://token.actions.githubusercontent.com
@@ -38,7 +38,7 @@ cat > compose.yaml <<'COMPOSE'
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.5}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.7}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"
@@ -51,10 +51,8 @@ services:
       - path: .env
         required: false
     environment:
-      # Fixed: the node key and tokens stay on the /data volume, and the stock image has
-      # no Memgraph driver. These win over the env_file, so the settings file can't move them.
-      AGENTXDR_DATA_DIR: /data
-      AGENTXDR_TOKENS_FILE: /data/tokens.yaml
+      # The stock image has no Memgraph driver: a URI from .env would stop it at startup.
+      # To use Memgraph, build with the memgraph extra and override this in compose.override.yaml.
       AGENTXDR_MEMGRAPH_URI: ""
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
@@ -93,13 +91,38 @@ else
 fi
 
 [ "${AGENTXDR_NO_PULL:-}" = 1 ] || docker compose pull --quiet
-if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f /data/node.key'; then
-  printf 'Existing node found: keeping its keys, tokens and ledger.\n'
+# BEGIN path-check
+# The node key, tokens and ledger must live on the agentxdr-data volume (/data); anywhere
+# else they vanish when the container is replaced. Ask the image just pinned and checked
+# where the app will put them, resolving the settings as the app does (current name, then
+# old name; an empty data dir means the app's relative default) and following symlinks and
+# relative paths inside the container, and refuse anything that does not land under /data.
+NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}; [ -z "$d" ] || d=$(readlink -f -- "$d" 2>/dev/null || printf %s "$d"); t=$(readlink -f -- "$t" 2>/dev/null || printf %s "$t"); printf "%s\n%s\n" "$d" "$t"'
+CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") \
+  || die "cannot read the node's settings with docker compose; not installing"
+[ "$(printf '%s\n' "$CUR" | wc -l | tr -d ' ')" = 2 ] \
+  || die "AGENTXDR_DATA_DIR or AGENTXDR_TOKENS_FILE spans more than one line; set each to a single path under /data"
+D=$(printf '%s\n' "$CUR" | sed -n 1p); T=$(printf '%s\n' "$CUR" | sed -n 2p)
+on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *) return 1 ;; esac; }
+on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '${D:-the app relative default}', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
+on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
+# END path-check
+if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1/node.key"' sh "$D"; then
+  if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1"' sh "$T"; then
+    printf 'Existing node found: keeping its keys, tokens and ledger.\n'
+  else
+    printf '\nExisting node found, but no tokens file at %s. Keeping the node key and creating\n' "$T"
+    printf 'new tokens; they are shown ONCE, store them now.\n'
+    docker compose run --rm --no-deps agentxdr init node
+    NEW_TOKENS=1
+  fi
+elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(ls -A /data) && [ -z "$L" ]'; then
+  die "the agentxdr-data volume holds files (or cannot be listed) but there is no node key at $D/node.key. Not starting a new identity over them: point AGENTXDR_DATA_DIR at the old node's folder under /data, or remove the volume yourself if its files are not needed."
 else
   printf '\nFirst start. These tokens are shown ONCE; store them now.\n'
   docker compose run --rm --no-deps agentxdr init node
 fi
-docker compose up -d
+if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate; else docker compose up -d; fi
 
 i=0
 until curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; do

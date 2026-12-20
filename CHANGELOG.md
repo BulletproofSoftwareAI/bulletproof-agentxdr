@@ -8,6 +8,19 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
+- **The node refuses to start with its state off the data volume, however it is
+  started.** The image sets `AGENTXDR_STATE_ROOT=/data`; `init`, `token`, `serve` and
+  `verify-ledger` then check that the data folder, node key, privacy key, ledger and
+  tokens file all resolve under `/data`, on that mount, following symlinks (through
+  folders that do not exist yet) and relative paths, and stop with exit code 2
+  otherwise. This covers a plain `docker compose up -d` or `run`, which never goes
+  through `install.sh`'s check. (#25)
+
+- **Main installs the latest release, 0.4.7, and its installer check.** The
+  `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
+  the node's files land instead, so a node under `/data/node` is never moved);
+  `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
+
 - **The standalone compose file loads `.env` as an `env_file`**, the design 0.4.6 shipped
   (#22). The `environment:` entries are back to those before #21, so a service `env_file`
   added by an override keeps its precedence for `AGENTXDR_MODE` and the timings, and every
@@ -260,6 +273,31 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `operator` contain token there still freezes, but release fails (502, the class stays frozen).
   Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
   contain token works for both freeze and release only with brokers 0.4.0 and older.
+
+## 0.4.7 — 2026-12-20 — the installer keeps the node's files on the data volume
+
+A hotfix cut from 0.4.6.
+
+### Fixed
+
+- **`install.sh` refuses a data folder or tokens file that is not on the `agentxdr-data`
+  volume.** Since 0.4.6 loads the `.env` file beside the compose file as an `env_file`, an
+  `AGENTXDR_DATA_DIR` or `AGENTXDR_TOKENS_FILE` set there reaches the app. Pointed outside
+  `/data` (or set empty, which means the app's relative default), it put the node key,
+  tokens and ledger in the container's own storage, lost when the container is replaced,
+  while the installer still looked for `/data/node.key`. The installer now asks the image
+  it has just pinned and checked where the app will put them, resolving the settings as
+  the app does (current name, then the old `AGENTDR_` name), and stops with a message when
+  either is off the volume. A folder under `/data`, such as `/data/node`, is kept as it is:
+  nothing is pinned, so an upgrade never moves a node's files. (#23)
+- **`install.sh` looks for the node key in the node's own data folder, and never starts a
+  new node on a data volume that already holds files.** If there is no key at
+  `<data folder>/node.key` but the volume is not empty (or cannot be listed), it stops
+  instead of creating a new identity and ledger beside the old ones. If the key is there
+  but the tokens file is not, it keeps the key and creates new tokens (shown once). Paths
+  are resolved inside the container, so a symlink out of the volume is refused and a
+  relative path that lands under `/data` is accepted; a setting that spans several lines
+  is refused.
 
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 

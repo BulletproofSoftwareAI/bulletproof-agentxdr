@@ -1,0 +1,92 @@
+"""AGENTXDR_STATE_ROOT: every state file must resolve onto the state root's own mount."""
+import os
+
+import pytest
+
+from agentxdr import config as cfg
+from agentxdr.cli import main
+from agentxdr.config import Config, check_state_root
+
+
+def _paths(data, tokens=None):
+    data = os.fspath(data)
+    return {"data folder": data, "node key": os.path.join(data, "node.key"),
+            "privacy key": os.path.join(data, "privacy.key"), "ledger": os.path.join(data, "ledger.db"),
+            "tokens file": os.fspath(tokens) if tokens else os.path.join(data, "tokens.yaml")}
+
+
+def test_paths_under_the_root_pass_including_a_subfolder_that_does_not_exist_yet(tmp_path):
+    check_state_root(str(tmp_path), _paths(tmp_path))
+    check_state_root(str(tmp_path), _paths(tmp_path / "node" / "new"))
+
+
+def test_a_path_outside_the_root_is_refused(tmp_path):
+    (tmp_path / "root").mkdir()
+    with pytest.raises(ValueError, match="outside"):
+        check_state_root(str(tmp_path / "root"), _paths(tmp_path / "elsewhere"))
+
+
+def test_a_lookalike_prefix_is_refused(tmp_path):
+    (tmp_path / "data").mkdir()
+    with pytest.raises(ValueError, match="outside"):
+        check_state_root(str(tmp_path / "data"), _paths(tmp_path / "data2"))
+
+
+def test_a_symlink_out_of_the_root_is_refused_even_through_missing_folders(tmp_path):
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir(); out.mkdir()
+    (root / "link").symlink_to(out)
+    with pytest.raises(ValueError, match="outside"):
+        check_state_root(str(root), _paths(root, tokens=root / "link" / "new" / "tokens.yaml"))
+
+
+def test_a_state_file_symlinked_out_of_the_root_is_refused(tmp_path):
+    root, out = tmp_path / "root", tmp_path / "out"
+    root.mkdir(); out.mkdir()
+    (root / "ledger.db").symlink_to(out / "ledger.db")
+    with pytest.raises(ValueError, match="ledger resolves"):
+        check_state_root(str(root), _paths(root))
+
+
+def test_a_relative_path_is_resolved_from_the_working_folder(tmp_path, monkeypatch):
+    (tmp_path / "data").mkdir(); (tmp_path / "app").mkdir()
+    monkeypatch.chdir(tmp_path / "app")
+    check_state_root(str(tmp_path / "data"), _paths("../data/node"))
+    with pytest.raises(ValueError, match="outside"):
+        check_state_root(str(tmp_path / "data"), _paths(".agentxdr"))
+
+
+def test_a_line_break_in_a_path_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="line break"):
+        check_state_root(str(tmp_path), _paths(tmp_path, tokens=str(tmp_path / "tokens.yaml") + "\n"))
+
+
+def test_a_folder_on_another_mount_under_the_root_is_refused(tmp_path, monkeypatch):
+    (tmp_path / "runtime").mkdir()
+    real = cfg._device
+    other = str(tmp_path / "runtime")
+    monkeypatch.setattr(cfg, "_device", lambda p: -1 if p == other else real(p))
+    with pytest.raises(ValueError, match="different mount"):
+        check_state_root(str(tmp_path), _paths(tmp_path / "runtime"))
+
+
+def test_no_root_means_no_check(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTXDR_STATE_ROOT", raising=False)
+    monkeypatch.delenv("AGENTDR_STATE_ROOT", raising=False)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "anywhere"))
+    Config.from_env().check_state_paths()
+
+
+def test_init_refuses_to_start_off_the_state_root(tmp_path, monkeypatch, capsys):
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("AGENTXDR_STATE_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "tmpfs"))
+    assert main(["init", "node"]) == 2
+    assert "outside" in capsys.readouterr().err
+    assert not (tmp_path / "tmpfs").exists()
+
+
+def test_the_image_sets_the_state_root_to_its_volume():
+    from pathlib import Path
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    assert "AGENTXDR_STATE_ROOT=/data" in dockerfile and 'VOLUME ["/data"]' in dockerfile

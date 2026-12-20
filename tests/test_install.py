@@ -75,9 +75,11 @@ def test_readme_and_docs_name_the_version_being_released():
     assert not stale, f"these name a release other than {__version__}: {stale}"
 
 
-# Paths inside the container, tied to the /data volume and set by the Dockerfile:
-# an operator never sets them, and a blank value would move the node's data.
-_CONTAINER_ONLY = {"AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE"}
+# Not passed by the standalone compose file. The data paths live on the /data volume
+# and are set by the Dockerfile. The Memgraph settings need the optional `memgraph`
+# extra (the neo4j driver), which the standalone image does not install.
+_CONTAINER_ONLY = {"AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE",
+                   "AGENTXDR_MEMGRAPH_URI", "AGENTXDR_MEMGRAPH_USER", "AGENTXDR_MEMGRAPH_PASSWORD"}
 
 
 def _compose_environments():
@@ -98,13 +100,25 @@ def test_compose_passes_every_setting_the_config_reads():
     for env in _compose_environments():
         missing = sorted(read - set(env))
         assert not missing, f"compose does not pass {missing}"
-        for var in read:
-            assert re.fullmatch(rf"\$\{{{var}:-[^}}]*\}}", env[var]), (var, env[var])
-
-
-def test_compose_defaults_keep_the_config_defaults():
-    for env in _compose_environments():
-        assert env["AGENTXDR_MODE"] == "${AGENTXDR_MODE:-shadow}"
-        assert env["AGENTXDR_FEED_INTERVAL_S"] == "${AGENTXDR_FEED_INTERVAL_S:-5}"
-        assert env["AGENTXDR_JUDGE_TIMEOUT_S"] == "${AGENTXDR_JUDGE_TIMEOUT_S:-20}"
         assert not _CONTAINER_ONLY & set(env)
+
+
+def test_compose_passes_settings_blank_so_config_keeps_its_defaults_and_the_old_names():
+    # A default in compose (`:-shadow`) would always set AGENTXDR_MODE, masking an
+    # AGENTDR_MODE=enforce a deployment still supplies: it would silently stop enforcing.
+    for env in _compose_environments():
+        for var, value in env.items():
+            assert value == f"${{{var}:-}}", (var, value)
+
+
+def test_a_setting_compose_passes_blank_falls_back_to_the_old_name_then_the_default(monkeypatch):
+    from agentxdr.config import Config
+    blank = {var: "" for var in _compose_environments()[0]}
+    for var, value in blank.items():
+        monkeypatch.setenv(var, value)
+        monkeypatch.delenv("AGENTDR_" + var.removeprefix("AGENTXDR_"), raising=False)
+    cfg = Config.from_env()
+    assert (cfg.mode, cfg.judge_model, cfg.alert_threshold) == ("shadow", "llama3.2", "high")
+    assert (cfg.feed_interval_s, cfg.judge_timeout_s, cfg.broker_url) == (5.0, 20.0, None)
+    monkeypatch.setenv("AGENTDR_MODE", "enforce")
+    assert Config.from_env().mode == "enforce"

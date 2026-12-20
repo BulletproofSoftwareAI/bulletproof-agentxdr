@@ -112,11 +112,13 @@ def parse_origins(value: str | None) -> frozenset[str]:
 
 
 def _env(name: str, default: str | None = None) -> str | None:
-    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``."""
-    value = os.environ.get(f"AGENTXDR_{name}")
-    if value is None:
-        value = os.environ.get(f"AGENTDR_{name}")
-    return default if value is None else value
+    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``.
+
+    An empty value counts as unset: the standalone compose file passes every setting as
+    ``${AGENTXDR_<name>:-}``, so a setting the operator left out arrives empty. It must
+    still fall back to the old name and then to the default, never mask them."""
+    value = os.environ.get(f"AGENTXDR_{name}") or os.environ.get(f"AGENTDR_{name}")
+    return value if value else default
 
 
 def _default_data_dir() -> Path:

@@ -114,8 +114,7 @@ def test_compose_environment_keeps_its_listed_entries():
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_MEMORY_URL", "AGENTXDR_MEMORY_KEY",
             "AGENTXDR_MEMORY_ROLLBACK", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
-            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
-            "AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTXDR_MEMGRAPH_URI"}
+            "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -129,13 +128,83 @@ def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatc
     assert Config.from_env().mode == "enforce"
 
 
+def _path_check(tmp_path, env):
+    # Runs the installer's path check with `docker compose run` stood in for by running the
+    # probe under `env`, which is what the pinned, verified image would see.
+    import os
+    import subprocess
+    script = (ROOT / "install.sh").read_text()
+    block = script.split("# BEGIN path-check\n", 1)[1].split("# END path-check\n", 1)[0]
+    fake = 'docker() { for a; do s=$a; done; sh -c "$s"; }\n'
+    prog = "die() { printf 'install.sh: %s\\n' \"$*\" >&2; exit 1; }\n" + fake + block + 'echo "D=$D T=$T"\n'
+    clean = {k: v for k, v in os.environ.items() if "DATA_DIR" not in k and "TOKENS_FILE" not in k}
+    image = {"AGENTXDR_DATA_DIR": "/data"}  # the image's own default
+    return subprocess.run(["sh", "-c", prog], cwd=tmp_path, capture_output=True, text=True,
+                          env={**clean, **image, **env})
 
 
-def test_compose_pins_the_data_paths_and_memgraph_off_over_the_env_file():
-    # The env_file delivers whatever the settings file holds; an AGENTXDR_DATA_DIR there
-    # would put the node key in the container's tmpfs and lose it. environment: wins.
+def test_install_refuses_node_files_off_the_data_volume(tmp_path):
+    for env in ({"AGENTXDR_DATA_DIR": "/tmp/agentxdr"}, {"AGENTXDR_DATA_DIR": ""},
+                {"AGENTXDR_DATA_DIR": "", "AGENTDR_DATA_DIR": "/srv/x"},
+                {"AGENTXDR_TOKENS_FILE": "/tmp/t.yaml"}, {"AGENTDR_TOKENS_FILE": "/etc/t.yaml"},
+                {"AGENTXDR_DATA_DIR": "/data/../etc"}):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 1, env
+        assert "not on the agentxdr-data volume" in r.stderr, env
+
+
+def test_install_keeps_whatever_the_node_uses_on_the_volume(tmp_path):
+    # No path is pinned: an upgrade keeps the node's own folder, so nothing is stranded.
+    for env, want in (({}, "D=/data T=/data/tokens.yaml"),
+                      ({"AGENTXDR_DATA_DIR": "/data/node"}, "D=/data/node T=/data/node/tokens.yaml"),
+                      ({"AGENTXDR_DATA_DIR": "/data/"}, "D=/data"),
+                      ({"AGENTXDR_TOKENS_FILE": "/data/operator.yaml"}, "D=/data T=/data/operator.yaml"),
+                      ({"AGENTXDR_TOKENS_FILE": "", "AGENTDR_TOKENS_FILE": "/data/old.yaml"},
+                       "D=/data T=/data/old.yaml")):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 0, (env, r.stderr)
+        assert want in r.stdout, (env, r.stdout)
+
+
+def test_compose_pins_no_node_path():
     for svc in _compose_services():
-        env = svc["environment"]
-        assert env["AGENTXDR_DATA_DIR"] == "/data"
-        assert env["AGENTXDR_TOKENS_FILE"] == "/data/tokens.yaml"
-        assert env["AGENTXDR_MEMGRAPH_URI"] == ""
+        for var in ("AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE", "AGENTDR_DATA_DIR", "AGENTDR_TOKENS_FILE"):
+            assert var not in svc["environment"], var
+
+
+def test_install_checks_paths_with_the_verified_image_and_never_inits_over_files():
+    script = (ROOT / "install.sh").read_text()
+    check = script.index("# BEGIN path-check")
+    assert script.index("cosign verify") < script.index("docker compose pull --quiet") < check
+    key = script.index('test -f "$1/node' + '.key"')
+    assert script.index("-c 'test -f \"$1\"' sh \"$T\"", key) < script.index("ls -A /data")
+    guard = script.index("ls -A /data")
+    init = script.rindex("agentxdr init node\n")
+    assert check < key < guard < init
+    assert "Not starting a new identity over them" in script
+
+
+def test_install_refuses_a_multi_line_path_setting(tmp_path):
+    r = _path_check(tmp_path, {"AGENTXDR_DATA_DIR": "/data/a\n/data/b"})
+    assert r.returncode == 1
+    assert "more than one line" in r.stderr
+
+
+def test_install_follows_symlinks_inside_the_container(tmp_path):
+    # The probe resolves paths where the app runs, so a symlink out of the volume is caught.
+    script = (ROOT / "install.sh").read_text()
+    probe = script.split("NODE_PATHS='", 1)[1].split("'\n", 1)[0]
+    assert 'readlink -f -- "$d"' in probe and 'readlink -f -- "$t"' in probe
+
+
+def test_install_creates_missing_tokens_for_an_existing_node():
+    script = (ROOT / "install.sh").read_text()
+    assert "Existing node found, but no tokens file at" in script
+
+
+def test_install_restarts_the_service_after_creating_tokens():
+    # The service loads its tokens at startup, so newly printed tokens only work once it is
+    # recreated; a plain `up -d` would leave the old container running.
+    script = (ROOT / "install.sh").read_text()
+    assert "NEW_TOKENS=1" in script
+    assert 'if [ "${NEW_TOKENS:-}" = 1 ]; then docker compose up -d --force-recreate' in script

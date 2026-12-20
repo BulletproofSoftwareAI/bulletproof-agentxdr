@@ -261,6 +261,31 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
   contain token works for both freeze and release only with brokers 0.4.0 and older.
 
+## 0.4.7 — 2026-12-20 — the installer keeps the node's files on the data volume
+
+A hotfix cut from 0.4.6.
+
+### Fixed
+
+- **`install.sh` refuses a data folder or tokens file that is not on the `agentxdr-data`
+  volume.** Since 0.4.6 loads the `.env` file beside the compose file as an `env_file`, an
+  `AGENTXDR_DATA_DIR` or `AGENTXDR_TOKENS_FILE` set there reaches the app. Pointed outside
+  `/data` (or set empty, which means the app's relative default), it put the node key,
+  tokens and ledger in the container's own storage, lost when the container is replaced,
+  while the installer still looked for `/data/node.key`. The installer now asks the image
+  it has just pinned and checked where the app will put them, resolving the settings as
+  the app does (current name, then the old `AGENTDR_` name), and stops with a message when
+  either is off the volume. A folder under `/data`, such as `/data/node`, is kept as it is:
+  nothing is pinned, so an upgrade never moves a node's files. (#23)
+- **`install.sh` looks for the node key in the node's own data folder, and never starts a
+  new node on a data volume that already holds files.** If there is no key at
+  `<data folder>/node.key` but the volume is not empty (or cannot be listed), it stops
+  instead of creating a new identity and ledger beside the old ones. If the key is there
+  but the tokens file is not, it keeps the key and creates new tokens (shown once). Paths
+  are resolved inside the container, so a symlink out of the volume is refused and a
+  relative path that lands under `/data` is accepted; a setting that spans several lines
+  is refused.
+
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 
 A hotfix cut from 0.4.5. It carries only this fix; the features merged on main since

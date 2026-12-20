@@ -20,11 +20,6 @@ services:
       - path: .env
         required: false
     environment:
-      # Fixed: the node key and tokens stay on the /data volume, and the stock image has
-      # no Memgraph driver. These win over the env_file, so the settings file can't move them.
-      AGENTXDR_DATA_DIR: /data
-      AGENTXDR_TOKENS_FILE: /data/tokens.yaml
-      AGENTXDR_MEMGRAPH_URI: ""
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}

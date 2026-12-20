@@ -40,10 +40,12 @@ out of version control and backups that leave the host.
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
 the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
-file passes every one of them into the container, under either its name or the pre-0.4.0
-`AGENTDR_` name (a setting left out arrives empty, which counts as unset), except three
-groups:
-- `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` stay on the `/data` volume.
+file loads that file as an `env_file` (Compose 2.24 or later), so every setting in it
+reaches the container as written, the pre-0.4.0 `AGENTDR_` names included. A service
+`env_file` you add in an override is read after it and wins. Three groups need care:
+- Leave `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset, or set them to paths under
+  `/data`: anywhere else the node key, tokens and ledger are lost when the container is
+  replaced, and `install.sh` refuses to go on.
 - The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
   does not install.
 - `AGENTXDR_SIEM_SYSLOG_CA_FILE` is a path inside the container. Mount the bundle

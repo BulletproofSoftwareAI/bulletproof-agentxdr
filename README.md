@@ -41,7 +41,7 @@ package both components depend on.
 AgentXDR installs and runs on its own; it needs only Docker with the compose plugin.
 
 ```bash
-curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/download/v0.4.8/install.sh
+curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/download/v0.4.9/install.sh
 sh install.sh
 ```
 
@@ -57,7 +57,7 @@ The image is `ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:<version>` (amd
 arm64, non-root, read-only), signed keyless by this repo's release workflow:
 
 ```bash
-cosign verify ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:0.4.8 \
+cosign verify ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:0.4.9 \
   --certificate-identity-regexp '^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -99,7 +99,7 @@ curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 | 2 | Response via broker freeze/escalations | `respond/` |
 | 3 | A2A/delegation detections, SIEM federation, multi-tenant | — |
 
-Released: **0.4.8** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume) — see [CHANGELOG.md](CHANGELOG.md).
+Released: **0.4.9** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume; 0.4.9: `install.sh --tokens-out FILE` writes new tokens to a 0600 file instead of printing them, and the installer and the node check the data volume more strictly) — see [CHANGELOG.md](CHANGELOG.md).
 
 Design rationale and the full PRD: the AgentXDR PRD doc (see `docs/PRD.md`).
 

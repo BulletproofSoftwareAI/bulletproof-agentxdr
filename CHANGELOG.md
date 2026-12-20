@@ -15,16 +15,12 @@ A hotfix cut from 0.4.5. It carries only this fix; the features merged on main s
   compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
   container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
   `JUDGE_TIMEOUT_S` and `FEED_INTERVAL_S` were dropped the same way. The compose file now
-  passes every setting the config reads, except the two data paths and `MEMGRAPH_*` (the
-  standalone image has no Memgraph driver), and a test fails if a new setting is not
-  passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting from the
-  settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has no
-  compose default, so an `AGENTDR_MODE` supplied another way still applies. (#20, #21)
+  loads `.env` as an `env_file` (`required: false`; needs Compose 2.24 or later), so every
+  setting there reaches the container as written, pre-0.4.0 `AGENTDR_*` names included.
+  Its `environment:` entries are those of 0.4.5, unchanged, so a service `env_file` that
+  set the mode or the timings in 0.4.5 still does. (#20, #21, #22)
 - **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
-  meaning shadow; `" Enforce "` now counts as `enforce`.
-
-Known: `AGENTXDR_MODE` set in a service `env_file` added by your own override is masked
-by the compose `environment:` entry; set it in `.env` (#22).
+  meaning shadow; `" Enforce "` now counts as `enforce`. An empty setting counts as unset.
 
 ## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
 

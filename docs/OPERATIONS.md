@@ -36,13 +36,14 @@ key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 out of version control and backups that leave the host.
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
-the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
-file passes every one of them into the container, under either its name or the pre-0.4.0
-`AGENTDR_` name (a setting left out arrives empty, which counts as unset), except two
-groups:
-- `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` stay on the `/data` volume.
-- The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
-  does not install.
+the `.env` file beside `compose.yaml` and run `docker compose up -d` there. From 0.4.6 the
+compose file loads that file as an `env_file` (Compose 2.24 or later), so every setting in
+it reaches the container as written, the pre-0.4.0 `AGENTDR_` names included; before
+0.4.6 `AGENTXDR_MODE`, `AGENTXDR_FEED_INTERVAL_S` and `AGENTXDR_JUDGE_TIMEOUT_S` set there
+were dropped. A service `env_file` you add in an override is read after it and wins. Leave
+`AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset (they stay on the `/data` volume), and
+the `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
+does not install.
 
 From 0.4.6, AgentXDR refuses to start when `AGENTXDR_MODE` is
 anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can't leave it

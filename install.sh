@@ -29,19 +29,25 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
 # BEGIN path-check
-# compose.yaml fixes the node's data at /data and its tokens at /data/tokens.yaml. An
-# existing install whose settings (its .env, an override file, an env_file) put them
-# elsewhere would, after this upgrade, start a new identity and ledger and leave the old
-# ones unused, so stop instead. The current container is asked, so Compose's own parsing,
-# override files and the current-name-before-old-name fallback all apply.
-NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-/data}}; printf "%s\n%s\n" "$d" "${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-$d/tokens.yaml}}"'
-if [ -f compose.yaml ]; then
-  CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") \
-    || die "cannot read the current node's settings with docker compose in $HOME_DIR; not upgrading"
-  CUR_DATA=$(printf '%s\n' "$CUR" | sed -n 1p)
-  CUR_TOKENS=$(printf '%s\n' "$CUR" | sed -n 2p)
-  { [ "$CUR_DATA" = /data ] && [ "$CUR_TOKENS" = /data/tokens.yaml ]; } \
-    || die "the current node keeps its data at $CUR_DATA and its tokens at $CUR_TOKENS, but from 0.4.7 they always live at /data and /data/tokens.yaml. Move the keys, tokens and ledger there (inside the agentxdr-data volume), remove the setting that moves them, and run install.sh again."
+# compose.yaml fixes the node's data at /data and its tokens at /data/tokens.yaml. A node
+# whose settings put them elsewhere would, after this upgrade, start a new identity and
+# ledger and leave the old ones unused, so stop instead. This reads the deployed
+# container's settings (running or stopped) as Docker recorded them, without starting
+# anything, and resolves them as the app does: the current name, then the old name, and an
+# empty data dir means the app's relative default, not /data.
+node_env() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -n 1; }
+node_path() { printf '%s' "$1" | sed -e 's#/\./#/#g' -e 's#//*#/#g' -e 's#\(.\)/$#\1#'; }
+OLD=$(docker compose ps -a -q agentxdr 2>/dev/null | head -n 1)
+if [ -n "$OLD" ]; then
+  ENVS=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$OLD") \
+    || die "cannot read the settings of the current agentxdr container ($OLD); not upgrading"
+  D=$(node_env "$ENVS" AGENTXDR_DATA_DIR); [ -n "$D" ] || D=$(node_env "$ENVS" AGENTDR_DATA_DIR)
+  T=$(node_env "$ENVS" AGENTXDR_TOKENS_FILE); [ -n "$T" ] || T=$(node_env "$ENVS" AGENTDR_TOKENS_FILE)
+  [ -n "$D" ] || D="(the app's relative default)"
+  [ -n "$T" ] || T="$D/tokens.yaml"
+  D=$(node_path "$D"); T=$(node_path "$T")
+  { [ "$D" = /data ] && [ "$T" = /data/tokens.yaml ]; } \
+    || die "the current node keeps its data at $D and its tokens at $T, but from 0.4.7 they always live at /data and /data/tokens.yaml. Move the keys, tokens and ledger there (inside the agentxdr-data volume), remove the setting that moves them, and run install.sh again."
 fi
 # END path-check
 cat > compose.yaml <<'COMPOSE'
@@ -109,6 +115,8 @@ fi
 [ "${AGENTXDR_NO_PULL:-}" = 1 ] || docker compose pull --quiet
 if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f /data/node.key'; then
   printf 'Existing node found: keeping its keys, tokens and ledger.\n'
+elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c '[ -z "$(ls -A /data)" ]'; then
+  die "the agentxdr-data volume holds files but no node key at /data/node.key, so this is not a new node. Not starting a new identity over them: move the old node's files to /data, or remove the volume yourself if they are not needed."
 else
   printf '\nFirst start. These tokens are shown ONCE; store them now.\n'
   docker compose run --rm --no-deps agentxdr init node

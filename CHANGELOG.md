@@ -21,7 +21,7 @@ A hotfix cut from 0.4.6.
   `AGENTXDR_TOKENS_FILE` (or their `AGENTDR_` names) anywhere other than `/data` and
   `/data/tokens.yaml`.** Without the check, a 0.4.6 node that kept its files at, for
   example, `/data/node` would start with a new identity and ledger. The message says how to
-  move the files and run the installer again. It asks the current container, so `.env`, override files and service env files all count.
+  move the files and run the installer again. It reads the deployed container's recorded settings (no image is run for this), so `.env`, override files and service env files all count. It also never starts a new node on a data volume that already holds files.
 
 ## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
 

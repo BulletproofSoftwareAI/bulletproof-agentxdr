@@ -130,17 +130,21 @@ def _device(path: str) -> int:
 
 
 def _mount_points() -> list[str] | None:
-    """Mount points from ``/proc/self/mountinfo`` (field 5, octal escapes decoded); None off Linux."""
+    """Mount points from ``/proc/self/mountinfo`` (field 5, octal escapes decoded); None off Linux.
+
+    Read as bytes and decoded per path with ``os.fsdecode``, as the OS names paths, so a
+    mount name that is not UTF-8, anywhere on the host, does not stop the check."""
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+        with open("/proc/self/mountinfo", "rb") as fh:
             lines = fh.read().splitlines()
     except OSError:
         return None
     points = []
     for line in lines:
-        fields = line.split(" ")
+        fields = line.split(b" ")
         if len(fields) > 4:
-            points.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+            raw = re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m.group(1), 8)]), fields[4])
+            points.append(os.fsdecode(raw))
     return points
 
 

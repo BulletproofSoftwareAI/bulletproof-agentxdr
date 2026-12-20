@@ -154,3 +154,78 @@ def test_the_token_store_ignores_a_planted_tmp_link(tmp_path):
     assert store.is_file() and not store.is_symlink()
     assert not (out / "stolen.yaml").exists()
     assert oct(store.stat().st_mode & 0o777) == "0o600"
+
+
+def test_the_feed_cursor_ignores_a_planted_tmp_link(tmp_path):
+    # Codex round 3 on 0.4.8: _save() wrote a fixed "feeds.tmp" sibling, so a link planted
+    # there sent cursor writes off the volume.
+    from agentxdr.collector.feeds import FeedPuller
+    out = tmp_path / "out"
+    out.mkdir()
+    state = tmp_path / "feeds.json"
+    (tmp_path / "feeds.tmp").symlink_to(out / "stolen.json")
+    puller = FeedPuller(lambda event: None, state)
+    puller._cursors["broker"] = 3
+    puller._save()
+    assert state.is_file() and not state.is_symlink() and state.read_text() == '{"broker": 3}'
+    assert not (out / "stolen.json").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["feeds.json", "feeds.tmp", "out"]
+
+
+def test_the_feed_cursor_temp_file_is_removed_when_the_write_fails(tmp_path, monkeypatch):
+    from agentxdr.collector import feeds
+    puller = feeds.FeedPuller(lambda event: None, tmp_path / "feeds.json")
+    puller._cursors["broker"] = 3
+
+    def full(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(feeds.os, "replace", full)
+    with pytest.raises(OSError):
+        puller._save()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_state_temp_files_are_made_in_the_folder_the_os_writes_to(tmp_path, monkeypatch):
+    # mkstemp applies abspath to dir=, which collapses root/link/.. to root while the OS
+    # (and the state-root check) resolve it to the link's parent: pass the real folder.
+    from agentxdr.auth import add_token
+    from agentxdr.collector.feeds import FeedPuller
+    root, out = tmp_path / "root", tmp_path / "out" / "deep"
+    root.mkdir(); out.mkdir(parents=True)
+    (root / "link").symlink_to(out)
+    real_replace, moved = os.replace, []
+    monkeypatch.setattr(os, "replace", lambda src, dst: (moved.append(src), real_replace(src, dst))[1])
+    add_token(str(root / "link" / ".." / "tokens.yaml"), "collector", ["ingest"])
+    puller = FeedPuller(lambda event: None, root / "link" / ".." / "feeds.json")
+    puller._cursors["broker"] = 1
+    puller._save()
+    assert [os.path.dirname(src) for src in moved] == [str(out.parent.resolve())] * 2
+    assert (out.parent / "tokens.yaml").is_file() and (out.parent / "feeds.json").is_file()
+
+
+def test_mountinfo_decodes_mount_names_that_are_not_utf8(monkeypatch, tmp_path):
+    # Codex round 3 on 0.4.8: a strict UTF-8 read of mountinfo raised on one such name,
+    # anywhere on the host, and stopped the check.
+    info = tmp_path / "mountinfo"
+    info.write_bytes(b"36 35 98:0 / /data rw - ext4 /dev/x rw\n"
+                     b"37 36 98:0 / /media/caf\xe9\\040disk rw - ext4 /dev/y rw\n")
+    real_open = open
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: real_open(info, *a, **k) if p == "/proc/self/mountinfo" else real_open(p, *a, **k))
+    assert cfg._mount_points() == ["/data", os.fsdecode(b"/media/caf\xe9 disk")]
+    check_state_root(str(tmp_path), _paths(tmp_path))
+
+
+def test_the_uvicorn_factory_runs_the_state_root_check_before_opening_state(tmp_path, monkeypatch):
+    # agentxdr.server:build_app started as a Uvicorn factory never goes through cli.main.
+    from agentxdr.server import build_app
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("AGENTXDR_STATE_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "tmpfs"))
+    with pytest.raises(ValueError, match="outside"):
+        build_app()
+    with pytest.raises(ValueError, match="outside"):
+        build_app(Config.from_env())
+    assert not (tmp_path / "tmpfs").exists()
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "data" / "node"))
+    assert build_app().state.plane.config.data_dir == tmp_path / "data" / "node"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -95,9 +96,18 @@ class FeedPuller:
         return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, int) and v >= 0}
 
     def _save(self) -> None:
-        tmp = self._state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._cursors, sort_keys=True))
-        os.replace(tmp, self._state_path)
+        # A fresh, exclusive temp file in the folder that was validated (realpath: mkstemp
+        # would collapse a ".." after a link), so a planted "feeds.tmp" link can't redirect it.
+        folder = os.path.realpath(self._state_path.parent)
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=self._state_path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(self._cursors, sort_keys=True))
+            os.replace(tmp, self._state_path)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
 
     def cursor(self, name: str) -> int:
         return self._cursors.get(name, 0)

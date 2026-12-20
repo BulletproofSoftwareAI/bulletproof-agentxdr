@@ -728,6 +728,9 @@ def role(*allowed: str):
 def build_app(config: Config | None = None, tokens: TokenStore | None = None,
               broker_client: httpx.Client | None = None, memory_client: httpx.Client | None = None) -> FastAPI:
     config = config or Config.from_env()
+    # The same AGENTXDR_STATE_ROOT check as `agentxdr serve`, before any state is opened, so
+    # starting this as a Uvicorn factory (agentxdr.server:build_app) cannot skip it.
+    config.check_state_paths()
     plane = Plane(config, broker_client=broker_client, memory_client=memory_client)
 
     @asynccontextmanager

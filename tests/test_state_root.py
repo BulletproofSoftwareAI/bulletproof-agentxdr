@@ -65,6 +65,7 @@ def test_a_folder_on_another_mount_under_the_root_is_refused(tmp_path, monkeypat
     (tmp_path / "runtime").mkdir()
     real = cfg._device
     other = str(tmp_path / "runtime")
+    monkeypatch.setattr(cfg, "_mount_points", lambda: None)  # the device-number fallback
     monkeypatch.setattr(cfg, "_device", lambda p: -1 if p == other else real(p))
     with pytest.raises(ValueError, match="different mount"):
         check_state_root(str(tmp_path), _paths(tmp_path / "runtime"))
@@ -124,3 +125,32 @@ def test_a_symlink_loop_is_refused_cleanly(tmp_path):
     (tmp_path / "loop").symlink_to(tmp_path / "loop")
     with pytest.raises(ValueError):
         check_state_root(str(tmp_path), _paths(tmp_path, tokens=tmp_path / "loop" / "tokens.yaml"))
+
+
+def test_mountinfo_keeps_non_ascii_mount_names(monkeypatch, tmp_path):
+    info = tmp_path / "mountinfo"
+    info.write_text("36 35 98:0 / /data rw - ext4 /dev/x rw\n37 36 98:0 / /data/caf\u00e9 rw - ext4 /dev/x rw\n", encoding="utf-8")
+    real_open = open
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: real_open(info, *a, **k) if p == "/proc/self/mountinfo" else real_open(p, *a, **k))
+    assert cfg._mount_points() == ["/data", "/data/caf\u00e9"]
+
+
+def test_a_parent_with_a_link_then_dotdot_is_resolved_as_the_os_does(tmp_path, monkeypatch):
+    root, out = tmp_path / "root", tmp_path / "out" / "deep"
+    root.mkdir(); out.mkdir(parents=True)
+    (root / "link").symlink_to(out)
+    # root/link/../tokens.yaml is out/tokens.yaml to the OS, not root/tokens.yaml
+    with pytest.raises(ValueError, match="outside"):
+        check_state_root(str(root), _paths(root, tokens=str(root / "link" / ".." / "tokens.yaml")))
+
+
+def test_the_token_store_ignores_a_planted_tmp_link(tmp_path):
+    from agentxdr.auth import add_token
+    out = tmp_path / "out"
+    out.mkdir()
+    store = tmp_path / "tokens.yaml"
+    (tmp_path / "tokens.yaml.tmp").symlink_to(out / "stolen.yaml")
+    add_token(store, "collector", ["ingest"])
+    assert store.is_file() and not store.is_symlink()
+    assert not (out / "stolen.yaml").exists()
+    assert oct(store.stat().st_mode & 0o777) == "0o600"

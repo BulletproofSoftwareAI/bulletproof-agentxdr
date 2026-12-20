@@ -57,6 +57,7 @@ AGENTXDR_CONSOLE_ORIGINS  comma-separated exact origins (scheme://host[:port])
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -139,7 +140,7 @@ def _mount_points() -> list[str] | None:
     for line in lines:
         fields = line.split(" ")
         if len(fields) > 4:
-            points.append(fields[4].encode().decode("unicode_escape"))
+            points.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
     return points
 
 
@@ -188,10 +189,12 @@ def check_state_root(root: str, paths: dict[str, Path]) -> None:
             raise ValueError(f"the {what} path contains a line break: {text!r}")
         checks = [(what, text)]
         if what != "data folder":
-            checks.append((f"folder the {what} is written in", os.path.dirname(os.path.abspath(text))))
+            # As given, not normalized: the OS follows a link before a "..", so must we.
+            checks.append((f"folder the {what} is written in", os.path.dirname(text) or "."))
         for label, candidate in checks:
             try:
                 real = os.path.realpath(candidate)
+                os.stat(_nearest_existing(real))  # surfaces a symlink loop (ELOOP)
                 outside = os.path.commonpath([real, real_root]) != real_root
                 other_mount = not outside and _mount(_nearest_existing(real)) != root_mount
             except (OSError, ValueError) as exc:
@@ -281,7 +284,7 @@ class Config:
             check_state_root(root, {
                 "data folder": self.data_dir, "node key": self.key_path,
                 "privacy key": self.privacy_key_path, "ledger": self.ledger_path,
-                "tokens file": self.tokens_path})
+                "tokens file": self.tokens_path, "feed cursor file": self.feeds_path})
 
     @classmethod
     def from_env(cls) -> "Config":

@@ -66,6 +66,15 @@ DEFAULT_TRIAGE_PER_MINUTE = 400
 DEFAULT_CASE_WRITES_PER_MINUTE = 120
 
 
+def parse_mode(value: str | None) -> str:
+    """``shadow`` or ``enforce``; empty = shadow. Anything else is refused, so a typo
+    never leaves AgentXDR watching only while the operator believes it enforces."""
+    mode = (value or "").strip().lower() or "shadow"
+    if mode not in ("shadow", "enforce"):
+        raise ValueError(f"AGENTXDR_MODE must be shadow or enforce, not {value!r}")
+    return mode
+
+
 def parse_idle_minutes(value: str | None) -> int:
     """Whole minutes to seconds; empty = the default, 0 turns idle sign-out off, at most 24 hours."""
     if value is None or value.strip() == "":
@@ -103,11 +112,13 @@ def parse_origins(value: str | None) -> frozenset[str]:
 
 
 def _env(name: str, default: str | None = None) -> str | None:
-    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``."""
-    value = os.environ.get(f"AGENTXDR_{name}")
-    if value is None:
-        value = os.environ.get(f"AGENTDR_{name}")
-    return default if value is None else value
+    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``.
+
+    An empty value counts as unset: the standalone compose file passes every setting as
+    ``${AGENTXDR_<name>:-}``, so a setting the operator left out arrives empty. It must
+    still fall back to the old name and then to the default, never mask them."""
+    value = os.environ.get(f"AGENTXDR_{name}") or os.environ.get(f"AGENTDR_{name}")
+    return value if value else default
 
 
 def _default_data_dir() -> Path:
@@ -182,7 +193,7 @@ class Config:
         tokens_file = _env("TOKENS_FILE")
         return cls(
             data_dir=Path(data_dir) if data_dir else _default_data_dir(),
-            mode=_env("MODE", "shadow"),
+            mode=parse_mode(_env("MODE")),
             broker_url=_env("BROKER_URL"),
             broker_token=_env("BROKER_TOKEN"),
             tokens_file=Path(tokens_file) if tokens_file else None,

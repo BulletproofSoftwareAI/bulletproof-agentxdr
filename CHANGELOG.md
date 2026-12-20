@@ -6,6 +6,20 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Fixed
+
+- **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
+  compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
+  container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
+  The same was true of `JUDGE_TIMEOUT_S`, `FEED_INTERVAL_S`, `SIEM_*` and `CONSOLE_*`.
+  The compose file now passes every setting the config reads, except the two data paths
+  and `MEMGRAPH_*` (the standalone image has no Memgraph driver), and a test fails if a new
+  setting is not passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting
+  from the settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has
+  no compose default, so an `AGENTDR_MODE` supplied another way still applies.
+- **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
+  meaning shadow; `" Enforce "` now counts as `enforce`.
+
 ### Added (Phase 3: forensic replay, C3.4)
 
 - **`agentxdr replay`** (and `agentxdr.replay.replay_rows`) verifies a whole ledger

@@ -38,7 +38,22 @@ key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 `tokens.yaml` (token hashes). All key files are created 0600; keep the data dir
 out of version control and backups that leave the host.
 
-Environment:
+Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
+the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
+file passes every one of them into the container, under either its name or the pre-0.4.0
+`AGENTDR_` name (a setting left out arrives empty, which counts as unset), except three
+groups:
+- `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` stay on the `/data` volume.
+- The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
+  does not install.
+- `AGENTXDR_SIEM_SYSLOG_CA_FILE` is a path inside the container. Mount the bundle
+  read-only, for example `- ./syslog-ca.pem:/run/syslog-ca.pem:ro` under `volumes:` in a
+  `compose.override.yaml`, and set the setting to `/run/syslog-ca.pem`.
+
+From the first release after 0.4.5, AgentXDR refuses to start when `AGENTXDR_MODE` is
+anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can't leave it
+in shadow while you think it enforces. With any version, check the `mode` that `/health`
+reports after a change.
 
 | Var | Default | Meaning |
 | --- | --- | --- |

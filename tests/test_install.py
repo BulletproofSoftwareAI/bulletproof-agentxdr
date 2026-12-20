@@ -178,8 +178,8 @@ def test_install_checks_paths_with_the_verified_image_and_never_inits_over_files
     check = script.index("# BEGIN path-check")
     assert script.index("cosign verify") < script.index("docker compose pull --quiet") < check
     key = script.index('test -f "$1/node' + '.key"')
-    assert script.index("-c 'test -f \"$1\"' sh \"$T\"", key) < script.index("ls -A /data")
-    guard = script.index("ls -A /data")
+    assert script.index("-c 'test -f \"$1\"' sh \"$T\"", key) < script.index("find /data -mindepth 1")
+    guard = script.index("find /data -mindepth 1")
     init = script.rindex("init_node '")  # the first-start call; the function runs `agentxdr init node`
     assert check < key < guard < init
     assert "Not starting a new identity over them" in script
@@ -341,3 +341,38 @@ def test_install_rejects_unknown_arguments_before_doing_anything(tmp_path):
         assert r.returncode == 1, args
         assert message in r.stderr, args
         assert log == "" and not (tmp_path / "home").exists(), args
+
+
+def test_install_refuses_a_path_setting_that_ends_in_a_line_break(tmp_path):
+    # #25 item 4: command substitution strips a trailing line break, so before 0.4.9 the
+    # check saw "/data/node" while the app would use "/data/node\n".
+    for env in ({"AGENTXDR_DATA_DIR": "/data/node\n"}, {"AGENTXDR_TOKENS_FILE": "/data/tokens.yaml\n"},
+                {"AGENTXDR_DATA_DIR": "", "AGENTDR_DATA_DIR": "/data/old\n\n"}):
+        r = _path_check(tmp_path, env)
+        assert r.returncode == 1, env
+        assert "ends in a line break" in r.stderr, env
+
+
+def test_install_says_how_to_move_a_node_at_the_relative_default_onto_the_volume(tmp_path):
+    # #25 item 5: an empty data dir means the app's relative default, off the volume.
+    r = _path_check(tmp_path, {"AGENTXDR_DATA_DIR": ""})
+    assert r.returncode == 1
+    assert "app's relative default" in r.stderr
+    assert "docker compose exec agentxdr sh -c 'cp -a .agentxdr/. /data/'" in r.stderr
+    assert "remove AGENTXDR_DATA_DIR from .env" in r.stderr
+
+
+def test_install_counts_a_file_named_only_with_line_breaks_as_holding_files(tmp_path):
+    # Codex round 7 on #25: `L=$(ls -A /data)` stripped such a name to nothing, so the guard
+    # saw an empty volume and would have started a new node beside the file.
+    (tmp_path / "volume").mkdir()
+    (tmp_path / "volume" / "\n\n").write_text("old node\n")
+    r, log = _install(tmp_path)
+    assert r.returncode == 1
+    assert "holds files (or cannot be listed)" in r.stderr and "init node" not in log
+
+
+def test_install_fails_closed_when_the_volume_cannot_be_listed(tmp_path):
+    r, log = _install(tmp_path, data=tmp_path / "missing")
+    assert r.returncode == 1
+    assert "holds files (or cannot be listed)" in r.stderr and "init node" not in log

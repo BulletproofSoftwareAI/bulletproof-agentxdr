@@ -139,14 +139,21 @@ fi
 # where the app will put them, resolving the settings as the app does (current name, then
 # old name; an empty data dir means the app's relative default) and following symlinks and
 # relative paths inside the container, and refuse anything that does not land under /data.
-NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}; [ -z "$d" ] || d=$(readlink -f -- "$d" 2>/dev/null || printf %s "$d"); t=$(readlink -f -- "$t" 2>/dev/null || printf %s "$t"); printf "%s\n%s\n" "$d" "$t"'
-CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") \
-  || die "cannot read the node's settings with docker compose; not installing"
+# The raw values are checked for a line break inside the probe (exit 3), before any command
+# substitution could strip a trailing one: the app would use the path with it.
+# shellcheck disable=SC2016 # expanded by the probe's own shell, in the container
+NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}; n=$(printf "\n."); case "$d$t" in *"${n%.}"*) exit 3 ;; esac; [ -z "$d" ] || d=$(readlink -f -- "$d" 2>/dev/null || printf %s "$d"); t=$(readlink -f -- "$t" 2>/dev/null || printf %s "$t"); printf "%s\n%s\n" "$d" "$t"'
+rc=0
+CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") || rc=$?
+[ "$rc" != 3 ] \
+  || die "AGENTXDR_DATA_DIR or AGENTXDR_TOKENS_FILE spans more than one line or ends in a line break; set each to a single path under /data"
+[ "$rc" = 0 ] || die "cannot read the node's settings with docker compose; not installing"
 [ "$(printf '%s\n' "$CUR" | wc -l | tr -d ' ')" = 2 ] \
   || die "AGENTXDR_DATA_DIR or AGENTXDR_TOKENS_FILE spans more than one line; set each to a single path under /data"
 D=$(printf '%s\n' "$CUR" | sed -n 1p); T=$(printf '%s\n' "$CUR" | sed -n 2p)
 on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *) return 1 ;; esac; }
-on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '${D:-the app relative default}', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
+[ -n "$D" ] || die "AGENTXDR_DATA_DIR is set empty, which means the app's relative default (.agentxdr in the container's working folder), which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. If a node already runs with that default, copy its files onto the volume while its container still exists: cd $HOME_DIR && docker compose exec agentxdr sh -c 'cp -a .agentxdr/. /data/' (.agentdr for a node made before 0.4.0). Then remove AGENTXDR_DATA_DIR from .env and run install.sh again."
+on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '$D', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
 # init_node TERMINAL_NOTE FILE_NOTE: run `agentxdr init node`, whose output carries the new
@@ -177,7 +184,9 @@ if docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'test -f "$1/no
     init_node 'new tokens; they are shown ONCE, store them now.' 'new tokens.'
     NEW_TOKENS=1
   fi
-elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(ls -A /data) && [ -z "$L" ]'; then
+# Empty means find listed /data without an error and printed no marker for any entry: a name
+# made only of line breaks still prints the marker.
+elif ! docker compose run --rm --no-deps --entrypoint sh agentxdr -c 'L=$(find /data -mindepth 1 -maxdepth 1 -exec printf x \; -quit) && [ -z "$L" ]'; then
   die "the agentxdr-data volume holds files (or cannot be listed) but there is no node key at $D/node.key. Not starting a new identity over them: point AGENTXDR_DATA_DIR at the old node's folder under /data, or remove the volume yourself if its files are not needed."
 else
   printf '\n'

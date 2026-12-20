@@ -8,6 +8,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Fixed
 
+- **The standalone compose file loads `.env` as an `env_file`**, the design 0.4.6 shipped
+  (#22). The `environment:` entries are back to those before #21, so a service `env_file`
+  added by an override keeps its precedence for `AGENTXDR_MODE` and the timings, and every
+  setting in `.env`, old `AGENTDR_*` names included, reaches the container as written.
+  install.sh refuses Compose older than 2.24, which `required: false` needs.
+
 - **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
   compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
   container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
@@ -254,6 +260,24 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `operator` contain token there still freezes, but release fails (502, the class stays frozen).
   Re-mint `AGENTXDR_BROKER_CONTAIN_TOKEN` at the broker with role `responder` only. An `operator`
   contain token works for both freeze and release only with brokers 0.4.0 and older.
+
+## 0.4.6 — 2026-12-20 — enforce mode set in the standalone install reaches the container
+
+A hotfix cut from 0.4.5. It carries only this fix; the features merged on main since
+0.4.5 ship in a later release.
+
+### Fixed
+
+- **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
+  compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
+  container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
+  `JUDGE_TIMEOUT_S` and `FEED_INTERVAL_S` were dropped the same way. The compose file now
+  loads `.env` as an `env_file` (`required: false`; needs Compose 2.24 or later), so every
+  setting there reaches the container as written, pre-0.4.0 `AGENTDR_*` names included.
+  Its `environment:` entries are those of 0.4.5, unchanged, so a service `env_file` that
+  set the mode or the timings in 0.4.5 still does. (#20, #21, #22)
+- **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
+  meaning shadow; `" Enforce "` now counts as `enforce`. An empty setting counts as unset.
 
 ## 0.4.5 — 2026-12-14 — response playbooks, containment through the broker, verdicts on held steps
 

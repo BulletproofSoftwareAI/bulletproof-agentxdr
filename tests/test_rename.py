@@ -118,3 +118,21 @@ def test_both_well_known_paths_serve_the_same_document(tmp_path):
 def test_health_names_agentxdr(tmp_path):
     client = TestClient(build_app(Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None)))
     assert client.get("/health").json()["name"] == "agentxdr"
+
+
+def test_a_mode_other_than_shadow_or_enforce_is_refused(monkeypatch):
+    import pytest
+    monkeypatch.delenv("AGENTDR_MODE", raising=False)
+    for bad in ("enforcing", "on", "true"):
+        monkeypatch.setenv("AGENTXDR_MODE", bad)
+        with pytest.raises(ValueError, match="AGENTXDR_MODE must be shadow or enforce"):
+            Config.from_env()
+
+
+def test_mode_ignores_case_and_spaces_and_blank_is_shadow(monkeypatch):
+    from agentxdr.detect.engine import Engine
+    monkeypatch.delenv("AGENTDR_MODE", raising=False)
+    for value, want in ((" Enforce \n", "enforce"), ("SHADOW", "shadow"), ("", "shadow")):
+        monkeypatch.setenv("AGENTXDR_MODE", value)
+        assert Config.from_env().mode == want
+        assert Engine().mode() == want

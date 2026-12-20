@@ -38,7 +38,13 @@ key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 `tokens.yaml` (token hashes). All key files are created 0600; keep the data dir
 out of version control and backups that leave the host.
 
-Environment:
+Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
+the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
+file passes every one of them into the container except `AGENTXDR_DATA_DIR` and
+`AGENTXDR_TOKENS_FILE`, which stay on the `/data` volume. AgentXDR refuses to start when
+`AGENTXDR_MODE` is anything but `shadow` or `enforce` (case and spaces don't matter), so a
+typo can't leave it in shadow while you think it enforces. `/health` reports the mode it
+runs in.
 
 | Var | Default | Meaning |
 | --- | --- | --- |

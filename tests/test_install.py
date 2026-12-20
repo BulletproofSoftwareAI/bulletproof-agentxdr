@@ -73,3 +73,38 @@ def test_readme_and_docs_name_the_version_being_released():
         assert any(f == "README.md" for f, _ in found), f"README has no {name}"
     stale = sorted({(f, v) for f, v in downloads + images + released if v != __version__})
     assert not stale, f"these name a release other than {__version__}: {stale}"
+
+
+# Paths inside the container, tied to the /data volume and set by the Dockerfile:
+# an operator never sets them, and a blank value would move the node's data.
+_CONTAINER_ONLY = {"AGENTXDR_DATA_DIR", "AGENTXDR_TOKENS_FILE"}
+
+
+def _compose_environments():
+    import yaml
+    script = (ROOT / "install.sh").read_text()
+    embedded = script.split("cat > compose.yaml <<'COMPOSE'\n", 1)[1].split("\nCOMPOSE\n", 1)[0]
+    return [yaml.safe_load(t)["services"]["agentxdr"]["environment"]
+            for t in ((ROOT / "compose.yaml").read_text(), embedded)]
+
+
+def test_compose_passes_every_setting_the_config_reads():
+    # Compose reads the settings file beside it for interpolation only, so a setting the
+    # environment block does not name never reaches AgentXDR: AGENTXDR_MODE=enforce there
+    # did nothing and AgentXDR stayed in shadow. Every setting Config.from_env reads is passed.
+    source = (ROOT / "src" / "agentxdr" / "config.py").read_text()
+    read = {f"AGENTXDR_{n}" for n in re.findall(r'_env\("([A-Z_]+)"', source)} - _CONTAINER_ONLY
+    assert "AGENTXDR_MODE" in read
+    for env in _compose_environments():
+        missing = sorted(read - set(env))
+        assert not missing, f"compose does not pass {missing}"
+        for var in read:
+            assert re.fullmatch(rf"\$\{{{var}:-[^}}]*\}}", env[var]), (var, env[var])
+
+
+def test_compose_defaults_keep_the_config_defaults():
+    for env in _compose_environments():
+        assert env["AGENTXDR_MODE"] == "${AGENTXDR_MODE:-shadow}"
+        assert env["AGENTXDR_FEED_INTERVAL_S"] == "${AGENTXDR_FEED_INTERVAL_S:-5}"
+        assert env["AGENTXDR_JUDGE_TIMEOUT_S"] == "${AGENTXDR_JUDGE_TIMEOUT_S:-20}"
+        assert not _CONTAINER_ONLY & set(env)

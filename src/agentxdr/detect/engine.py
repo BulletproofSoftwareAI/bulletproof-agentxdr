@@ -84,7 +84,7 @@ class Evaluation:
 
 
 def _shadow() -> bool:
-    return _env("MODE", "shadow").lower() != "enforce"
+    return (_env("MODE") or "").strip().lower() != "enforce"
 
 
 def content_text(event: AgentEvent) -> str:

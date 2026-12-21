@@ -234,6 +234,16 @@ class MemoryLink:
     # a transport error, a 5xx): the bridge may have restored them, so no retire overlapping them
     # is sent until an undo of that rollback is answered (undone, or NotFound: already undone).
     undo_unresolved: dict[str, set[str]] = field(default_factory=dict)
+    # rollback_id -> ids a reconciled rollback may hold but the bridge did not confirm (its get
+    # failed or answered no usable list): they join the undo_unresolved guard, so a retire
+    # overlapping them waits while an undo of that rollback is unresolved, but they are never
+    # counted as restored (the rollback may never have held them).
+    candidate_ids: dict[str, list[str]] = field(default_factory=dict)
+
+    def guard_ids(self, rollback_id: str) -> set[str]:
+        """The ids an unresolved undo of this rollback blocks: what it held, and its unconfirmed candidates."""
+        return {canonical_id(i) for i in [*self.held_ids.get(rollback_id, ()),
+                                           *self.candidate_ids.get(rollback_id, ())]}
 
     def unrestored(self, ids: Sequence[str]) -> list[str]:
         """The ids an operator has not restored (compared in the bridge's spelling)."""
@@ -599,21 +609,26 @@ class PlaybookRunner:
         can be undone; nothing was retired by the probe."""
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
-        unconfirmed = False
+        candidates: list[str] = []
         try:
-            held = clean_ids(m.client.get(rid).get("retired"))  # the bridge's get names them `retired`
+            got = m.client.get(rid).get("retired")  # the bridge's get names them `retired`
+            held = clean_ids(got)
+            if not isinstance(got, list) or len(held) != len(got):
+                raise ValueError("memory bridge answered a get with no usable retired list")
         except Exception:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
-            # The bridge confirmed the rollback but not its ids: hold the ids this retire named,
-            # so an undo of it whose answer is lost still blocks an overlapping retire.
-            held, unconfirmed = clean_ids(order.get("ids")), True
+            # The bridge confirmed the rollback but not its ids. The ids this retire named are
+            # candidates: they guard an undo of it whose answer is lost, never count as restored.
+            held, candidates = [], clean_ids(order.get("ids"))
         m.pending.pop(req_id, None)
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                               "retired_count": len(held), "partial": False}
         m.held_ids[rid] = held
+        if candidates:
+            m.candidate_ids[rid] = candidates
         m.undone.discard(rid)
         self._counters["rollback_reconciled"] += 1
         return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False,
-                **({"retired_unconfirmed": True} if unconfirmed else {})}
+                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {})}
 
     def _owed_fields(self, req_id: str) -> dict[str, Any]:
         """``pending``, and the owed retire's ``state`` when it is owed (rebuilt from it at start)."""
@@ -722,7 +737,7 @@ class PlaybookRunner:
             rid = (step.get("target") or {}).get("rollback_id")
             started_by = (m.rolled_back.get(rid) or {}).get("record_id")
             if outcome == "failed" and not undo_settled(step.get("error")):
-                m.undo_unresolved[rid] = {canonical_id(i) for i in m.held_ids.get(rid, ())}
+                m.undo_unresolved[rid] = m.guard_ids(rid)
             elif outcome in ("undone", "already_undone"):
                 m.undo_unresolved.pop(rid, None)
             if outcome == "undone":
@@ -732,6 +747,7 @@ class PlaybookRunner:
             if outcome == "already_undone" or (outcome == "undone" and not step.get("incomplete")):
                 m.rolled_back.pop(rid, None)
                 m.held_ids.pop(rid, None)
+                m.candidate_ids.pop(rid, None)
                 m.undone.add(rid)
             if outcome in ("undone", "already_undone"):
                 self._cancel_owed(rid, started_by)
@@ -743,6 +759,8 @@ class PlaybookRunner:
             m.rolled_back[rid] = {"playbook": playbook, "record_id": record_id,
                                   "retired_count": len(got or []), "partial": outcome == "failed"}
             m.held_ids[rid] = clean_ids(got)
+            if outcome == "reconciled" and step.get("retired_unconfirmed"):
+                m.candidate_ids[rid] = clean_ids(step.get("candidate_ids"))
             m.undone.discard(rid)
         if step.get("replaces"):  # a retry narrowed after an undo, under a request_id of its own
             m.pending.pop(step["replaces"], None)
@@ -815,7 +833,7 @@ class PlaybookRunner:
                 if not undo_settled(outcome["error"]):
                     # The bridge may have restored them: an owed or new retire overlapping these
                     # ids would hide them again. Held back until an undo of this rollback is answered.
-                    m.undo_unresolved[rollback_id] = {canonical_id(i) for i in m.held_ids.get(rollback_id, ())}
+                    m.undo_unresolved[rollback_id] = m.guard_ids(rollback_id)
             else:
                 m.last_ok, m.last_refusal = True, None
                 m.undo_unresolved.pop(rollback_id, None)
@@ -828,6 +846,7 @@ class PlaybookRunner:
                 if not outcome.get("incomplete"):
                     m.rolled_back.pop(rollback_id, None)
                     m.held_ids.pop(rollback_id, None)
+                    m.candidate_ids.pop(rollback_id, None)
                     m.undone.add(rollback_id)
                 self._cancel_owed(rollback_id, started_by)
                 self._counters[outcome["outcome"]] += 1

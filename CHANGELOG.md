@@ -38,9 +38,11 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   the reconciling probe read the rollback's ids from the bridge's `get` under `ids`, but
   bulletproof-memory answers them as `retired`, so the node held the rollback with no ids
   and could not block an overlapping retire while an undo of it was unresolved. The test
-  bridge now answers in the real shape. When that `get` itself fails, the node holds the
-  ids the retire named (`retired_unconfirmed: true` on the step) instead of none. An undo
-  that fails without a refusal (a timeout) also clears an earlier refusal from health.
+  bridge now answers in the real shape. When that `get` fails or answers no usable list,
+  the ids the retire named are kept as candidates (`retired_unconfirmed: true`,
+  `candidate_ids` on the step): they hold back an overlapping retire while an undo of the
+  rollback is unresolved, and are never counted as restored when it is found undone. An
+  undo that fails without a refusal (a timeout) also clears an earlier refusal from health.
 
 - **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
   startup guard (#25) and 0.4.9's fixes.** The

@@ -31,7 +31,7 @@ from agentxdr.config import Config
 from agentxdr.detect import Catalog
 from agentxdr.normalizer import from_otel_span, from_router_event
 from agentxdr.normalizer.schema import MAX_MEMORY_ID_LEN, MAX_MEMORY_IDS
-from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone,
+from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone, canonical_id,
                                      MemoryBridgeError, MemoryLinkOff,
                                      MemoryRollback, NotRolledBackHere, bridge_error)
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
@@ -1455,9 +1455,9 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
     assert fake.memories[y] is None
 
 
-def test_a_reconciled_rollback_whose_ids_the_bridge_does_not_confirm_holds_the_ids_it_named():
-    # As above, but the bridge's get fails: the node holds the ids the probe named (marked
-    # unconfirmed), so an undo of that rollback whose answer is lost still blocks them.
+def _reconciled_unconfirmed(get_fails):
+    # As above, but the bridge does not confirm the reconciled rollback's ids: its get fails, or
+    # answers no usable `retired` list. The probe names [y] as candidates.
     fake = FakeBridge()
     clock = Clock()
     r, records, _ = mrunner(fake, clock)
@@ -1468,19 +1468,42 @@ def test_a_reconciled_rollback_whose_ids_the_bridge_does_not_confirm_holds_the_i
     hidden = fake.memories[y]
     r.undo(a, actor="oncall", reason="restore it")
     clock.t += BACKOFF_S + 1
-    fake.no_grant = {"get"}
+    get_fails(fake)
     [retry] = r.retry_pending("enforce")
-    probe = retry["steps"][0]
+    return fake, r, records, clock, hidden, y, retry["steps"][0]
+
+
+def _no_grant_on_get(fake):
+    fake.no_grant = {"get"}
+
+
+def _get_answers_garbage(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content),  # one entry is not an id
+                                             "retired": [*json.loads(real(b).content)["retired"], 42]})
+
+
+@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage], ids=["403", "malformed"])
+def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_but_never_restores_them(get_fails):
+    fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
-    assert probe["retired"] == [y] and probe["retired_unconfirmed"] is True
-    assert r.memory.held_ids[hidden] == [y]
-    fresh, _, _ = mrunner(fake, clock)  # rebuilt from the records, the guard is kept
+    assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
+    assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
+    fresh, _, _ = mrunner(fake, clock)  # rebuilt from the records: the candidates come back as candidates
     fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
-    assert fresh.memory.held_ids[hidden] == [y]
+    assert fresh.memory.held_ids[hidden] == [] and fresh.memory.candidate_ids[hidden] == [y]
+    # an undo whose answer is lost: the candidates join the guard
     fake.no_grant, fake.lose_answer = set(), {"undo"}
+    fake.op_get = type(fake).op_get.__get__(fake)
     with pytest.raises(httpx.ReadTimeout):
         r.undo(hidden, actor="oncall", reason="restore it")
-    assert r.memory.undo_unresolved[hidden] == {y}
+    assert r.memory.undo_unresolved[hidden] == {canonical_id(y)}
+    # found undone elsewhere: the rollback may never have held them, so they are not marked restored
+    fake.lose_answer = set()
+    out = r.undo(hidden, actor="oncall", reason="restore it")
+    assert out["outcome"] == "already_undone"
+    assert canonical_id(y) not in r.memory.restored and hidden not in r.memory.candidate_ids
+    assert hidden not in r.memory.undo_unresolved
 
 
 # -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------

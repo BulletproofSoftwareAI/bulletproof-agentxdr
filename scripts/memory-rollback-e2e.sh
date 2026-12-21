@@ -39,14 +39,14 @@ SAVED_LC_ALL="${LC_ALL-}"; LC_ALL=C  # ASCII ranges in the pattern below
 case "$PREFIX" in
   -*|*[!a-z0-9-]*|"") echo "E2E_PREFIX must be lower-case letters, digits and '-', not starting with '-'" >&2; exit 2;;
 esac
-LC_ALL="$SAVED_LC_ALL"
+if [ -n "$SAVED_LC_ALL" ]; then LC_ALL="$SAVED_LC_ALL"; else unset LC_ALL; fi
 QDRANT_IMAGE="${QDRANT_IMAGE:-qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649}"
 STUB_IMAGE="${STUB_IMAGE:-python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14}"
 PYTHON="${PYTHON:-python3}"
 RUN="$("$PYTHON" -c 'import secrets; print(secrets.token_hex(4))')"
 LABEL="io.bulletproof.agentxdr.e2e-run=$RUN"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/axdr-mem-e2e.XXXXXX")"
-mkdir "$WORK/cid"
+mkdir -m 700 "$WORK/cid"  # whatever the caller's umask: only this run writes the ids it removes
 mkdir -m 700 "$WORK/secret"  # the key file lives here; $WORK itself is opened up for the policy mount
 STARTED=()
 # The bridge is on loopback: never send its keys through a configured HTTP proxy.
@@ -173,7 +173,7 @@ unset KEY_AGENTXDR KEY_NOGRANT KEY_SCOPED KEY_WRITER
 # The bridge is up when AgentXDR's principal can list rollbacks. The key is read from
 # the environment, never put on a command line.
 "$PYTHON" - <<'PY' || fail "the memory bridge did not come up"
-import json, os, time, urllib.request
+import json, os, sys, time, urllib.error, urllib.request
 req = urllib.request.Request(os.environ["AGENTXDR_MEMORY_E2E_URL"] + "/memory/rollback", method="POST",
                              data=json.dumps({"operation": "list"}).encode(),
                              headers={"Content-Type": "application/json",
@@ -189,6 +189,10 @@ for _ in range(90):
                 raise SystemExit(0)
     except SystemExit:
         raise
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):  # up, but it refuses the key: a policy problem, not a slow start
+            print(f"the memory bridge answered {e.code} to the agentxdr principal", file=sys.stderr)
+            raise SystemExit(1)
     except Exception:
         pass
     time.sleep(1)

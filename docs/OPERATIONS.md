@@ -861,7 +861,7 @@ predicate, so every retry of one incident continues the same rollback.
 | --- | --- | --- |
 | `rolled_back` | the bridge retired the ids | `rollback_id`, `retired`, `copies`, `still_superseded`, `audit_recorded`; `replayed` on a retry; `incomplete` (owed once more, same request_id) when the bridge found copies still live |
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
-| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds, read from the bridge; when that read fails, the ids the retire named, with `retired_unconfirmed: true`); held and undoable here |
+| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds, read from the bridge); when that read fails or answers no usable list, `retired` is empty and `retired_unconfirmed: true` with `candidate_ids` (the ids the retire named): they hold back an overlapping retire while an undo of it is unresolved, and are never counted as restored; held and undoable here |
 | `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
 | `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a 403 `AccessDenied` from the bridge's access policy (with `refused`; the 500 the bridge answers when its access check fails is `http_500` and owed) | permanent; the bridge retired nothing |
 
@@ -951,7 +951,9 @@ it to `agent`. Copying `admin` over a deployment that uses `agent` would widen t
 stdio session's grants. Generate
 one secret of 32 characters or more, not shared with another principal, and set it
 in both places: as `BPM_AGENTXDR_BRIDGE_KEY` in the memory server's environment and
-as `AGENTXDR_MEMORY_KEY` on AgentXDR. Do not limit the principal to `projects`:
+as `AGENTXDR_MEMORY_KEY` on AgentXDR. The memory server reads the file named by
+`BPM_ACCESS_POLICY` (its path as the server sees it) at start, so set that and
+restart it. Do not limit the principal to `projects`:
 rollback has no project scope, so a project-limited principal is refused. A key the
 policy denies (for example an `agent` principal, which holds read and write only) is
 refused with a 403 `AccessDenied`: the step records `failed` / `AccessDenied` with the

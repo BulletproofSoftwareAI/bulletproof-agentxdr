@@ -1455,6 +1455,34 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
     assert fake.memories[y] is None
 
 
+def test_a_reconciled_rollback_whose_ids_the_bridge_does_not_confirm_holds_the_ids_it_named():
+    # As above, but the bridge's get fails: the node holds the ids the probe named (marked
+    # unconfirmed), so an undo of that rollback whose answer is lost still blocks them.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    rb(poison(r, record_id="rec_b", ids=[x, y]))
+    hidden = fake.memories[y]
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    fake.no_grant = {"get"}
+    [retry] = r.retry_pending("enforce")
+    probe = retry["steps"][0]
+    assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
+    assert probe["retired"] == [y] and probe["retired_unconfirmed"] is True
+    assert r.memory.held_ids[hidden] == [y]
+    fresh, _, _ = mrunner(fake, clock)  # rebuilt from the records, the guard is kept
+    fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    assert fresh.memory.held_ids[hidden] == [y]
+    fake.no_grant, fake.lose_answer = set(), {"undo"}
+    with pytest.raises(httpx.ReadTimeout):
+        r.undo(hidden, actor="oncall", reason="restore it")
+    assert r.memory.undo_unresolved[hidden] == {y}
+
+
 # -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------
 
 

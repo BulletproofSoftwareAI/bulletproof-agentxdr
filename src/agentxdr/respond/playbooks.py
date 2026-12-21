@@ -217,7 +217,7 @@ class MemoryLink:
     client: Optional[MemoryRollback] = None
     enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
-    last_refusal: Optional[str] = None  # the fixed refusal message when the bridge last refused (MemoryBridgeError.refusal)
+    last_refusal: Optional[str] = None  # MemoryBridgeError.refusal of the last refusal
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
     # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state}
     # (state: INTENDED, SENT or ANSWERED).
@@ -599,17 +599,21 @@ class PlaybookRunner:
         can be undone; nothing was retired by the probe."""
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
+        unconfirmed = False
         try:
             held = clean_ids(m.client.get(rid).get("retired"))  # the bridge's get names them `retired`
         except Exception:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
-            held = []
+            # The bridge confirmed the rollback but not its ids: hold the ids this retire named,
+            # so an undo of it whose answer is lost still blocks an overlapping retire.
+            held, unconfirmed = clean_ids(order.get("ids")), True
         m.pending.pop(req_id, None)
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                               "retired_count": len(held), "partial": False}
         m.held_ids[rid] = held
         m.undone.discard(rid)
         self._counters["rollback_reconciled"] += 1
-        return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False}
+        return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False,
+                **({"retired_unconfirmed": True} if unconfirmed else {})}
 
     def _owed_fields(self, req_id: str) -> dict[str, Any]:
         """``pending``, and the owed retire's ``state`` when it is owed (rebuilt from it at start)."""

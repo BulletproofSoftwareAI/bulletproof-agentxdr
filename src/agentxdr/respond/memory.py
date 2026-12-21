@@ -141,7 +141,7 @@ def bridge_error(resp: httpx.Response) -> MemoryBridgeError:
     no_grant = False
     if resp.status_code == 403 and head == ACCESS_DENIED:
         name = ACCESS_DENIED
-        no_grant = _NO_ROLLBACK_GRANT.match(text) is not None  # classified here; the text is not kept
+        no_grant = _NO_ROLLBACK_GRANT.match(text.lstrip()) is not None  # classified here; the text is not kept
     detail: dict[str, Any] = {}
     rid = clean_id(doc.get("rollback_id"))
     if rid:

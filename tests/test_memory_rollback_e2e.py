@@ -81,14 +81,14 @@ def tool(name: str, args: dict) -> dict:
     assert r.status_code == 200, (name, r.status_code)
     doc = r.json()
     if isinstance(doc, dict) and isinstance(doc.get("content"), list):  # an MCP tool result
-        assert not doc.get("isError"), (name, doc["content"][0].get("text", "")[:300])
+        assert not doc.get("isError"), f"{name} answered a tool error"  # the text is not shown
         doc = json.loads(doc["content"][0]["text"])
     return doc
 
 
 def store(content: str, source: str, project: str) -> str:
     doc = tool("memory_store", {"content": content, "source": source, "project": project})
-    assert doc.get("id"), str(doc)[:300]
+    assert doc.get("id"), "memory_store answered no id"
     return canonical_id(str(doc["id"]))
 
 
@@ -249,7 +249,7 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
 
     undo = c.post(f"/v1/memory/rollbacks/{rid}/undo", headers=H(t["operator"]),
                   json={"step_up": {"token": t["operator"], "reason": "restored after review"}})
-    assert undo.status_code == 200 and undo.json()["outcome"] == "undone", undo.text
+    assert undo.status_code == 200 and undo.json()["outcome"] == "undone", f"undo answered {undo.status_code}"
     assert [canonical_id(i) for i in undo.json()["restored"]] == [planted["poisoned"]]
     assert sent == ["retire", "undo"]
 
@@ -288,11 +288,18 @@ def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(nodes,
     assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + refusal
     listing = c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()
     assert listing["held"] == [] and listing["owed"] == [], "nothing held, nothing owed for a retry"
+    clean = no_key_in(c.get("/v1/ledger/export", headers=H(t["auditor"])).text, c.get("/health").text,
+                      c.get("/v1/responses?limit=1000", headers=H(t["auditor"])).text)
+    assert clean, "no bridge key reaches the ledger, health or responses on a refusal"
+    export = c.get("/v1/ledger/export", headers=H(t["auditor"])).text
+    assert "AccessDenied: principal" not in export, "nor the bridge's refusal text"
     # The bridge itself refuses that key's retire, and allows AgentXDR's principal the same one.
     body = {"operation": "retire", "predicate": {"ids": [planted["poisoned"]]}, "actor": "e2e", "reason": "control",
             "dry_run": True}
     assert bridge("/memory/rollback", body, who).status_code == 403
-    assert bridge("/memory/rollback", body, "agentxdr").status_code == 200
+    allowed = bridge("/memory/rollback", body, "agentxdr")
+    assert allowed.status_code == 200
+    assert [canonical_id(i) for i in allowed.json()["retired"]] == [planted["poisoned"]], "it selects the memory"
 
 
 @pytest.mark.parametrize("mode, rollback, why", [

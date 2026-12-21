@@ -90,3 +90,4 @@ jobs:
       - run: bash scripts/memory-rollback-e2e.sh -rA
         env:
           MEMORY_IMAGE: bpm-mcp-server:e2e
+          AGENTXDR_MEMORY_E2E_REQUIRED: "1"

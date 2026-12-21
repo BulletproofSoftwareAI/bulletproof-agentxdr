@@ -162,10 +162,29 @@ def test_the_sibling_ports_include_each_siblings_default():
     assert {8440, 8085, 5681, 6333, 6334, 7687, 11434} <= set(zs.SIBLING_PORTS)
 
 
-def test_each_sibling_module_has_a_reason_word_its_real_skip_holds():
+def test_each_real_sibling_module_skips_with_a_reason_that_names_its_sibling():
     assert set(zs.SIBLING_REASON_WORDS) == set(zs.SIBLING_MODULES)
-    for module, word in zs.SIBLING_REASON_WORDS.items():
-        assert word in (ROOT / module).read_text(encoding="utf-8").lower(), module
+    if any(importlib.util.find_spec(p) for p in zs.SIBLING_PACKAGES):
+        pytest.skip("a sibling's package is installed here, so its module would not skip")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *zs.SIBLING_MODULES],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    reasons = dict(re.findall(r"^SKIPPED \[\d+\] (tests/[\w/]+\.py):\d+: (.*)$", r.stdout, re.M))
+    assert set(reasons) == set(zs.SIBLING_MODULES), r.stdout
+    for module, reason in reasons.items():
+        assert zs._names(reason, zs.SIBLING_REASON_WORDS[module]), (module, reason)
+
+
+def test_the_module_inventory_follows_globs_files_and_norecursedirs(tmp_path):
+    for name in ("tests/test_a.py", "tests/sub/test_b.py", "tests/build/test_c.py", "tests/helper.py",
+                 "tests/.hidden/test_d.py", "extra/check_e.py", "solo.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("", encoding="utf-8")
+    ini = {"python_files": ["test_*.py", "*_test.py"], "norecursedirs": ["build", ".*"],
+           "testpaths": ["tests", "ext*", "solo.py"]}
+    config = types.SimpleNamespace(getini=ini.__getitem__, rootpath=tmp_path)
+    assert zs._test_modules(config) == ["solo.py", "tests/sub/test_b.py", "tests/test_a.py"]
 
 
 def _listener(family, host):
@@ -242,9 +261,29 @@ def test_a_run_where_no_test_passes_fails(tmp_path):
     assert "zero-siblings: no test passed" in out
 
 
+SKIP_CALL = '''import pytest
+from _pytest.runner import call_and_report
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    if item.name != "test_more":
+        return None
+    item.ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
+    call_and_report(item, "setup", log=True)
+    call_and_report(item, "teardown", log=True, nextitem=nextitem)
+    item.ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
+    return True
+'''
+
+
 @pytest.mark.parametrize("plugin", [
     "def pytest_collection_modifyitems(config, items):\n    items[:] = [i for i in items if i.name != 'test_more']\n",
     "def pytest_collection_finish(session):\n    session.items[:] = [i for i in session.items if i.name != 'test_more']\n",
+    ("import pytest\n\n\n@pytest.hookimpl(wrapper=True, tryfirst=True)\n"
+     "def pytest_collection_modifyitems(items):\n    items[:] = [i for i in items if i.name != 'test_more']\n"
+     "    return (yield)\n"),
+    SKIP_CALL,
 ])
 def test_a_test_dropped_silently_after_collection_fails_the_run(tmp_path, plugin):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n",
@@ -261,8 +300,12 @@ def test_a_module_left_out_of_collection_fails_the_run(tmp_path):
     assert "zero-siblings: 1 test modules were not collected (tests/test_more.py): run the whole suite" in out
 
 
-def test_a_sibling_skip_for_another_reason_fails_the_run(tmp_path):
-    body = ("import pytest\n\n\n@pytest.mark.parametrize('x', [])\ndef test_graph(x):\n    pass\n")
+@pytest.mark.parametrize("body", [
+    "import pytest\n\n\n@pytest.mark.parametrize('x', [])\ndef test_graph(x):\n    pass\n",
+    "import pytest\n\n\n@pytest.mark.parametrize('memgraph', [])\ndef test_graph(memgraph):\n    pass\n",
+    "import pytest\n\npytest.skip('too slow for CI', allow_module_level=True)\n",
+])
+def test_a_sibling_skip_for_another_reason_fails_the_run(tmp_path, body):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
     assert "zero-siblings: tests/test_memgraph.py was skipped for another reason" in out
@@ -320,7 +363,7 @@ def test_the_network_check_needs_linux(monkeypatch):
 
 def _interfaces(monkeypatch, flags):
     """The network check as on Linux, seeing interfaces lo and zs0 with ``flags`` (SIOCGIFFLAGS)."""
-    import fcntl
+    fcntl = pytest.importorskip("fcntl")
     import struct
 
     def ioctl(fd, request, arg):
@@ -344,6 +387,7 @@ def test_the_network_check_passes_an_interface_that_is_down(monkeypatch):
 
 
 def test_the_network_check_fails_when_it_cannot_read_the_interfaces(monkeypatch):
+    pytest.importorskip("fcntl")
     def broken():
         raise OSError(1, "Operation not permitted")
 

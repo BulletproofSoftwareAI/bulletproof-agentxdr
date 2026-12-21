@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the test suite with AgentXDR alone: no broker, event-router, memory stack,
 # Memgraph or judge (the CI job `zero-siblings`). The suite runs in a new network
-# namespace that has only loopback, as the calling user, with AGENTXDR_ZERO_SIBLINGS=1,
+# namespace that has only loopback, with AGENTXDR_ZERO_SIBLINGS=1 and the caller's
+# environment, as the calling user (run by root, it stays root),
 # so tests/conftest.py refuses to start if any sibling could be reached and fails the
 # run unless every test that needs one was skipped with a reason. A run that passes
 # without the conftest's summary line (the check did not run) exits 3.

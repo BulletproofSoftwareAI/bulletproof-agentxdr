@@ -5,9 +5,10 @@ runs the suite through ``scripts/zero-siblings.sh``, inside a network namespace 
 has only loopback. With it on, this file:
 
 1. stops the run before any test is collected when it is not the whole suite (paths,
-   ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--lf``, ``--ff``, ``--sw``,
-   ``--collect-only``, ``--setup-only``, ``-o``, ``-c``, ``--rootdir`` or
-   ``--confcutdir`` given), or when a
+   ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--ignore-glob``, ``--lf``, ``--ff``,
+   ``--sw``, ``--sw-skip``, ``--sw-reset``, ``--collect-only``, ``--setup-only``,
+   ``--setup-plan``, ``-o``, ``-c``, ``--rootdir`` or ``--confcutdir`` given, or a run
+   from a subfolder), or when a
    sibling could be reached: a setting the node reads for a broker, event-router, memory
    bridge, Memgraph, judge, webhook, SIEM or feed is present (under either prefix,
    ``AGENTXDR_`` or the pre-0.4.0 ``AGENTDR_``, even empty), or a sibling test gate is;
@@ -72,8 +73,9 @@ SIBLING_PACKAGES = {
     "neo4j": "the Memgraph driver (the memgraph extra)",
 }
 
-# Each sibling's default port (its install default; the memory bridge's as
-# scripts/memory-rollback-e2e.sh runs it), which must not answer on loopback.
+# Each sibling's default port, which must not answer on loopback: the broker's and the
+# event-router's API ports as their installers publish them, the memory bridge's as
+# scripts/memory-rollback-e2e.sh runs it, Qdrant's, Memgraph's and Ollama's own.
 SIBLING_PORTS = {
     8440: "authz-broker",
     8085: "event-router",
@@ -208,7 +210,7 @@ class _Tally:
         self.modules: set[str] = set()
         self.collected: list[str] = []
         self.deselected: set[str] = set()
-        self.started: set[str] = set()
+        self.finished: set[str] = set()
         self.problems: list[str] = []
 
     def finish(self, config):
@@ -220,7 +222,9 @@ class _Tally:
             if any(r in EMPTY_REASONS for r in self.skipped[module]):
                 self.problems.append(f"{module} was skipped with no reason")
             word = SIBLING_REASON_WORDS[module]
-            for r in sorted({r for r in self.skipped[module] if r not in EMPTY_REASONS and not _names(r, word)}):
+            other = {r for r in self.skipped[module] if r not in EMPTY_REASONS
+                     and (r.startswith(_PYTEST_EMPTY_PARAMS) or not _names(r, word))}
+            for r in sorted(other):
                 self.problems.append(f"{module} was skipped for another reason ({r!r}): its skip must name {word}")
         missing = sorted(set(_test_modules(config)) - self.modules)
         if missing:
@@ -228,12 +232,16 @@ class _Tally:
                                  "run the whole suite")
         if self.deselected:
             self.problems.append(f"{len(self.deselected)} tests were deselected: run the whole suite")
-        never = [i for i in self.collected if i not in self.started and i not in self.deselected]
+        never = [i for i in self.collected if i not in self.finished and i not in self.deselected]
         if never:
             self.problems.append(f"{len(never)} collected tests never ran ({', '.join(never[:5])}): "
                                  "run the whole suite")
         if not self.others_passed:
             self.problems.append("no test passed")
+
+
+# The skip pytest makes for a parametrize with no cases, whatever its argument names.
+_PYTEST_EMPTY_PARAMS = "got empty parameter set"
 
 
 def _names(reason: str, word: str) -> bool:
@@ -243,18 +251,27 @@ def _names(reason: str, word: str) -> bool:
 
 
 def _test_modules(config) -> list[str]:
-    """Every file under the test paths that pytest would collect as a test module."""
+    """Every file under the test paths that pytest would collect as a test module: test
+    paths may be globs; a file named directly is collected whatever its name; folders
+    matching ``norecursedirs`` are not entered."""
     patterns = config.getini("python_files")
+    skip_dirs = config.getini("norecursedirs")
     root = config.rootpath
-    found = []
-    for testpath in config.getini("testpaths") or ["."]:
-        for path in (root / testpath).rglob("*.py"):
-            rel = path.relative_to(root)
-            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+    found = set()
+    for entry in config.getini("testpaths") or ["."]:
+        bases = sorted(root.glob(entry)) if any(c in entry for c in "*?[") else [root / entry]
+        for base in bases:
+            if base.is_file():
+                found.add(base.relative_to(root).as_posix())
                 continue
-            if any(fnmatch.fnmatch(path.name, p) for p in patterns):
-                found.append(rel.as_posix())
-    return found
+            for path in base.rglob("*.py") if base.is_dir() else ():
+                rel = path.relative_to(root)
+                below = rel.relative_to(base.relative_to(root)).parts[:-1]
+                if any(d == "__pycache__" or any(fnmatch.fnmatch(d, p) for p in skip_dirs) for d in below):
+                    continue
+                if any(fnmatch.fnmatch(path.name, p) for p in patterns):
+                    found.add(rel.as_posix())
+    return sorted(found)
 
 
 _TALLY = pytest.StashKey[_Tally]()
@@ -272,14 +289,12 @@ def pytest_configure(config):
     _CURRENT["tally"] = _Tally()
 
 
-@pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_collection_modifyitems(session, config, items):
-    # Outermost: sees every item collected before any plugin changes the list; each of
-    # them must later run, skip or be reported deselected.
+def pytest_itemcollected(item):
+    # Every item as it is collected, before any plugin can change the list: each must
+    # later run or skip, or be reported deselected.
     tally = _CURRENT.get("tally")
     if tally is not None:
-        tally.collected = [i.nodeid for i in items]
-    return (yield)
+        tally.collected.append(item.nodeid)
 
 
 def pytest_deselected(items):
@@ -305,8 +320,8 @@ def pytest_runtest_logreport(report):
         return
     module = _module(report.nodeid)
     xfail = hasattr(report, "wasxfail")
-    if report.when == "setup":
-        tally.started.add(report.nodeid)
+    if report.when == "call" or (report.when == "setup" and not report.passed):
+        tally.finished.add(report.nodeid)  # reached its call, or stopped at setup
     if module not in SIBLING_MODULES:
         if report.when == "call" and report.passed and not xfail:
             tally.others_passed += 1

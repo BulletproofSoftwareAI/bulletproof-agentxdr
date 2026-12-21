@@ -320,12 +320,15 @@ tokens:
 ```
 
 - A tenant id is 1 to 32 lower-case letters, digits and inner hyphens (`finance`,
-  `bu-emea`). Token names stay unique across tenants. Restart `agentxdr serve` after
-  adding a tenant's first token.
+  `bu-emea`). Token names and token hashes stay unique across tenants. Restart
+  `agentxdr serve` after adding a tenant's first token.
 - The tenant comes only from the token. No header, query or body field picks one.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
-  alerts, triage, holds, cases and console records: the default tenant in the data dir
-  as before, tenant `t` in `<data dir>/tenants/t/` (created 0700). Every ledger is
+  alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
+  default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
+  (`tenants/` and each tenant folder 0700). A tenant folder, ledger or key that is a
+  symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or is the same file
+  as another tenant's is refused at start. Every ledger is
   signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
   Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
   the default tenant keeps `AgentDR…`.
@@ -334,13 +337,17 @@ tokens:
   nowhere (404, or 409 for release and undo), and nothing is recorded.
 - The broker and event-router feeds, containment, the memory rollback and broker
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
-  HTTP and is alert-and-case only.
+  HTTP and is alert-and-case only. The event-router feed skips this node's own
+  `agentxdr.*` events, so a webhook pointed at that event-router does not loop a
+  business unit's alerts into the default ledger.
 - A business unit's alerts carry `tenant` (in the record, the webhook payload, the
   OTLP attribute `agentxdr.tenant` and the syslog `tenant=` parameter), and its
   `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows
-  `tenant: <id>`. Its `/v1/stats` leaves out the node-wide SIEM counters and feeds.
-- `GET /health` stays node-wide; with tenants it adds `tenant_ledgers` (`all readable`
-  or how many are not), naming none.
+  `tenant: <id>`. Its `/v1/stats` shows its own SIEM counters and leaves out the feeds.
+- `GET /health` stays node-wide. With tenants it shows no counts, reports each
+  dependency (judge, webhook, SIEM) as its worst tenant's, and adds `tenant_ledgers`
+  (`all readable` or how many are not), naming no tenant.
+- A business unit's case export prints `verify-case` with its `--ledger`.
 - Verify a tenant's ledger on the host with `agentxdr verify-ledger --tenant finance`;
   replay it with `agentxdr replay --ledger <data dir>/tenants/finance/ledger.db`. There
   is no cross-tenant read API. The design: `docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md`.

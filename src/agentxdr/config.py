@@ -290,6 +290,25 @@ class Config:
         check_tenant_id(tenant)
         return self.data_dir if tenant == DEFAULT_TENANT else self.tenants_dir / tenant
 
+    def check_tenant_paths(self, tenant: str) -> None:
+        """Refuse a business unit's state that is not plainly its own: a symbolic link at
+        the tenants folder, the tenant's folder or any of its files, a folder that resolves
+        anywhere but ``<tenants folder>/<id>``, or (with ``AGENTXDR_STATE_ROOT``) state off the
+        state root's mount. ``ValueError``. The default tenant's files are checked by
+        :meth:`check_state_paths`."""
+        if tenant == DEFAULT_TENANT:
+            return
+        d = self.tenant_dir(tenant)
+        for p in (self.tenants_dir, d, d / "ledger.db", d / "privacy.key", d / "feeds.json"):
+            if p.is_symlink():
+                raise ValueError(f"{p} is a symbolic link; a tenant's state must be its own folder and files")
+        if d.exists() and os.path.realpath(d) != os.path.join(os.path.realpath(self.tenants_dir), tenant):
+            raise ValueError(f"tenant folder {d} resolves outside {self.tenants_dir}")
+        root = _env("STATE_ROOT")
+        if root:
+            check_state_root(root, {"tenant folder": d, "tenant ledger": d / "ledger.db",
+                                    "tenant privacy key": d / "privacy.key"})
+
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"
 

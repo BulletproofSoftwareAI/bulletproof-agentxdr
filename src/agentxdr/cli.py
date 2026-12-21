@@ -69,6 +69,11 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
     except TenantIdError as err:
         print(f"error: --tenant: {err}", file=sys.stderr)
         return 2
+    try:
+        config.check_tenant_paths(tenant)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
     if tenant != DEFAULT_TENANT and not path.exists():
         # Opening it would create an empty ledger and call it intact.
         print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)

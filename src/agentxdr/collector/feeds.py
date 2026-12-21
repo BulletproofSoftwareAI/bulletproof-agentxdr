@@ -30,6 +30,8 @@ log = logging.getLogger("agentxdr.feeds")
 
 MAX_PAGES_PER_TICK = 50
 MAX_KNOWN_DECISIONS = 50_000
+#: Event types this node emits (``agentxdr.alert``); the router feed never ingests them.
+OWN_EVENT_PREFIX = "agentxdr."
 
 
 class Feed:
@@ -76,8 +78,16 @@ class FeedPuller:
         self._feeds.append(Feed("broker", "seq", lambda c: fetch_broker_feed(client, base_url, token, c), mapper))
 
     def add_router(self, client: httpx.Client, base_url: str, token: str | None) -> None:
+        def mapper(row: dict[str, Any]) -> AgentEvent | None:
+            # This node's own output relayed back (its alert webhook pointed at the same
+            # event-router): never a step. With tenants (C3.3), ingesting it would put a
+            # business unit's alert into the default tenant's ledger.
+            if str(row.get("type") or "").startswith(OWN_EVENT_PREFIX):
+                return None
+            return from_routing_row(row)
+
         self._feeds.append(Feed("event_router", "id", lambda c: fetch_router_log(client, base_url, token, c),
-                                from_routing_row))
+                                mapper))
 
     @property
     def enabled(self) -> bool:

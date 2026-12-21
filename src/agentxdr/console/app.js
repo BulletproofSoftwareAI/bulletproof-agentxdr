@@ -47,7 +47,7 @@ const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
                 me: null, selected: new Set(), triageIds: null, releaseClass: null, undoId: null,
-                caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
+                signinSeq: 0, caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
                 traceWanted: null };
 
 const $ = (id) => document.getElementById(id);
@@ -148,14 +148,19 @@ function idleSignOut(tok) {
 }
 
 async function signIn(tok) {
+  // Only the newest sign-in may finish: an older one answering late must not label or load
+  // the session of a token entered after it (it may be another tenant's).
+  const attempt = ++state.signinSeq;
   SESSION.hold(tok);
   try {
     const me = await api('/v1/console/signin', 'POST');
+    if (attempt !== state.signinSeq) return;
     SESSION.start(me.idle_timeout_s);
     state.me = { name: String(me.name || ''), roles: Array.isArray(me.roles) ? me.roles.map(String) : [],
                  // A business unit's token (C3.3): every view below is that tenant's.
                  tenant: me.tenant ? String(me.tenant) : '' };
   } catch (err) {
+    if (attempt !== state.signinSeq) return;
     SESSION.end();
     showSignin(err instanceof AuthError ? err.message : 'Could not reach the node: ' + err.message);
     return;
@@ -658,7 +663,8 @@ function renderPlaybooks(d) {
 
 const HEALTH_KIND = { ok: 'ok', off: '', degraded: 'sev-medium', down: 'bad' };
 const HEALTH_LABEL = { ledger: 'Ledger', judge: 'Judge (tier 3)', broker_feed: 'Broker feed', router_feed: 'Event-router feed',
-                       containment: 'Containment link', memory_rollback: 'Memory rollback link', alert_webhook: 'Alert webhook' };
+                       containment: 'Containment link', memory_rollback: 'Memory rollback link', alert_webhook: 'Alert webhook',
+                       tenant_ledgers: 'Tenant ledgers' };
 
 function renderHealth(d) {
   const h = d.health;
@@ -1047,7 +1053,8 @@ async function exportCase() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     $('case-msg').textContent = `Exported ${plural((doc.records || []).length, 'record')} and the signed export record. `
-      + 'Check it with: agentxdr verify-case <file> --public-key <this node\'s key>.';
+      + 'Check it with: agentxdr verify-case <file> --public-key <this node\'s key>'
+      + (state.me && state.me.tenant ? ' --ledger <this tenant\'s ledger export>.' : '.');
     loadCase();
   } catch (err) {
     if (err instanceof AuthError) { signOut(err.message); return; }
@@ -1088,9 +1095,10 @@ function resetSession() {
   state.caseFrom = null;
   state.caseNoteMode = null;
   state.caseNoteFor = null;
-  state.caseShown = null;
-  state.caseShownStatus = null;
+  state.caseId = null;
   state.traceWanted = null;
+  // Nothing the last token was shown stays on the page (it may have been another tenant's).
+  renderCaseDetail(null, 'Select a case.');
   clearStepUp();
   for (const id of ['triage-dialog', 'release-dialog', 'case-dialog', 'case-note-dialog']) if ($(id).open) $(id).close();
 }

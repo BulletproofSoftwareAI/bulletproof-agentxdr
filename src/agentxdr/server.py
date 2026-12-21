@@ -48,6 +48,7 @@ ingests the broker's decision feed and event-router's routing log
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -251,18 +252,20 @@ class Plane:
 
     def __init__(self, config: Config, broker_client: httpx.Client | None = None,
                  memory_client: httpx.Client | None = None, *, tenant: str = DEFAULT_TENANT,
-                 key: SigningKey | None = None, siem: SiemExporter | None = None):
+                 key: SigningKey | None = None):
         """One tenant's plane (C3.3). The default tenant's is the single-tenant node, with
         the node-wide links (feeds, containment, memory rollback); another tenant's keeps
         its own ledger, privacy key, graph, detection state, alerts and cases under
-        ``<data dir>/tenants/<id>/``, shares the node ``key`` and SIEM exporter, and has
-        no links: its steps come over HTTP ingest only, so it is alert-and-case only."""
+        ``<data dir>/tenants/<id>/`` and its own SIEM exporter (queue and counters), shares
+        the node ``key``, and has no links: its steps come over HTTP ingest only, so it is
+        alert-and-case only."""
         self.config = config
         self.tenant = tenant
         node_links = tenant == DEFAULT_TENANT
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if not node_links:
-            config.tenant_dir(tenant).mkdir(mode=0o700, parents=True, exist_ok=True)
+            config.tenants_dir.mkdir(mode=0o700, exist_ok=True)
+            config.tenant_dir(tenant).mkdir(mode=0o700, exist_ok=True)
         if key is not None:
             self.key = key
         elif config.key_path.exists():
@@ -278,7 +281,8 @@ class Plane:
         self.alerter = Alerter(config.alert_threshold, config.alert_webhook, config.alert_webhook_token)
         # C3.2: alerts to an OTLP collector and/or syslog; off unless configured,
         # and a bad setting stops the node rather than silently exporting nothing.
-        self.siem = siem if siem is not None else SiemExporter.from_config(config)
+        # One exporter per tenant, so no tenant's alerts fill another's queue or counters.
+        self.siem = SiemExporter.from_config(config)
         # Containment needs both a broker URL and its own responder-role token;
         # without them every playbook is alert-only (C2.1). The Responder always
         # calls the broker: the runner decides whether enforce mode lets it.
@@ -462,8 +466,12 @@ class Plane:
             return {"record_id": record["record_id"], "seq": record["seq"],
                     "detections": detections, "disposition": disposition.to_dict()}
 
-    def health(self) -> dict[str, Any]:
+    def health(self, counts: bool = True) -> dict[str, Any]:
         """The health/v1 document: one check per dependency, worst status wins.
+
+        ``counts=False`` (a node with tenants, C3.3: the document is public) leaves out the
+        record counts, feed cursors and contained/held/owed numbers, which would show one
+        tenant's activity to anyone.
 
         The ledger is required (down if it cannot be read). The judge, each
         feed and the alert webhook are optional: "off" when not configured,
@@ -473,7 +481,8 @@ class Plane:
         """
         checks: list[dict[str, str]] = []
         try:
-            checks.append({"name": "ledger", "status": "ok", "detail": f"{self.ledger.head()} records"})
+            head = self.ledger.head()
+            checks.append({"name": "ledger", "status": "ok", "detail": f"{head} records" if counts else "readable"})
         except Exception as exc:  # noqa: BLE001 - a health probe reports, it does not raise
             checks.append({"name": "ledger", "status": "down", "detail": f"unreadable ({type(exc).__name__})"})
         judge = self.engine.judge
@@ -492,9 +501,10 @@ class Plane:
                 checks.append({"name": label, "status": "off", "detail": "not configured"})
             elif f["last_error"]:
                 checks.append({"name": label, "status": "degraded",
-                               "detail": f"last pull failed ({f['last_error']}); cursor {f['cursor']}"})
+                               "detail": f"last pull failed ({f['last_error']})"
+                                         + (f"; cursor {f['cursor']}" if counts else "")})
             else:
-                checks.append({"name": label, "status": "ok", "detail": f"cursor {f['cursor']}"})
+                checks.append({"name": label, "status": "ok", "detail": f"cursor {f['cursor']}" if counts else "pulling"})
         link = self.responses.link
         if not link.configured:
             checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
@@ -504,8 +514,9 @@ class Plane:
                                      + (f": {link.last_refusal}" if link.last_refusal else "")})
         else:
             checks.append({"name": "containment", "status": "ok",
-                           "detail": f"{len(link.contained)} classes contained, {len(link.pending)} owed" + ("" if self.engine.mode() == "enforce"
-                                                                         else ", shadow: will not act")})
+                           "detail": (f"{len(link.contained)} classes contained, {len(link.pending)} owed" if counts
+                                      else "linked") + ("" if self.engine.mode() == "enforce"
+                                                        else ", shadow: will not act")})
         memory = self.responses.memory
         if not memory.enabled:
             checks.append({"name": "memory_rollback", "status": "off",
@@ -518,7 +529,8 @@ class Plane:
                                      + (f": {memory.last_refusal}" if memory.last_refusal else "")})
         else:
             checks.append({"name": "memory_rollback", "status": "ok",
-                           "detail": f"{len(memory.rolled_back)} rollbacks held, {len(memory.pending)} owed"
+                           "detail": (f"{len(memory.rolled_back)} rollbacks held, {len(memory.pending)} owed" if counts
+                                      else "linked")
                                      + ("" if self.engine.mode() == "enforce" else ", shadow: will not act")})
         if not self.alerter.webhook:
             checks.append({"name": "alert_webhook", "status": "off", "detail": "not configured"})
@@ -726,8 +738,11 @@ class Plane:
         return {"format": EXPORT_FORMAT, "case_id": case_id, "case": case,
                 "node": {"component": "agentxdr", "version": __version__, "public_key": node_public},
                 "records": rows, "export_record": export_row,
-                "verify": "agentxdr verify-case <this file> --public-key <the node's public key>; take the key "
-                          "from /.well-known/agentxdr-node.json, not from this file"}
+                "verify": "agentxdr verify-case <this file> --public-key <the node's public key>"
+                          + ("" if self.tenant == DEFAULT_TENANT else
+                             f" --ledger <this tenant's GET /v1/ledger/export file, or <data dir>/tenants/"
+                             f"{self.tenant}/ledger.db>")
+                          + "; take the key from /.well-known/agentxdr-node.json, not from this file"}
 
 
 def role(*allowed: str):
@@ -769,8 +784,14 @@ class Tenants:
         with self._lock:
             plane = self._planes.get(tenant)
             if plane is None:
-                plane = self._planes[tenant] = Plane(self.config, tenant=tenant, key=self.default.key,
-                                                     siem=self.default.siem)
+                # Its folder and files must be its own: no link, no other tenant's file.
+                self.config.check_tenant_paths(tenant)
+                plane = Plane(self.config, tenant=tenant, key=self.default.key)
+                ledger = os.stat(self.config.tenant_ledger_path(tenant))
+                for other in self._planes.values():
+                    if os.path.samestat(ledger, os.stat(self.config.tenant_ledger_path(other.tenant))):
+                        raise ValueError(f"tenant {tenant}'s ledger is the same file as tenant {other.tenant}'s")
+                self._planes[tenant] = plane
             return plane
 
     def plane_for(self, caller: TokenEntry) -> Plane:
@@ -824,13 +845,19 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             yield
         finally:
             default_plane.feeds.stop()
-            default_plane.siem.close()  # shared by every tenant's plane
+            for p in tenants.planes():
+                p.siem.close()
+                close = getattr(p.graph, "close", None)  # a Memgraph driver per tenant
+                if close is not None:
+                    close()
 
     app = FastAPI(title="AgentXDR", version=__version__, lifespan=lifespan)
     app.state.plane = default_plane
     app.state.tenants = tenants
     app.state.tokens = tokens
-    console_last: dict[tuple[str, str], tuple[float, str]] = {}
+    # Per-credential state below is keyed by the whole token entry (name, hash, roles and
+    # tenant), so it can never carry over to a token of another tenant (C3.3).
+    console_last: dict[tuple[TokenEntry, str], tuple[float, str]] = {}
     console_last_lock = threading.Lock()
 
     @app.exception_handler(RequestValidationError)
@@ -844,10 +871,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         return JSONResponse(status_code=422, content={"detail": errors})
 
     # Triage records charged to each token in the last TRIAGE_WINDOW_S: (monotonic time, alerts).
-    triage_spent: dict[str, deque[tuple[float, int]]] = {}
+    triage_spent: dict[TokenEntry, deque[tuple[float, int]]] = {}
     triage_spent_lock = threading.Lock()
 
-    def charge_triage(name: str, n: int) -> None:
+    def charge_triage(name: TokenEntry, n: int) -> None:
         """Charge ``n`` alerts to a token's triage budget, or 429 (nothing charged, nothing written)."""
         limit = config.triage_per_minute
         if limit <= 0:
@@ -866,11 +893,11 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     # Case writes charged to each token in the last minute (monotonic times), and each
     # token's last case export.
-    case_spent: dict[str, deque[float]] = {}
-    case_exported: dict[str, float] = {}
+    case_spent: dict[TokenEntry, deque[float]] = {}
+    case_exported: dict[TokenEntry, float] = {}
     case_spent_lock = threading.Lock()
 
-    def charge_case(name: str) -> None:
+    def charge_case(name: TokenEntry) -> None:
         """One case write against the token's per-minute budget, or 429 (nothing written)."""
         limit = config.case_writes_per_minute
         if limit <= 0:
@@ -903,9 +930,20 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # health/v1: 200 while ok or degraded, 503 when down. Node-wide and public: the
         # default tenant's checks, plus one line for the other tenants' ledgers, with no
         # tenant's name or record count.
-        doc = default_plane.health()
         others = [p for p in tenants.planes() if p is not default_plane]
+        doc = default_plane.health(counts=not others)
         if others:
+            # Each tenant has its own judge client, alerter and SIEM exporter: a check is as
+            # healthy as its worst tenant's (count-free details, no tenant named).
+            for p in others:
+                theirs = {c["name"]: c for c in p.health(counts=False)["checks"]}
+                for c in doc["checks"]:
+                    t = theirs.get(c["name"])
+                    if t is not None and HEALTH_RANK[t["status"]] > HEALTH_RANK[c["status"]]:
+                        c.update(t)
+            worst = max((HEALTH_RANK[c["status"]] for c in doc["checks"]), default=0)
+            doc["status"] = next(s for s, r in HEALTH_RANK.items() if r == worst and s != "off")
+            doc["ok"] = doc["status"] != "down"
             unreadable = 0
             for p in others:
                 try:
@@ -980,7 +1018,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def triage_answer(plane: Plane, ids: list[str], b: TriageBody, caller: TokenEntry) -> dict[str, Any]:
         note = b.note.strip() if b.note else None
         # Each distinct alert named counts against the token's budget, recorded or not.
-        charge_triage(caller.name, len(set(ids)))
+        charge_triage(caller, len(set(ids)))
         try:
             return {"triaged": plane.triage(ids, b.status, note or None, caller)}
         except KeyError as err:
@@ -1055,9 +1093,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         """Open a case from alerts and/or sessions; its alerts become ``escalated``."""
         caller, plane = s.caller, s.plane
         b = parse_body(CaseOpenBody, body)
-        charge_case(caller.name)
+        charge_case(caller)
         if b.alert_ids:
-            charge_triage(caller.name, len(set(b.alert_ids)))
+            charge_triage(caller, len(set(b.alert_ids)))
         return case_call(lambda: plane.open_case(b.title, b.alert_ids, b.trace_ids, b.note, caller))
 
     @app.get("/v1/cases/{case_id}")
@@ -1071,7 +1109,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         caller, plane = s.caller, s.plane
         known_case(plane, case_id)
         b = parse_body(CaseNoteBody, body)
-        charge_case(caller.name)
+        charge_case(caller)
         return case_call(lambda: plane.note_case(case_id, b.text, caller))
 
     @app.post("/v1/cases/{case_id}/links")
@@ -1081,9 +1119,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         b = parse_body(CaseLinkBody, body)
         if not b.alert_ids and not b.trace_ids:
             raise HTTPException(422, "name at least one alert_ids or trace_ids entry")
-        charge_case(caller.name)
+        charge_case(caller)
         if b.alert_ids:
-            charge_triage(caller.name, len(set(b.alert_ids)))
+            charge_triage(caller, len(set(b.alert_ids)))
         return case_call(lambda: plane.link_case(case_id, b.alert_ids, b.trace_ids, caller))
 
     @app.post("/v1/cases/{case_id}/status")
@@ -1091,7 +1129,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         caller, plane = s.caller, s.plane
         known_case(plane, case_id)
         b = parse_body(CaseStatusBody, body)
-        charge_case(caller.name)
+        charge_case(caller)
         return case_call(lambda: plane.set_case_status(case_id, b.status, b.note, caller))
 
     @app.get("/v1/cases/{case_id}/export")
@@ -1101,10 +1139,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         known_case(plane, case_id)
         now = time.monotonic()
         with case_spent_lock:
-            last = case_exported.get(caller.name)
+            last = case_exported.get(caller)
             if config.export_min_interval_s > 0 and last is not None and now - last < config.export_min_interval_s:
                 raise HTTPException(429, "one case export every few seconds per token; try again shortly")
-            case_exported[caller.name] = now
+            case_exported[caller] = now
         doc = case_call(lambda: plane.case_export(case_id, caller))
         return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="agentxdr-case-{case_id}.json"',
                                           "Cache-Control": "no-store"})
@@ -1183,12 +1221,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         rec = plane.ledger.append(CONSOLE_KIND, {"event": event, "actor": caller.name,
                                                   "roles": sorted(caller.roles), **extra})
         with console_last_lock:
-            console_last[(caller.name, event)] = (time.monotonic(), rec["record_id"])
+            console_last[(caller, event)] = (time.monotonic(), rec["record_id"])
         return rec
 
-    def recent_console_record(name: str, event: str, window_s: float) -> str | None:
+    def recent_console_record(caller: TokenEntry, event: str, window_s: float) -> str | None:
         with console_last_lock:
-            hit = console_last.get((name, event))
+            hit = console_last.get((caller, event))
         return hit[1] if hit and time.monotonic() - hit[0] < window_s else None
 
     def me(plane: Plane, caller: TokenEntry) -> dict[str, Any]:
@@ -1207,7 +1245,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def console_signin(s: Scope = Depends(scoped(*CONSOLE_ROLES))) -> dict[str, Any]:
         """The console's sign-in: who this token is, recorded as a signed ``console`` record."""
         caller, plane = s.caller, s.plane
-        if recent_console_record(caller.name, "signin", CONSOLE_RECORD_COALESCE_S) is None:
+        if recent_console_record(caller, "signin", CONSOLE_RECORD_COALESCE_S) is None:
             console_record(plane, caller, "signin")
         return me(plane, caller)
 
@@ -1215,7 +1253,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def console_signout(body: SignoutBody = SignoutBody(),
                         s: Scope = Depends(scoped(*CONSOLE_ROLES))) -> dict[str, Any]:
         caller, plane = s.caller, s.plane
-        earlier = recent_console_record(caller.name, "signout", CONSOLE_RECORD_COALESCE_S)
+        earlier = recent_console_record(caller, "signout", CONSOLE_RECORD_COALESCE_S)
         if earlier is not None:
             return {"recorded": earlier}
         rec = console_record(plane, caller, "signout", cause=body.cause)
@@ -1226,7 +1264,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         """The whole ledger as JSON lines, each row as stored (verifiable offline with the node
         key). Recorded before the first byte, so the export lists its own record."""
         caller, plane = s.caller, s.plane
-        if config.export_min_interval_s > 0 and recent_console_record(caller.name, "export", config.export_min_interval_s):
+        if config.export_min_interval_s > 0 and recent_console_record(caller, "export", config.export_min_interval_s):
             raise HTTPException(429, "one ledger export every few seconds per token; try again shortly")
         own = console_record(plane, caller, "export")
         last = own["seq"]
@@ -1255,9 +1293,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.get("/v1/stats")
     def stats(s: Scope = reader) -> dict[str, Any]:
         plane = s.plane
-        # The SIEM exporter is shared by every tenant, so its counters are node-wide: only
-        # the default tenant sees them (and the feeds, which are its own). Another tenant
-        # sees its own engine and alert counters.
+        # Every counter here is the caller's tenant's own (each tenant has its own engine,
+        # alerter and SIEM exporter); only the default tenant has feeds.
         node_wide = plane.tenant == DEFAULT_TENANT
         return {"mode": plane.engine.mode(),
                 **({} if node_wide else {"tenant": plane.tenant}),
@@ -1266,8 +1303,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                 "judge": {"enabled": bool(plane.engine.judge and plane.engine.judge.enabled),
                           "model": plane.engine.judge.model if plane.engine.judge else None},
                 "alert_threshold": plane.alerter.threshold,
-                "counters": {**plane.engine.counters, **plane.alerter.counters,
-                             **(plane.siem.stats() if node_wide else {})},
+                "counters": {**plane.engine.counters, **plane.alerter.counters, **plane.siem.stats()},
                 "siem": {"otlp": bool(plane.siem.otlp_url),
                          "syslog": plane.siem.syslog.transport if plane.siem.syslog else None},
                 "feeds": plane.feeds.stats()}

@@ -24,6 +24,7 @@ node's default plane, and with a new route that has no probe, the same sweep fai
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -224,6 +225,17 @@ PROBES: dict[tuple[str, str], ProbeBuilder] = {
 
 #: Query string for the automatic GET probe: as much as each route will show.
 GET_QUERY = "limit=1000&include_console=true"
+#: The only query parameters a GET route may take and still be probed automatically. A
+#: route taking any other (an id, a session, a filter) needs a PROBES entry.
+AUTO_QUERY_PARAMS = {"limit", "include_console", "status"}
+
+
+def _query_params(app, method: str, path: str) -> set[str]:
+    names = set()
+    for r in app.routes:
+        if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            names |= {q.name for q in getattr(getattr(r, "dependant", None), "query_params", [])}
+    return names
 
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
 OWN_DATA = {("GET", "/v1/feed"): "marker", ("GET", "/v1/alerts"): "marker", ("GET", "/v1/cases"): "marker",
@@ -239,13 +251,59 @@ def ledger_secrets(client: TestClient, s: Seed) -> set[str]:
 
 
 def routes(app) -> list[tuple[str, str]]:
-    """Every (method, path) the app serves, straight from its router."""
+    """Every (method, path) the app serves, straight from its router. A route with no HTTP
+    methods (a mount, a websocket) is listed as ``("?", path)``: the sweep has no probe for it,
+    so it fails until it is given one. HEAD is listed only where no GET covers the path."""
     out = []
     for r in app.routes:
-        for m in sorted(getattr(r, "methods", None) or ()):
-            if m != "HEAD":
+        methods = set(getattr(r, "methods", None) or ())
+        if not methods:
+            out.append(("?", getattr(r, "path", repr(r))))
+            continue
+        for m in sorted(methods):
+            if m != "HEAD" or "GET" not in methods:
                 out.append((m, r.path))
     return sorted(set(out))
+
+
+#: The only routes that answer without a token (nothing tenant-specific in them). Every
+#: other route is under /v1 and must take its plane from scoped().
+PUBLIC = {("GET", "/health"), ("GET", "/.well-known/agentxdr-node.json"), ("GET", "/.well-known/agentdr-node.json"),
+          ("GET", "/console"), ("GET", "/console/cases"), ("GET", "/console/{asset}"),
+          ("GET", "/openapi.json"), ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/redoc")}
+
+
+def _uses_scoped(route) -> bool:
+    """True when the route's dependencies include a scoped() dependency (its tenant plane)."""
+    stack = list(getattr(getattr(route, "dependant", None), "dependencies", []))
+    while stack:
+        d = stack.pop()
+        if getattr(d.call, "__qualname__", "").startswith("scoped.<locals>."):
+            return True
+        stack.extend(d.dependencies)
+    return False
+
+
+def structural_failures(client: TestClient) -> list[str]:
+    """Each route is public (listed above) or a /v1 route that takes scoped() and answers
+    401 without a token."""
+    failures = []
+    by_path = {}
+    for r in client.app.routes:
+        by_path.setdefault(getattr(r, "path", None), []).append(r)
+    for method, path in routes(client.app):
+        if (method, path) in PUBLIC:
+            continue
+        if method == "?" or not path.startswith("/v1/"):
+            failures.append(f"{method} {path} is neither a listed public route nor a /v1 route")
+            continue
+        if not any(_uses_scoped(r) for r in by_path.get(path, []) if method in (getattr(r, "methods", None) or ())):
+            failures.append(f"{method} {path} does not take its plane from scoped()")
+        url = re.sub(r"\{[^}]+\}", "x", path)
+        status = client.request(method, url).status_code
+        if status != 401:
+            failures.append(f"{method} {path} answered {status} without a token, not 401")
+    return failures
 
 
 def _absent_like(value: str) -> str:
@@ -294,11 +352,19 @@ def _scrubbed(resp, sent: list[str]) -> str:
     return text
 
 
-def _masked(resp, ids: list[str]) -> tuple[int, str]:
+#: Headers that may differ between two equal answers (when they were sent, how long).
+VOLATILE_HEADERS = {"date", "content-length"}
+#: How a refusal of another tenant's id may answer: the unknown-id answer of that route.
+REFUSED = {403, 404, 409}
+
+
+def _masked(resp, ids: list[str]) -> tuple[int, str, str]:
     text = resp.text
+    headers = json.dumps(sorted((k, v) for k, v in resp.headers.items() if k.lower() not in VOLATILE_HEADERS))
     for i in ids:
         text = text.replace(i, "<ID>")
-    return resp.status_code, text
+        headers = headers.replace(i, "<ID>")
+    return resp.status_code, text, headers
 
 
 def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:
@@ -324,14 +390,22 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
         for method, path in routes(app):
             builder = PROBES.get((method, path))
             if builder is None:
-                if method == "GET" and "{" not in path:
+                if method == "GET" and "{" not in path and _query_params(app, method, path) <= AUTO_QUERY_PARAMS:
                     builder = lambda me_, o_: [Probe(query=GET_QUERY)]  # noqa: E731
                 else:
                     failures.append(f"no cross-tenant probe for {method} {path}: add one to PROBES")
                     continue
             for other in others:
                 for probe in builder(me, other):
+                    own_before = tenants.get(me.tenant).ledger.head()
                     resp = _call(client, me, method, path, probe)
+                    if probe.foreign:
+                        if resp.status_code not in REFUSED:
+                            failures.append(f"{method} {path} as {me.tenant} answered {other.tenant}'s id with "
+                                            f"{resp.status_code}, not 403, 404 or 409")
+                        if tenants.get(me.tenant).ledger.head() != own_before:
+                            failures.append(f"{method} {path} as {me.tenant} recorded something for "
+                                            f"{other.tenant}'s id")
                     sent = _strings(probe.body) + list(probe.params.values()) + [me.token]
                     text = _scrubbed(resp, sent)
                     for secret in sorted(hidden[other.tenant]):
@@ -373,6 +447,42 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                                 f"{o.tenant}'s ledger")
 
 
+#: Plain GET routes whose answers record nothing; compared before and after another
+#: tenant's activity (the ledger export records itself, so it is not one of them).
+QUIET_QUERY = "limit=1000"
+
+
+def quiet_snapshot(client: TestClient, me: Seed) -> dict[str, tuple[int, str]]:
+    out = {}
+    for method, path in routes(client.app):
+        if method == "GET" and "{" not in path and path != "/v1/ledger/export":
+            r = client.get(f"{path}?{QUIET_QUERY}", headers=H(me.token))
+            out[path] = (r.status_code, r.text)
+    return out
+
+
+def aggregate_failures(client: TestClient, seeds: dict[str, Seed]) -> list[str]:
+    """No answer to one tenant changes when another tenant works: no counts, sizes or
+    states of another tenant's leak through (a count carries no marker or id)."""
+    failures = []
+    for me in seeds.values():
+        before = quiet_snapshot(client, me)
+        for other in seeds.values():
+            if other is me:
+                continue
+            n = secrets.token_hex(3)
+            for body in (_span(f"busy-{other.marker}-{n}", f"spn-b{n}", other.agent_id),
+                         _span(f"busy-{other.marker}-{n}", f"spn-c{n}", other.agent_id, exfil=False)):
+                assert client.post("/v1/ingest/otel", json=body, headers=H(other.token)).status_code == 200
+            assert client.post("/v1/cases", json={"title": f"busy {n}", "trace_ids": [other.trace_id]},
+                               headers=H(other.token)).status_code == 200
+        after = quiet_snapshot(client, me)
+        for path in sorted(before):
+            if before[path] != after[path]:
+                failures.append(f"GET {path} as {me.tenant} changed when other tenants worked")
+    return failures
+
+
 # --- the done check -------------------------------------------------------------------
 
 def test_no_tenant_reads_another_tenants_sessions_alerts_or_ledger_through_any_route(tmp_path):
@@ -382,7 +492,7 @@ def test_no_tenant_reads_another_tenants_sessions_alerts_or_ledger_through_any_r
     # Every protected route is in the sweep: nothing below /v1 is skipped.
     assert {p for _, p in routes(app) if p.startswith("/v1/")} >= {
         "/v1/feed", "/v1/alerts", "/v1/records/{record_id}", "/v1/ledger/export", "/v1/cases/{case_id}"}
-    failures = sweep(client, seeds, app)
+    failures = structural_failures(client) + sweep(client, seeds, app) + aggregate_failures(client, seeds)
     assert failures == [], "\n".join(failures)
 
 
@@ -395,11 +505,17 @@ def test_no_tenant_reaches_the_default_tenants_containment_rollbacks_or_verdicts
     assert d.agent_id in client.get("/v1/responses", headers=H(d.token)).json()["contained"]
     assert d.rollback_id in client.get("/v1/memory/rollbacks", headers=H(d.token)).text
     assert f"brk-{d.marker}" in client.get("/v1/verdicts", headers=H(d.token)).text
-    failures = sweep(client, seeds, client.app)
+    failures = sweep(client, seeds, client.app) + aggregate_failures(client, seeds)
     assert failures == [], "\n".join(failures)
-    acme = seeds["acme"]
-    r = client.post("/v1/release", json={"agent_class": d.agent_id, "step_up": _step_up(acme)}, headers=H(acme.token))
-    assert r.status_code == 409 and d.agent_id in client.get("/v1/responses", headers=H(d.token)).json()["contained"]
+    plane = client.app.state.plane
+    for t in ("acme", "globex-emea"):
+        s = seeds[t]
+        r = client.post("/v1/release", json={"agent_class": d.agent_id, "step_up": _step_up(s)}, headers=H(s.token))
+        assert r.status_code == 409, r.text
+        r = client.post(f"/v1/memory/rollbacks/{d.rollback_id}/undo", json={"step_up": _step_up(s)}, headers=H(s.token))
+        assert r.status_code == 409, r.text
+    assert d.agent_id in plane.responses.link.contained and d.rollback_id in plane.responses.memory.rolled_back
+    assert d.agent_id in client.get("/v1/responses", headers=H(d.token)).json()["contained"]
 
 
 def test_each_tenant_sees_its_own_data_and_only_its_own(tmp_path):
@@ -590,6 +706,16 @@ def test_health_reports_tenant_ledgers_without_naming_them(tmp_path):
     line = [c for c in doc["checks"] if c["name"] == "tenant_ledgers"]
     assert line == [{"name": "tenant_ledgers", "status": "ok", "detail": "all readable"}]
     assert "acme" not in json.dumps(doc) and "globex" not in json.dumps(doc)
+    # No counts on a node with tenants: the document is public.
+    assert {c["name"]: c["detail"] for c in doc["checks"]}["ledger"] == "readable"
+    assert not re.search(r"\d+ (records|classes|rollbacks)", json.dumps(doc))
+
+
+def test_health_on_a_linked_node_with_tenants_has_no_counts(tmp_path):
+    client, _, _ = make_linked_node(tmp_path)
+    checks = {c["name"]: c["detail"] for c in client.get("/health").json()["checks"]}
+    assert checks["ledger"] == "readable"
+    assert checks["containment"].startswith("linked") and checks["memory_rollback"].startswith("linked")
 
 
 def test_a_business_unit_has_no_node_links(tmp_path):
@@ -598,7 +724,8 @@ def test_a_business_unit_has_no_node_links(tmp_path):
     assert plane.responses.link.configured is False and plane.responses.memory.configured is False
     assert plane.feeds.stats() == {}
     assert plane.key is client.app.state.tenants.default.key
-    assert plane.siem is client.app.state.tenants.default.siem
+    # Its own SIEM exporter: its own queue and counters.
+    assert plane.siem is not client.app.state.tenants.default.siem
 
 
 # --- Memgraph: one label prefix per tenant ----------------------------------------------------
@@ -662,11 +789,13 @@ def test_every_memgraph_query_uses_the_tenants_labels(monkeypatch, tenant):
     g.any_tainted(["d"])
     g.flag_agent("a")
     g.flagged_ancestors("b")
-    labels = {m for q in log for m in re.findall(r":\s*([A-Za-z_]+)", q) if m.startswith("AgentDR")}
     prefix = graph_label_prefix(tenant)
-    assert labels and all(lbl.startswith(prefix) for lbl in labels), labels
-    if tenant != DEFAULT_TENANT:
-        assert not labels & {"AgentDRAgent", "AgentDRStep", "AgentDRTainted", "AgentDREvent"}
+    expected = {prefix + k for k in ("Agent", "Step", "Tainted", "Event")}
+    assert len(log) >= 10
+    for q in log:  # every statement names only this tenant's labels
+        labels = set(re.findall(r"\(\w*:\s*(\w+)|:(\w+)\(", q))
+        labels = {a or b for a, b in labels}
+        assert labels and labels <= expected, (q, labels)
 
 
 # --- negative controls: the sweep fails when isolation is broken ---------------------------
@@ -729,3 +858,249 @@ def test_negative_control_a_route_that_answers_differently_for_a_foreign_id_fail
     finally:
         del PROBES[("GET", "/v1/records/{record_id}/owner")]
     assert any("GET /v1/records/{record_id}/owner as acme: default's id answers (403" in f for f in failures), failures[:5]
+
+
+# --- review round 1 -----------------------------------------------------------------------
+
+def test_every_route_is_public_or_scoped_and_refuses_without_a_token(tmp_path):
+    client, _, _ = make_node(tmp_path)
+    assert structural_failures(client) == []
+
+
+def test_negative_control_an_unscoped_count_route_fails_the_structural_and_aggregate_checks(tmp_path):
+    """A route that leaks only a number (no marker, no id) of the default tenant's ledger."""
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+
+    @app.get("/v1/ledger/size")
+    def size():
+        return {"records": app.state.plane.ledger.head()}
+
+    seeds = seed_all(client, tokens)
+    st = structural_failures(client)
+    assert "GET /v1/ledger/size does not take its plane from scoped()" in st
+    assert "GET /v1/ledger/size answered 200 without a token, not 401" in st
+    agg = aggregate_failures(client, seeds)
+    assert "GET /v1/ledger/size as acme changed when other tenants worked" in agg
+
+
+def test_negative_control_a_mount_fails_the_structural_check(tmp_path):
+    from fastapi import FastAPI
+
+    client, _, _ = make_node(tmp_path)
+    client.app.mount("/sub", FastAPI())
+    assert "? /sub is neither a listed public route nor a /v1 route" in structural_failures(client)
+
+
+def test_negative_control_a_refusal_that_records_fails_the_sweep(tmp_path, monkeypatch):
+    """A route that refuses another tenant's id with 404 but writes a record first."""
+    client, tokens, _ = make_node(tmp_path)
+    seeds = seed_all(client, tokens)
+    import agentxdr.server as srv
+
+    real = srv.Plane.case
+
+    def noisy_case(self, case_id):
+        self.ledger.append("console", {"event": "probe"})
+        return real(self, case_id)
+
+    monkeypatch.setattr(srv.Plane, "case", noisy_case)
+    failures = sweep(client, seeds, client.app)
+    assert any("POST /v1/cases/{case_id}/notes as acme recorded something for default's id" in f
+               for f in failures), failures[:5]
+
+
+def test_same_token_hash_under_two_entries_is_refused(tmp_path):
+    p = tmp_path / "tokens.yaml"
+    p.write_text(yaml.safe_dump({"tokens": [
+        {"name": "a", "sha256": "b" * 64, "roles": ["auditor"]},
+        {"name": "b", "sha256": "b" * 64, "roles": ["operator"], "tenant": "acme"}]}))
+    with pytest.raises(AuthConfigError, match="same token"):
+        TokenStore.load(p)
+
+
+def test_a_symlinked_tenant_folder_is_refused(tmp_path):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    add_token(cfg.tokens_path, "g", ["auditor"], tenant="globex")
+    TestClient(build_app(cfg))  # creates both tenant folders
+    acme = cfg.data_dir / "tenants" / "acme"
+    os.rename(acme, tmp_path / "moved")
+    os.symlink(cfg.data_dir / "tenants" / "globex", acme)  # acme's folder is globex's
+    with pytest.raises(ValueError, match="symbolic link"):
+        build_app(cfg)
+
+
+def test_a_tenant_ledger_shared_with_another_tenant_is_refused(tmp_path):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    add_token(cfg.tokens_path, "g", ["auditor"], tenant="globex")
+    TestClient(build_app(cfg))
+    a = cfg.data_dir / "tenants" / "acme" / "ledger.db"
+    os.unlink(a)
+    os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", a)  # a hard link: one file, two names
+    with pytest.raises(ValueError, match="same file"):
+        build_app(cfg)
+
+
+def test_the_tenants_folder_and_each_tenant_folder_are_private(tmp_path):
+    client, _, cfg = make_node(tmp_path)
+    assert (cfg.data_dir / "tenants").stat().st_mode & 0o077 == 0
+
+
+def test_a_tenant_folder_off_the_state_root_mount_is_refused(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (cfg.data_dir / "tenants").mkdir()
+    monkeypatch.setenv("AGENTXDR_STATE_ROOT", str(cfg.data_dir))
+    monkeypatch.setattr(Config, "tenant_dir", lambda self, t: outside / t if t != DEFAULT_TENANT else self.data_dir)
+    with pytest.raises(ValueError, match="outside"):
+        build_app(cfg)
+
+
+def test_per_token_state_does_not_follow_a_name_into_another_tenant(tmp_path):
+    """A token store swapped in (an embedding app) moves the name "ops" from acme to globex:
+    globex's sign-out is recorded in globex's ledger, not answered with acme's record."""
+    cfg = _cfg(tmp_path)
+    tok_a = add_token(cfg.tokens_path, "ops", ALL_ROLES, tenant="acme")
+    client = TestClient(build_app(cfg))
+    acme_rec = client.post("/v1/console/signout", headers=H(tok_a)).json()["recorded"]
+    other = tmp_path / "other.yaml"
+    tok_g = add_token(other, "ops", ALL_ROLES, tenant="globex")
+    client.app.state.tokens = TokenStore.load(other)
+    rec = client.post("/v1/console/signout", headers=H(tok_g)).json()["recorded"]
+    assert rec != acme_rec
+    tenants = client.app.state.tenants
+    assert tenants.get("globex").ledger.get(rec) is not None and tenants.get("acme").ledger.get(rec) is None
+
+
+def test_the_router_feed_never_ingests_this_nodes_own_alerts(tmp_path):
+    """An alert webhook pointed at the event-router this node pulls: a business unit's alert
+    comes back on the routing log and must not land in the default tenant's ledger."""
+    from agentxdr.collector.feeds import FeedPuller
+
+    client, tokens, _ = make_node(tmp_path)
+    seeds = seed_all(client, tokens)
+    acme = seeds["acme"]
+    alert = json.loads(client.get(f"/v1/records/{acme.alert_id}", headers=H(acme.token)).json()["body"])["payload"]
+    rows = [{"id": 1, "event_id": "evt_1", "correlation_id": acme.trace_id, "category": "security",
+             "type": "agentxdr.alert", "timestamp": "2026-12-21T00:00:01Z", "payload_json": json.dumps(alert)},
+            {"id": 2, "event_id": "evt_2", "correlation_id": "trc-router", "category": "agent", "type": "tool_call",
+             "timestamp": "2026-12-21T00:00:02Z",
+             "payload_json": json.dumps({"kind": "tool_call", "tool": "read_file", "origin": "user"})}]
+    router = httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"events": [r for r in rows if r["id"] > int(req.url.params["after_id"])],
+                                              "count": 2})))
+    default = client.app.state.plane
+    puller = FeedPuller(lambda e: default.ingest(e, inline=False), tmp_path / "feeds.json")
+    puller.add_router(router, "http://router.test", None)
+    puller.run_once()
+    st = puller.stats()["event_router"]
+    assert st["ingested"] == 1 and st["ignored"] == 1 and st["cursor"] == 2
+    text = client.get("/v1/ledger/export", headers=H(seeds[DEFAULT_TENANT].token)).text
+    assert acme.marker not in text and "trc-router" in text
+
+
+def test_a_business_units_case_export_names_its_ledger(tmp_path):
+    client, tokens, _ = make_node(tmp_path)
+    seeds = seed_all(client, tokens)
+    doc = client.get(f"/v1/cases/{seeds['acme'].case_id}/export", headers=H(tokens["acme"])).json()
+    assert "--ledger" in doc["verify"] and "tenants/acme/ledger.db" in doc["verify"]
+    d = client.get(f"/v1/cases/{seeds[DEFAULT_TENANT].case_id}/export", headers=H(tokens[DEFAULT_TENANT])).json()
+    assert "--ledger" not in d["verify"]
+
+
+def test_negative_control_a_get_route_with_an_id_query_needs_a_probe(tmp_path):
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+
+    @app.get("/v1/session")
+    def session(trace_id: str | None = None):
+        return {"events": [r["record_id"] for r in app.state.plane.ledger
+                           if trace_id and trace_id in r["body"]]}
+
+    seeds = seed_all(client, tokens)
+    assert "no cross-tenant probe for GET /v1/session: add one to PROBES" in sweep(client, seeds, app)
+
+
+def test_correlation_state_is_per_tenant_over_http_ingest(tmp_path):
+    """A flagged agent in one tenant does not make a delegate in another tenant a cascade,
+    and a step count in one does not run up the other's (each tenant its own graph)."""
+    client, tokens, _ = make_node(tmp_path)
+
+    def step(tok, agent, span, parent=None, exfil=False):
+        attrs = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "upload" if exfil else "delete",
+                 "gen_ai.agent.id": agent, "bulletproof.token_id": "tok_1",
+                 "bulletproof.consequence": "reversible" if exfil else "irreversible"}
+        if exfil:
+            attrs |= {"bulletproof.sink_trust": "untrusted", "bulletproof.data_sensitivity": "secret"}
+        if parent:
+            attrs["bulletproof.delegated_by"] = parent
+        body = {"context": {"trace_id": "trc-shared-name", "span_id": span}, "start_time": "2026-12-21T00:00:00Z",
+                "attributes": attrs}
+        r = client.post("/v1/ingest/otel", json=body, headers=H(tok))
+        assert r.status_code == 200, r.text
+        return {d["signal"] for d in r.json()["detections"]}
+
+    assert "exfiltration" in step(tokens["acme"], "boss-x", "s1", exfil=True)  # high: boss-x flagged in acme
+    assert "multi_agent_cascade" not in step(tokens["globex-emea"], "worker-x", "s2", parent="boss-x")
+    assert "multi_agent_cascade" not in step(tokens[DEFAULT_TENANT], "worker-x", "s3", parent="boss-x")
+    # Positive control: in acme itself the same delegate step is a cascade.
+    assert "multi_agent_cascade" in step(tokens["acme"], "worker-x", "s4", parent="boss-x")
+    planes = client.app.state.tenants.planes()
+    assert len({id(p.graph) for p in planes}) == len(planes) == 3
+    assert len({id(p.engine) for p in planes}) == 3
+
+
+def test_each_tenant_plane_uses_its_own_memgraph_labels(tmp_path, monkeypatch):
+    import types
+
+    log: list[str] = []
+    fake = types.ModuleType("neo4j")
+    fake.GraphDatabase = types.SimpleNamespace(driver=lambda *a, **k: _FakeDriver(log))
+    monkeypatch.setitem(sys.modules, "neo4j", fake)
+    cfg = _cfg(tmp_path)
+    cfg.memgraph_uri = "bolt://fake"
+    for t in TENANTS:
+        add_token(cfg.tokens_path, f"{t}-a", ["auditor"], tenant=t)
+    client = TestClient(build_app(cfg))
+    prefixes = {p.tenant: p.graph.prefix for p in client.app.state.tenants.planes()}
+    assert prefixes == {t: graph_label_prefix(t) for t in TENANTS}
+
+
+def test_siem_counters_and_queues_are_per_tenant(tmp_path):
+    import socket as _socket
+
+    sink = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    sink.bind(("127.0.0.1", 0))
+    try:
+        cfg = _cfg(tmp_path)
+        cfg.siem_syslog_url = f"udp://127.0.0.1:{sink.getsockname()[1]}"
+        tokens = {t: add_token(cfg.tokens_path, f"{t}-all", ALL_ROLES, tenant=t) for t in TENANTS}
+        client = TestClient(build_app(cfg))
+        seed_tenant(client, "acme", tokens["acme"])
+        for p in client.app.state.tenants.planes():
+            p.siem.drain()
+        stats = {t: client.get("/v1/stats", headers=H(tok)).json()["counters"] for t, tok in tokens.items()}
+        sent = {t: sum(v for k, v in c.items() if k.startswith("siem_syslog") and k.endswith("sent"))
+                for t, c in stats.items()}
+        assert sent == {DEFAULT_TENANT: 0, "acme": 1, "globex-emea": 0}, stats
+        sink.settimeout(2)
+        assert b'tenant="acme"' in sink.recv(65535)
+        sieMs = {id(p.siem) for p in client.app.state.tenants.planes()}
+        assert len(sieMs) == 3
+    finally:
+        sink.close()
+
+
+def test_health_shows_the_worst_tenants_dependency_without_naming_it(tmp_path):
+    client, _, _ = make_node(tmp_path)
+    acme = client.app.state.tenants.get("acme")
+    acme.alerter.webhook, acme.alerter.delivery_ok = "http://hook.invalid", False
+    doc = client.get("/health").json()
+    hook = {c["name"]: c for c in doc["checks"]}["alert_webhook"]
+    assert hook == {"name": "alert_webhook", "status": "degraded", "detail": "last delivery failed"}
+    assert doc["status"] == "degraded" and "acme" not in json.dumps(doc)

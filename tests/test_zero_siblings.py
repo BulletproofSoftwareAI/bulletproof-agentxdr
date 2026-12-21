@@ -12,6 +12,7 @@ outside the namespace and must fail) and by the unit tests at the end.
 
 import ast
 import errno
+import importlib.util
 import os
 import re
 import socket
@@ -22,7 +23,10 @@ from pathlib import Path
 
 import pytest
 
-import conftest as zs
+# Loaded from its file, so this works in any import mode.
+_spec = importlib.util.spec_from_file_location("agentxdr_tests_zero_siblings", Path(__file__).with_name("conftest.py"))
+zs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(zs)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -109,8 +113,8 @@ NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "ALERT_THRESHOLD"
 
 
 def test_every_setting_the_node_reads_is_sorted_into_sibling_or_node_local():
-    tree = ast.parse((ROOT / "src" / "agentxdr" / "config.py").read_text(encoding="utf-8"))
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_env"]
+    calls = [n for f in sorted((ROOT / "src").rglob("*.py")) for n in ast.walk(ast.parse(f.read_text(encoding="utf-8")))
+             if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "_env"]
     assert all(c.args and isinstance(c.args[0], ast.Constant) for c in calls), "an _env call this test cannot read"
     read = {c.args[0].value for c in calls}
     assert read == NODE_LOCAL | set(zs.SIBLING_SETTINGS), "sort the new setting into SIBLING_SETTINGS or NODE_LOCAL"
@@ -124,6 +128,7 @@ def test_every_setting_the_node_reads_is_sorted_into_sibling_or_node_local():
                                        (("-c", "pyproject.toml"), "-c given"), (("--rootdir", "tests"), "--rootdir given"),
                                        (("--collect-only",), "--collect-only given"),
                                        (("--setup-only",), "--setup-only given"),
+                                       (("--setup-plan",), "--setup-plan given"),
                                        (("--confcutdir", "."), "--confcutdir given"),
                                        (("--ignore-glob", "*memgraph*"), "--ignore-glob given")])
 def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
@@ -151,6 +156,16 @@ def test_a_sibling_package_stops_the_run(tmp_path):
 
 def test_the_sibling_packages_are_the_broker_and_the_memgraph_driver():
     assert set(zs.SIBLING_PACKAGES) == {"aab", "neo4j"}
+
+
+def test_the_sibling_ports_include_each_siblings_default():
+    assert {8440, 8085, 5681, 6333, 6334, 7687, 11434} <= set(zs.SIBLING_PORTS)
+
+
+def test_each_sibling_module_has_a_reason_word_its_real_skip_holds():
+    assert set(zs.SIBLING_REASON_WORDS) == set(zs.SIBLING_MODULES)
+    for module, word in zs.SIBLING_REASON_WORDS.items():
+        assert word in (ROOT / module).read_text(encoding="utf-8").lower(), module
 
 
 def _listener(family, host):
@@ -227,13 +242,31 @@ def test_a_run_where_no_test_passes_fails(tmp_path):
     assert "zero-siblings: no test passed" in out
 
 
-def test_a_test_dropped_silently_after_collection_fails_the_run(tmp_path):
-    plugin = ("def pytest_collection_modifyitems(config, items):\n"
-              "    items[:] = [i for i in items if i.name != 'test_more']\n")
+@pytest.mark.parametrize("plugin", [
+    "def pytest_collection_modifyitems(config, items):\n    items[:] = [i for i in items if i.name != 'test_more']\n",
+    "def pytest_collection_finish(session):\n    session.items[:] = [i for i in session.items if i.name != 'test_more']\n",
+])
+def test_a_test_dropped_silently_after_collection_fails_the_run(tmp_path, plugin):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n",
                              "zs_plugin.py": plugin}, args=("-p", "zs_plugin"))
     assert rc == pytest.ExitCode.TESTS_FAILED, out
-    assert "zero-siblings: 1 tests were dropped after collection: run the whole suite" in out
+    assert "zero-siblings: 1 collected tests never ran (tests/test_more.py::test_more): run the whole suite" in out
+
+
+def test_a_module_left_out_of_collection_fails_the_run(tmp_path):
+    plugin = "collect_ignore = ['test_more.py']\n"
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n"},
+                  extra="\n" + plugin)
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: 1 test modules were not collected (tests/test_more.py): run the whole suite" in out
+
+
+def test_a_sibling_skip_for_another_reason_fails_the_run(tmp_path):
+    body = ("import pytest\n\n\n@pytest.mark.parametrize('x', [])\ndef test_graph(x):\n    pass\n")
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_memgraph.py was skipped for another reason" in out
+    assert "its skip must name memgraph" in out
 
 
 def test_a_sibling_test_that_skips_from_its_body_fails_the_run(tmp_path):
@@ -353,3 +386,14 @@ def test_the_sibling_module_list_matches_the_suite():
     gated = {p.relative_to(ROOT).as_posix() for p in files
              if p.name != Path(__file__).name and needs_a_sibling(p.read_text(encoding="utf-8"))}
     assert gated == set(zs.SIBLING_MODULES), "update SIBLING_MODULES in tests/conftest.py"
+
+
+@pytest.mark.parametrize("reason,word,names", [
+    ("authz-broker not installed (set AGENTXDR_E2E_REQUIRED=1 to fail instead)", "broker", True),
+    ("no memory stack (run scripts/memory-rollback-e2e.sh)", "memory", True),
+    ("set AGENTXDR_TEST_MEMGRAPH_URI to a disposable Memgraph", "memgraph", True),
+    ("got empty parameter set ['x'], function test_memgraph_steps at /src/tests/test_memgraph.py:4", "memgraph", False),
+    ("set AGENTXDR_TEST_MEMGRAPH_URI", "memgraph", False),
+])
+def test_a_reason_names_its_sibling_only_as_a_word_of_its_own(reason, word, names):
+    assert zs._names(reason, word) is names

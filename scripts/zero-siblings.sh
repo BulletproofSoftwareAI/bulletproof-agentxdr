@@ -3,13 +3,14 @@
 # Memgraph or judge (the CI job `zero-siblings`). The suite runs in a new network
 # namespace that has only loopback, as the calling user, with AGENTXDR_ZERO_SIBLINGS=1,
 # so tests/conftest.py refuses to start if any sibling could be reached and fails the
-# run unless every test that needs one was skipped with a reason.
+# run unless every test that needs one was skipped with a reason. A run that passes
+# without the conftest's summary line (the check did not run) exits 3.
 #
 #   bash scripts/zero-siblings.sh -q -rs      # arguments go to pytest
 #
-# Linux only. Needs util-linux `unshare` and `setpriv`, iproute2 `ip`, and root or sudo
-# (a network namespace needs CAP_SYS_ADMIN). PYTHON picks the interpreter that has
-# agentxdr installed (default: `python` on PATH).
+# Linux only. Needs util-linux `unshare` and `setpriv`, iproute2 `ip`, and root or
+# passwordless sudo (a network namespace needs CAP_SYS_ADMIN). PYTHON picks the
+# interpreter that has agentxdr installed (default: `python` on PATH).
 set -euo pipefail
 
 python=$(command -v "${PYTHON:-python}") || { echo "zero-siblings: no ${PYTHON:-python} on PATH" >&2; exit 2; }
@@ -18,11 +19,9 @@ python=$("$python" -c 'import sys; print(sys.executable)')
 cd "$(dirname "$0")/.."
 export AGENTXDR_ZERO_SIBLINGS=1
 
-if [ "$(id -u)" -eq 0 ]; then
-  exec unshare --net -- sh -ec 'ip link set lo up; exec "$@"' sh "$python" -m pytest "$@"
-fi
-
-command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; exit 2; }
+SUMMARY="zero-siblings: no sibling setting, package, interface, route or port; whole suite"
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
 
 # sudo resets the environment, and may not preserve it on request. The suite must run
 # with this one (a sibling setting left in it is what the conftest has to catch), so
@@ -38,13 +37,36 @@ os.dup2(null, 0)
 os.close(null)
 os.execve(sys.executable, [sys.executable, "-m", "pytest", *sys.argv[1:]], env)
 '
-# The launcher itself starts under sudo's reset environment; an interpreter built with
-# a shared libpython (actions/setup-python's) needs LD_LIBRARY_PATH to start at all.
-pre=()
-if [ -n "${LD_LIBRARY_PATH:-}" ]; then pre=(env "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"); fi
-env -0 | sudo unshare --net -- sh -ec '
-  ip link set lo up
-  uid=$1 gid=$2
-  shift 2
-  exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
-' sh "$(id -u)" "$(id -g)" ${pre[@]+"${pre[@]}"} "$python" -I -c "$launch" "$@"
+
+run_as_root() {
+  unshare --net -- sh -ec 'ip link set lo up; exec "$@"' sh "$python" -m pytest "$@"
+}
+
+run_with_sudo() {
+  command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; return 2; }
+  # The launcher starts under sudo's reset environment; an interpreter built with a
+  # shared libpython (actions/setup-python's) needs LD_LIBRARY_PATH to start at all.
+  local pre=()
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then pre=(env "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"); fi
+  env -0 | sudo -n unshare --net -- sh -ec '
+    ip link set lo up
+    uid=$1 gid=$2
+    shift 2
+    exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
+  ' sh "$(id -u)" "$(id -g)" ${pre[@]+"${pre[@]}"} "$python" -I -c "$launch" "$@"
+}
+
+set +e
+if [ "$(id -u)" -eq 0 ]; then
+  run_as_root "$@" 2>&1 | tee "$log"
+else
+  run_with_sudo "$@" 2>&1 | tee "$log"
+fi
+rc=$?
+set -e
+
+if [ "$rc" -eq 0 ] && ! grep -qxF "$SUMMARY" "$log"; then
+  echo "zero-siblings: pytest passed, but the zero-siblings check did not report (was tests/conftest.py loaded?)" >&2
+  rc=3
+fi
+exit "$rc"

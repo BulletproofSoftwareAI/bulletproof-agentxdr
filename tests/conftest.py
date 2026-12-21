@@ -15,9 +15,11 @@ has only loopback. With it on, this file:
    up, or the kernel has a route off the host; or something answers on a sibling's
    default loopback port (IPv4 or IPv6);
 2. fails the run at the end unless every module that needs a sibling
-   (:data:`SIBLING_MODULES`) was skipped with a reason, at collection or setup, and ran
-   no test (a test that reaches its call, or an xfail, counts as run); no test was
-   deselected or dropped after collection; and at least one other test passed.
+   (:data:`SIBLING_MODULES`) was skipped, at collection or setup, with a reason that
+   names the sibling, and ran no test (a test that reaches its call, fails in setup,
+   or is an xfail, counts as run); every test module under the test paths was
+   collected; every collected test was run or skipped, none deselected; and at least
+   one other test passed.
 
 Not safe under pytest-xdist: each worker would keep its own tally.
 
@@ -27,6 +29,7 @@ checks this file and keeps its lists in step with the code and the tests.
 """
 
 import errno
+import fnmatch
 import importlib.util
 import os
 import re
@@ -75,7 +78,8 @@ SIBLING_PORTS = {
     8440: "authz-broker",
     8085: "event-router",
     5681: "memory bridge",
-    6333: "Qdrant (memory stack)",
+    6333: "Qdrant HTTP (memory stack)",
+    6334: "Qdrant gRPC (memory stack)",
     7687: "Memgraph (bolt)",
     11434: "Ollama judge",
 }
@@ -85,6 +89,14 @@ SIBLING_MODULES = {
     "tests/test_contain_e2e.py": "authz-broker",
     "tests/test_memory_rollback_e2e.py": "bulletproof-memory stack",
     "tests/test_memgraph.py": "Memgraph",
+}
+
+# A word each module's skip reason must hold (any case), so that a skip for some other
+# reason (an empty parameter set, say) is not taken for a missing sibling.
+SIBLING_REASON_WORDS = {
+    "tests/test_contain_e2e.py": "broker",
+    "tests/test_memory_rollback_e2e.py": "memory",
+    "tests/test_memgraph.py": "memgraph",
 }
 
 # Reasons that say nothing about a missing sibling.
@@ -193,11 +205,13 @@ class _Tally:
         self.skipped: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
         self.ran: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
         self.others_passed = 0
-        self.deselected = 0
-        self.dropped = 0
+        self.modules: set[str] = set()
+        self.collected: list[str] = []
+        self.deselected: set[str] = set()
+        self.started: set[str] = set()
         self.problems: list[str] = []
 
-    def finish(self):
+    def finish(self, config):
         for module, sibling in SIBLING_MODULES.items():
             for nodeid in self.ran[module]:
                 self.problems.append(f"{nodeid} ran with no {sibling}: it must skip, with a reason")
@@ -205,13 +219,42 @@ class _Tally:
                 self.problems.append(f"{module} (needs {sibling}) was not skipped: it must be in the run and skip")
             if any(r in EMPTY_REASONS for r in self.skipped[module]):
                 self.problems.append(f"{module} was skipped with no reason")
+            word = SIBLING_REASON_WORDS[module]
+            for r in sorted({r for r in self.skipped[module] if r not in EMPTY_REASONS and not _names(r, word)}):
+                self.problems.append(f"{module} was skipped for another reason ({r!r}): its skip must name {word}")
+        missing = sorted(set(_test_modules(config)) - self.modules)
+        if missing:
+            self.problems.append(f"{len(missing)} test modules were not collected ({', '.join(missing[:5])}): "
+                                 "run the whole suite")
         if self.deselected:
-            self.problems.append(f"{self.deselected} tests were deselected: run the whole suite")
-        if self.dropped > self.deselected:
-            self.problems.append(f"{self.dropped - self.deselected} tests were dropped after collection: "
+            self.problems.append(f"{len(self.deselected)} tests were deselected: run the whole suite")
+        never = [i for i in self.collected if i not in self.started and i not in self.deselected]
+        if never:
+            self.problems.append(f"{len(never)} collected tests never ran ({', '.join(never[:5])}): "
                                  "run the whole suite")
         if not self.others_passed:
             self.problems.append("no test passed")
+
+
+def _names(reason: str, word: str) -> bool:
+    """Whether ``reason`` holds ``word`` as a word of its own, not in a path or a name."""
+    text = re.sub(r"\S*[/\\]\S*|\S+\.py\S*", " ", reason.lower())
+    return re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", text) is not None
+
+
+def _test_modules(config) -> list[str]:
+    """Every file under the test paths that pytest would collect as a test module."""
+    patterns = config.getini("python_files")
+    root = config.rootpath
+    found = []
+    for testpath in config.getini("testpaths") or ["."]:
+        for path in (root / testpath).rglob("*.py"):
+            rel = path.relative_to(root)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            if any(fnmatch.fnmatch(path.name, p) for p in patterns):
+                found.append(rel.as_posix())
+    return found
 
 
 _TALLY = pytest.StashKey[_Tally]()
@@ -231,25 +274,28 @@ def pytest_configure(config):
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_collection_modifyitems(session, config, items):
-    # Outermost: sees every item collected, and what is left after every other plugin.
-    before = len(items)
-    result = yield
+    # Outermost: sees every item collected before any plugin changes the list; each of
+    # them must later run, skip or be reported deselected.
     tally = _CURRENT.get("tally")
     if tally is not None:
-        tally.dropped += max(0, before - len(items))
-    return result
+        tally.collected = [i.nodeid for i in items]
+    return (yield)
 
 
 def pytest_deselected(items):
     tally = _CURRENT.get("tally")
     if tally is not None:
-        tally.deselected += len(items)
+        tally.deselected.update(i.nodeid for i in items)
 
 
 def pytest_collectreport(report):
     tally = _CURRENT.get("tally")
+    if tally is None:
+        return
     module = _module(report.nodeid)
-    if tally is not None and module in SIBLING_MODULES and report.skipped:
+    if module.endswith(".py") and "::" not in report.nodeid:
+        tally.modules.add(module)
+    if module in SIBLING_MODULES and report.skipped:
         tally.skipped[module].append(_reason(report))
 
 
@@ -259,6 +305,8 @@ def pytest_runtest_logreport(report):
         return
     module = _module(report.nodeid)
     xfail = hasattr(report, "wasxfail")
+    if report.when == "setup":
+        tally.started.add(report.nodeid)
     if module not in SIBLING_MODULES:
         if report.when == "call" and report.passed and not xfail:
             tally.others_passed += 1
@@ -278,7 +326,7 @@ def pytest_sessionfinish(session, exitstatus):
     tally = _CURRENT.pop("tally", None)
     if tally is None:
         return
-    tally.finish()
+    tally.finish(session.config)
     session.config.stash[_TALLY] = tally
     if tally.problems and session.exitstatus == pytest.ExitCode.OK:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

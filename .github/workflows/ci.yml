@@ -28,6 +28,7 @@ jobs:
   # tests/test_zero_siblings.py, which is part of the suite this job runs.
   zero-siblings:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -38,12 +39,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e . pytest
-      # The summary line is printed only when the conftest's checks ran and passed.
+      # The script exits 3 if the suite passes without the conftest's summary line.
       - name: the suite with zero siblings
-        run: |
-          set -o pipefail
-          bash scripts/zero-siblings.sh -q -rs | tee "$RUNNER_TEMP/zs.log"
-          grep -qx "zero-siblings: no sibling setting, package, interface, route or port; whole suite" "$RUNNER_TEMP/zs.log"
+        run: bash scripts/zero-siblings.sh -q -rs
       - name: "negative control: a sibling setting stops the run"
         env:
           AGENTXDR_BROKER_URL: http://127.0.0.1:8440

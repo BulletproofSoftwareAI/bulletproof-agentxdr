@@ -77,7 +77,7 @@ from .graph import GraphStore, InMemoryGraph
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
 from .respond.actions import Responder, broker_refusal
-from .respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff, MemoryRollback,
+from .respond.memory import (AlreadyUndone, MemoryBridgeError, MemoryLinkOff, MemoryRollback,
                              MemoryRollbackOff, NotRolledBackHere)
 from .respond.hold import decide
 from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
@@ -1050,7 +1050,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         except MemoryLinkOff:
             raise HTTPException(409, "memory link not configured (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY)") from None
         except MemoryBridgeError as err:
-            raise HTTPException(502, f"undo failed: {MEMORY_REFUSAL}" if err.refused
+            raise HTTPException(502, f"undo failed: {err.refusal}" if err.refused
                                 else f"memory bridge refused the undo ({err.name})") from None
         except Exception as err:  # noqa: BLE001 - recorded by the runner; answered with the class name only
             raise HTTPException(502, f"memory bridge unreachable ({type(err).__name__})") from None

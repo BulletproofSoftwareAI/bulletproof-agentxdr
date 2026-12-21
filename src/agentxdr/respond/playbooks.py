@@ -76,7 +76,7 @@ import yaml
 from ..detect.catalog import Catalog
 from ..normalizer.schema import UNVERIFIED_PREFIX
 from .actions import Responder, broker_refusal
-from .memory import (BRIDGE_ERROR_NAMES, MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+from .memory import (ACCESS_DENIED, BRIDGE_ERROR_NAMES, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
                      MemoryRollback, MemoryRollbackOff, NotRolledBackHere, canonical_id, clean_copies, clean_id,
                      clean_ids)
 
@@ -217,7 +217,7 @@ class MemoryLink:
     client: Optional[MemoryRollback] = None
     enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
-    last_refusal: Optional[str] = None  # MEMORY_REFUSAL when the bridge last refused the key
+    last_refusal: Optional[str] = None  # MemoryBridgeError.refusal of the last refusal
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
     # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state}
     # (state: INTENDED, SENT or ANSWERED).
@@ -234,6 +234,31 @@ class MemoryLink:
     # a transport error, a 5xx): the bridge may have restored them, so no retire overlapping them
     # is sent until an undo of that rollback is answered (undone, or NotFound: already undone).
     undo_unresolved: dict[str, set[str]] = field(default_factory=dict)
+    # rollback_id -> ids a reconciled rollback may hold but the bridge did not confirm (its get
+    # failed or answered no usable list): they join the undo_unresolved guard, so a retire
+    # overlapping them waits while an undo of that rollback is unresolved. Only the bridge's own
+    # `restored` list marks one restored; an undo found already done does not (found_undone).
+    candidate_ids: dict[str, list[str]] = field(default_factory=dict)
+
+    def hold(self, rollback_id: str, held: list[str], candidates: Sequence[str] = ()) -> None:
+        """Record what a rollback holds (and its unconfirmed candidates, if any) together."""
+        self.held_ids[rollback_id] = held
+        if candidates:
+            self.candidate_ids[rollback_id] = list(candidates)
+        else:
+            self.candidate_ids.pop(rollback_id, None)
+
+    def found_undone(self, rollback_id: str) -> None:
+        """An undo answered NotFound: the rollback was undone (by a lost reply of ours or at the
+        bridge), so what it held is live again by someone's restore. Its candidates do not count:
+        the rollback may not have held them (a Partial retire, say) and one may still be live and
+        poisoned, so a later retire of one is sent (and recorded, and can be undone)."""
+        self.remember_restored(self.held_ids.get(rollback_id, ()))
+
+    def guard_ids(self, rollback_id: str) -> set[str]:
+        """The ids an unresolved undo of this rollback blocks: what it held, and its unconfirmed candidates."""
+        return {canonical_id(i) for i in [*self.held_ids.get(rollback_id, ()),
+                                           *self.candidate_ids.get(rollback_id, ())]}
 
     def unrestored(self, ids: Sequence[str]) -> list[str]:
         """The ids an operator has not restored (compared in the bridge's spelling)."""
@@ -557,7 +582,7 @@ class PlaybookRunner:
             res.update(self._owed_fields(req_id))
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                               "retired_count": len(retired), "partial": False}
-        m.held_ids[rid] = retired
+        m.hold(rid, retired)
         m.undone.discard(rid)
         self._counters["rolled_back"] += 1
         return res
@@ -565,7 +590,7 @@ class PlaybookRunner:
     def _retire_failed(self, req_id: str, order: dict[str, Any], exc: MemoryBridgeError) -> dict[str, Any]:
         m = self.memory
         m.last_ok = False
-        m.last_refusal = MEMORY_REFUSAL if exc.refused else None
+        m.last_refusal = exc.refusal
         res: dict[str, Any] = {"outcome": "failed", "error": exc.name}
         rid = exc.detail.get("rollback_id") if exc.name == "Partial" else None
         if rid:
@@ -574,7 +599,7 @@ class PlaybookRunner:
             # What was retired can be undone now; a retry with the same request_id finishes it.
             m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                                   "retired_count": len(so_far), "partial": True}
-            m.held_ids[rid] = clean_ids(so_far)
+            m.hold(rid, clean_ids(so_far))
             m.undone.discard(rid)
         if exc.transient:
             m.failed_at = self._clock()
@@ -588,7 +613,7 @@ class PlaybookRunner:
             m.pending.pop(req_id, None)
             if exc.refused:
                 m.failed_at = self._clock()
-                res["refused"] = MEMORY_REFUSAL
+                res["refused"] = exc.refusal
         res.update(self._owed_fields(req_id))
         self._counters["rollback_failed"] += 1
         return res
@@ -599,17 +624,38 @@ class PlaybookRunner:
         can be undone; nothing was retired by the probe."""
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
+        candidates: list[str] = []
+        refused: Optional[str] = None
+        named = clean_ids(order.get("ids"))
         try:
-            held = clean_ids(m.client.get(rid).get("ids"))
-        except Exception:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
-            held = []
+            answer = m.client.get(rid)
+            got = answer.get("retired")  # the bridge's get names them `retired`
+            held = clean_ids(got)
+            # A rollback holds at least one id, all of them ids this retire named, and the bridge
+            # answers its rollback_id and how many it holds: an empty, short, non-list or foreign
+            # answer, one about another rollback, or one whose count disagrees confirms nothing.
+            distinct = {canonical_id(i) for i in held}
+            count = answer.get("count")
+            if (not isinstance(got, list) or not held or len(held) != len(got) or len(distinct) != len(held)
+                    or answer.get("rollback_id") != rid
+                    or type(count) is not int or count != len(held)  # noqa: E721 - not a bool
+                    or not distinct <= {canonical_id(i) for i in named}):
+                raise ValueError("memory bridge answered a get with no usable retired list")
+        except Exception as exc:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
+            # The bridge confirmed the rollback but not its ids. The ids this retire named are
+            # candidates: they guard an undo of it whose answer is lost, never count as restored.
+            held, candidates = [], named
+            refused = exc.refusal if isinstance(exc, MemoryBridgeError) else None
         m.pending.pop(req_id, None)
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
-                              "retired_count": len(held), "partial": False}
-        m.held_ids[rid] = held
+                              "retired_count": len(held), "partial": False,
+                              **({"retired_unconfirmed": True} if candidates else {})}
+        m.hold(rid, held, candidates)
         m.undone.discard(rid)
         self._counters["rollback_reconciled"] += 1
-        return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False}
+        return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False,
+                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {}),
+                **({"refused": refused} if refused else {})}
 
     def _owed_fields(self, req_id: str) -> dict[str, Any]:
         """``pending``, and the owed retire's ``state`` when it is owed (rebuilt from it at start)."""
@@ -718,16 +764,17 @@ class PlaybookRunner:
             rid = (step.get("target") or {}).get("rollback_id")
             started_by = (m.rolled_back.get(rid) or {}).get("record_id")
             if outcome == "failed" and not undo_settled(step.get("error")):
-                m.undo_unresolved[rid] = {canonical_id(i) for i in m.held_ids.get(rid, ())}
+                m.undo_unresolved[rid] = m.guard_ids(rid)
             elif outcome in ("undone", "already_undone"):
                 m.undo_unresolved.pop(rid, None)
             if outcome == "undone":
                 m.remember_restored(clean_ids(step.get("restored")))
             elif outcome == "already_undone":  # undone elsewhere: what it held is live again
-                m.remember_restored(m.held_ids.get(rid, ()))
+                m.found_undone(rid)
             if outcome == "already_undone" or (outcome == "undone" and not step.get("incomplete")):
                 m.rolled_back.pop(rid, None)
                 m.held_ids.pop(rid, None)
+                m.candidate_ids.pop(rid, None)
                 m.undone.add(rid)
             if outcome in ("undone", "already_undone"):
                 self._cancel_owed(rid, started_by)
@@ -736,9 +783,15 @@ class PlaybookRunner:
         # failed with a rollback_id: a part-way retire; reconciled: one learned by a probe
         if rid and outcome in ("rolled_back", "failed", "reconciled"):
             got = step.get("retired_so_far") if outcome == "failed" else step.get("retired")
+            held = clean_ids(got)
+            # A reconciled step with no ids (its get failed, or a record written before the bridge's
+            # `retired` field was read) keeps the ids it named as candidates.
+            candidates = (clean_ids(step.get("candidate_ids") or (step.get("target") or {}).get("ids"))
+                          if outcome == "reconciled" and not held else [])
             m.rolled_back[rid] = {"playbook": playbook, "record_id": record_id,
-                                  "retired_count": len(got or []), "partial": outcome == "failed"}
-            m.held_ids[rid] = clean_ids(got)
+                                  "retired_count": len(held), "partial": outcome == "failed",
+                                  **({"retired_unconfirmed": True} if candidates else {})}
+            m.hold(rid, held, candidates)
             m.undone.discard(rid)
         if step.get("replaces"):  # a retry narrowed after an undo, under a request_id of its own
             m.pending.pop(step["replaces"], None)
@@ -794,11 +847,12 @@ class PlaybookRunner:
                 else:
                     error = exc
                     outcome = {"outcome": "failed", "error": exc.name,
-                               **({"refused": MEMORY_REFUSAL} if exc.refused else {})}
-                    m.last_refusal = MEMORY_REFUSAL if exc.refused else None
+                               **({"refused": exc.refusal} if exc.refused else {})}
+                    m.last_refusal = exc.refusal
             except Exception as exc:  # noqa: BLE001 - recorded, then raised to the caller
                 error = exc
                 outcome = {"outcome": "failed", "error": type(exc).__name__}
+                m.last_refusal = None  # this failure is not a refusal; an older one no longer applies
             else:
                 incomplete = clean_ids(doc.get("incomplete"))
                 outcome = {"outcome": "undone", "restored": clean_ids(doc.get("restored")),
@@ -810,7 +864,7 @@ class PlaybookRunner:
                 if not undo_settled(outcome["error"]):
                     # The bridge may have restored them: an owed or new retire overlapping these
                     # ids would hide them again. Held back until an undo of this rollback is answered.
-                    m.undo_unresolved[rollback_id] = {canonical_id(i) for i in m.held_ids.get(rollback_id, ())}
+                    m.undo_unresolved[rollback_id] = m.guard_ids(rollback_id)
             else:
                 m.last_ok, m.last_refusal = True, None
                 m.undo_unresolved.pop(rollback_id, None)
@@ -818,11 +872,12 @@ class PlaybookRunner:
                 if outcome["outcome"] == "undone":
                     m.remember_restored(outcome.get("restored") or ())
                 else:  # already_undone: undone elsewhere, so what it held is live again
-                    m.remember_restored(m.held_ids.get(rollback_id, ()))
+                    m.found_undone(rollback_id)
                 # An undo that left ids hidden (incomplete) stays undoable: undo again to finish.
                 if not outcome.get("incomplete"):
                     m.rolled_back.pop(rollback_id, None)
                     m.held_ids.pop(rollback_id, None)
+                    m.candidate_ids.pop(rollback_id, None)
                     m.undone.add(rollback_id)
                 self._cancel_owed(rollback_id, started_by)
                 self._counters[outcome["outcome"]] += 1
@@ -854,7 +909,8 @@ def undo_settled(error: Optional[str]) -> bool:
     timeout, a transport error, a 5xx, an answer that does not parse) may have restored the ids."""
     if not isinstance(error, str):
         return False
-    return error in BRIDGE_ERROR_NAMES - {"Partial"} or re.fullmatch(r"http_4\d\d", error) is not None
+    return (error in BRIDGE_ERROR_NAMES - {"Partial"} or error == ACCESS_DENIED  # ACCESS_DENIED: only ever a 403
+            or re.fullmatch(r"http_4\d\d", error) is not None)
 
 
 def rollback_reason(playbook: str, record_id: str) -> str:

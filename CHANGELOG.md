@@ -6,7 +6,48 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 2: memory rollback end to end, C2.4)
+
+- **`scripts/memory-rollback-e2e.sh` and `tests/test_memory_rollback_e2e.py`** run the
+  memory rollback against a real, throwaway bulletproof-memory stack (Qdrant, an
+  embedding stub and the memory server, with per-principal access): a planted poisoned
+  memory, named by a `memory_write` on the routing log the node pulls, is retired by the
+  `rollback-memory-poisoning` playbook and no longer recalled, the memory beside it still
+  is, and the operator's undo restores it. Negative controls: a key with `read` only, an
+  `agent` key and a project-limited key are refused once and the memory stays recalled;
+  shadow mode and the rollback switched off send the bridge nothing. CI job
+  `memory-rollback-e2e` builds the memory server from a pinned commit and runs it.
+
+### Changed
+
+- **A refusal by the bridge's access policy is named as such.** bulletproof-memory's
+  per-principal access answers 403 `AccessDenied` for a key it knows when its policy
+  denies the call. The step now records `error: AccessDenied`, and health and the undo
+  answer say `memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no
+  rollback grant (grant it read and rollback in the bridge's access policy)` when the
+  bridge's reason is the missing grant, or a general access-policy message otherwise
+  (project limits, a broker check), instead of calling the key missing or wrong. A 401
+  keeps that message; the bridge's 500 when its access check fails stays `http_500`
+  (owed, and an undo with that answer stays unresolved). The docs show the
+  least-privilege principal for AgentXDR (`read` and `rollback`) in place of the bridge's
+  operator key.
+
 ### Fixed
+
+- **A reconciled memory rollback now knows the ids it holds.** After a lost retire answer,
+  the reconciling probe read the rollback's ids from the bridge's `get` under `ids`, but
+  bulletproof-memory answers them as `retired`, so the node held the rollback with no ids
+  and could not block an overlapping retire while an undo of it was unresolved. The test
+  bridge now answers in the real shape. When that `get` fails or answers no usable list,
+  the ids the retire named are kept as candidates (`retired_unconfirmed: true`,
+  `candidate_ids` on the step, `retired_unconfirmed` on the held listing): they hold back
+  an overlapping retire while an undo of the rollback is unresolved, but only the bridge's
+  own `restored` list counts one as restored. An answer that is empty, holds an entry that
+  is not an id or an id the retire did not name, lacks or mismatches its `rollback_id`, or
+  whose `count` is not the number of ids it lists is unconfirmed, and a refused `get` puts
+  its fixed message in the step's `refused`. A reconciled step recorded with no ids
+  replays its target ids, when it has them, as candidates. An undo that fails without a
+  refusal (a timeout) also clears an earlier refusal from health.
 
 - **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
   startup guard (#25) and 0.4.9's fixes.** The

@@ -31,10 +31,11 @@ from agentxdr.config import Config
 from agentxdr.detect import Catalog
 from agentxdr.normalizer import from_otel_span, from_router_event
 from agentxdr.normalizer.schema import MAX_MEMORY_ID_LEN, MAX_MEMORY_IDS
-from agentxdr.respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
-                                     MemoryRollback, NotRolledBackHere)
+from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone, canonical_id,
+                                     MemoryBridgeError, MemoryLinkOff,
+                                     MemoryRollback, NotRolledBackHere, bridge_error)
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
-                                        Playbooks)
+                                        Playbooks, undo_settled)
 from agentxdr.server import build_app
 
 CATALOG = Catalog.load()
@@ -71,6 +72,7 @@ class FakeBridge:
         self.incomplete = set()
         self.answer = None  # (status, error text) forced on a retire
         self.lose_answer = set()  # operations to commit once and then time out (the answer is lost)
+        self.no_grant = set()  # operations the key's principal has no grant for (403 AccessDenied)
         self.seq = 0
 
     def client(self):
@@ -105,6 +107,10 @@ class FakeBridge:
         required, optional = OPS[body["operation"]]
         if not required <= set(body) or set(body) - required - optional:
             return self._json(400, {"success": False, "error": "Invalid rollback request: keys"})
+        if body["operation"] in self.no_grant:  # per-principal access (memory AMG P2 item 16): after the body check
+            grant = "read" if body["operation"] in ("get", "list") else "rollback"
+            return self._json(403, {"success": False, "error": f'AccessDenied: principal "responder" has no "{grant}" '
+                                                               f'grant (/memory/rollback {body["operation"]}) ({BRIDGE_TEXT})'})
         resp = getattr(self, "op_" + body["operation"])(body)
         if body["operation"] in self.lose_answer:  # committed above; the caller never hears
             self.lose_answer.discard(body["operation"])
@@ -189,7 +195,7 @@ class FakeBridge:
         meta = self.rollbacks[b["rollback_id"]]
         return self._json(200, {"success": True, "rollback_id": b["rollback_id"], "retired_at": meta["retired_at"],
                                 "retired_by": meta["retired_by"], "retired_reason": meta["retired_reason"],
-                                "ids": held, "copies": {"claude_memories": len(held)}})
+                                "retired": held, "count": len(held), "copies": {"claude_memories": len(held)}})
 
     def op_list(self, b):
         rows = [{"rollback_id": rid, "retired_at": m["retired_at"], "retired_by": m["retired_by"],
@@ -340,6 +346,63 @@ def test_a_bad_key_fails_is_not_owed_and_names_a_fixed_refusal():
     assert step["refused"] == MEMORY_REFUSAL and r.memory.last_refusal == MEMORY_REFUSAL
     assert r.memory.pending == {} and counters["rollback_failed"] == 1
     assert BRIDGE_TEXT not in json.dumps(step)
+
+
+def test_a_principal_without_the_rollback_grant_is_named_not_owed_and_retires_nothing():
+    # Bridges with per-principal access answer 403 AccessDenied for a known key whose
+    # principal lacks the rollback grant: a fixed message says so (not "wrong key").
+    fake = FakeBridge()
+    fake.no_grant = {"retire", "undo"}
+    clock = Clock()
+    r, _, counters = mrunner(fake, clock=clock)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["pending"] is False and step["error"] == "AccessDenied"
+    assert step["refused"] == MEMORY_NO_GRANT and r.memory.last_refusal == MEMORY_NO_GRANT
+    assert r.memory.pending == {} and r.memory.rolled_back == {} and counters["rollback_failed"] == 1
+    assert all(v is None for v in fake.memories.values())
+    assert BRIDGE_TEXT not in json.dumps(step) and "responder" not in json.dumps(step)
+    # The control: the same key once the principal holds the grant (after the refusal's back-off).
+    fake.no_grant = set()
+    clock.t += BACKOFF_S + 1
+    assert rb(poison(r, record_id="rec_step2"))["outcome"] == "rolled_back" and r.memory.last_refusal is None
+
+
+@pytest.mark.parametrize("status, text, name, refusal", [
+    (401, "Unauthorized", "http_401", MEMORY_REFUSAL),
+    (403, "Forbidden", "http_403", MEMORY_REFUSAL),  # a 403 that is not the bridge's AccessDenied keeps the key message
+    (403, 'AccessDenied: principal "x" has no "rollback" grant (/memory/rollback retire)', "AccessDenied",
+     MEMORY_NO_GRANT),
+    # Other denials name no grant to add: a project-limited principal, a broker check, deny-all.
+    (403, 'AccessDenied: principal "x" is limited to projects a and /memory/rollback retire has no project scope',
+     "AccessDenied", MEMORY_ACCESS_DENIED),
+    (403, 'AccessDenied: principal "x" has no "read" grant (/memory/rollback list)', "AccessDenied",
+     MEMORY_ACCESS_DENIED),
+    (403, "AccessDenied: authz broker denied: no X-AAB-Principal", "AccessDenied", MEMORY_ACCESS_DENIED),
+    # The bridge's 500 when its access check fails is a store failure: owed, and an undo stays unresolved.
+    (500, "AccessDenied: the access check failed", "http_500", None),
+])
+def test_the_refusal_message_follows_the_status_and_the_error_name(status, text, name, refusal):
+    err = bridge_error(httpx.Response(status, json={"success": False, "error": text}))
+    assert err.name == name and err.refusal == refusal and err.refused is (refusal is not None)
+    assert undo_settled(err.name) is (status < 500)
+
+
+def test_an_undo_answered_500_access_denied_stays_unresolved(tmp_path, monkeypatch):
+    # The 500 the bridge answers when its access check throws may follow a restore it did not report.
+    c, t, fake = node(tmp_path, monkeypatch)
+    feed(c, _write(IDS[:2]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+
+    def failing_check(request):
+        return httpx.Response(500, json={"success": False, "error": "AccessDenied: the access check failed"})
+    c.app.state.plane.responses.memory.client = MemoryRollback("http://memory", CREDENTIAL,
+                                                                client=httpx.Client(transport=httpx.MockTransport(
+                                                                    failing_check)))
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "memory bridge refused the undo (http_500)"
+    undo = next(x for x in reversed(responses(c, t)) if x.get("actor"))["steps"][0]
+    assert undo["outcome"] == "failed" and undo["error"] == "http_500" and "refused" not in undo
+    assert not undo_settled(undo["error"])
 
 
 def test_request_conflict_is_permanent_and_retires_nothing():
@@ -607,7 +670,7 @@ def test_the_client_speaks_the_bridge_shape_and_never_shows_the_key():
     fake = FakeBridge()
     c = MemoryRollback("http://memory/", CREDENTIAL, client=fake.client())
     out = c.retire(IDS[:2], actor="a", reason="r", request_id="req-1")
-    assert out["rollback_id"] and c.get(out["rollback_id"])["ids"] == IDS[:2]
+    assert out["rollback_id"] and c.get(out["rollback_id"])["retired"] == IDS[:2]
     assert c.list(10)["rollbacks"][0]["rollback_id"] == out["rollback_id"]
     assert c.undo(out["rollback_id"], actor="a")["restored"] == IDS[:2]
     with pytest.raises(MemoryBridgeError) as err:
@@ -866,6 +929,18 @@ def test_undo_errors_answer_502_with_fixed_text(tmp_path, monkeypatch):
     r = _undo(c, rid, t["operator"])
     assert r.status_code == 502 and r.json()["detail"] == "undo failed: " + MEMORY_REFUSAL
     assert BRIDGE_TEXT not in r.text
+    fake.key, fake.no_grant = CREDENTIAL, {"undo"}
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "undo failed: " + MEMORY_NO_GRANT
+    assert BRIDGE_TEXT not in r.text
+    h = health(c)["memory_rollback"]
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + MEMORY_NO_GRANT
+    assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"][0]["rollback_id"] == rid
+    # A later failure that is not a refusal clears the refusal from health.
+    fake.no_grant, fake.down = set(), True
+    assert _undo(c, rid, t["operator"]).status_code == 502
+    h = health(c)["memory_rollback"]
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed"
 
 
 def test_undo_without_a_memory_link_is_409(tmp_path, monkeypatch):
@@ -1379,6 +1454,130 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
     assert hidden in fresh.memory.rolled_back and fresh.memory.pending == {}
     assert fresh.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
     assert fake.memories[y] is None
+
+
+def _reconciled_unconfirmed(get_fails):
+    # As above, but the bridge does not confirm the reconciled rollback's ids: its get fails, or
+    # answers no usable `retired` list. The probe names [y] as candidates.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    rb(poison(r, record_id="rec_b", ids=[x, y]))
+    hidden = fake.memories[y]
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    get_fails(fake)
+    [retry] = r.retry_pending("enforce")
+    return fake, r, records, clock, hidden, y, retry["steps"][0]
+
+
+def _no_grant_on_get(fake):
+    fake.no_grant = {"get"}
+
+
+def _get_answers_garbage(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content),  # one entry is not an id
+                                             "retired": [*json.loads(real(b).content)["retired"], 42]})
+
+
+def _get_answers_empty(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "retired": []})
+
+
+def _get_answers_a_foreign_id(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "retired": [IDS[2]]})
+
+
+def _get_answers_another_rollback(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "rollback_id": "rb_other"})
+
+
+def _get_answers_no_rollback_id(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {k: v for k, v in json.loads(real(b).content).items()
+                                             if k != "rollback_id"})
+
+
+def _get_answers_a_short_list(fake):  # count says two, the list names one
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": 2})
+
+
+def _get_answers_a_bool_count(fake):  # JSON true is not a count of one
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": True})
+
+
+def _get_answers_a_duplicate(fake):  # one id twice, and a count that matches the list
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": 2,
+                                             "retired": json.loads(real(b).content)["retired"] * 2})
+
+
+@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty,
+                                       _get_answers_a_foreign_id, _get_answers_another_rollback,
+                                       _get_answers_no_rollback_id, _get_answers_a_short_list,
+                                       _get_answers_a_bool_count, _get_answers_a_duplicate],
+                         ids=["403", "malformed", "empty", "foreign-id", "other-rollback", "no-rollback-id",
+                              "short-list", "bool-count", "duplicate"])
+def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
+    fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
+    assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
+    assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
+    # the bridge's get needs `read`: a principal without it is refused with the general message
+    assert probe.get("refused") == (MEMORY_ACCESS_DENIED if get_fails is _no_grant_on_get else None)
+    assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
+    listing = r.memory_snapshot()[0][hidden]
+    assert listing["retired_count"] == 0 and listing["retired_unconfirmed"] is True
+    fresh, _, _ = mrunner(fake, clock)  # rebuilt from the records: the candidates come back as candidates
+    fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    assert fresh.memory.held_ids[hidden] == [] and fresh.memory.candidate_ids[hidden] == [y]
+    # an undo whose answer is lost (the bridge did restore y): the candidates join the guard ...
+    fake.no_grant, fake.lose_answer = set(), {"undo"}
+    fake.op_get = type(fake).op_get.__get__(fake)
+    with pytest.raises(httpx.ReadTimeout):
+        r.undo(hidden, actor="oncall", reason="restore it")
+    assert r.memory.undo_unresolved[hidden] == {canonical_id(y)} and fake.memories[y] is None
+    # ... so a retire of y from another step waits, unsent
+    fake.lose_answer = set()
+    sent = len(fake.retires())
+    held_back = rb(poison(r, record_id="rec_c", ids=[y]))
+    assert held_back["outcome"] == "failed" and held_back["error"] == "undo_unresolved"
+    assert len(fake.retires()) == sent and fake.memories[y] is None
+    # the undo, answered NotFound (already done): a candidate is not marked restored on that (the
+    # rollback may not have held it), so the waiting retire is sent, recorded and can be undone
+    out = r.undo(hidden, actor="oncall", reason="restore it")
+    assert out["outcome"] == "already_undone"
+    assert canonical_id(y) not in r.memory.restored and hidden not in r.memory.candidate_ids
+    assert hidden not in r.memory.undo_unresolved
+    clock.t += BACKOFF_S + 1
+    [again] = r.retry_pending("enforce")
+    again_rid = again["steps"][0]["rollback_id"]
+    assert again["steps"][0]["outcome"] == "rolled_back" and fake.memories[y] == again_rid
+    assert r.undo(again_rid, actor="oncall", reason="restore it")["restored"] == [y]
+    assert fake.memories[y] is None and canonical_id(y) in r.memory.restored
+
+
+def test_a_reconciled_step_recorded_with_no_ids_replays_its_target_as_candidates():
+    # A reconciled step written with `retired: []` and no candidate fields (as an earlier build
+    # recorded one, reading the bridge's ids under the wrong name) still guards its target.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    y = IDS[1]
+    rec = {"agent_id": "agent-m", "playbook": PB, "record_id": "rec_old",
+           "steps": [{"action": "rollback", "request_id": "agentxdr:rec_old", "outcome": "reconciled",
+                      "rollback_id": "rb_old", "retired": [], "target": {"ids": [y]}, "pending": False}]}
+    r.restore([rec])
+    assert r.memory.held_ids["rb_old"] == [] and r.memory.candidate_ids["rb_old"] == [y]
+    assert r.memory.guard_ids("rb_old") == {canonical_id(y)}
 
 
 # -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------

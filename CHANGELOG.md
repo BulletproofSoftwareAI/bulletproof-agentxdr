@@ -41,8 +41,10 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   bridge now answers in the real shape. When that `get` fails or answers no usable list,
   the ids the retire named are kept as candidates (`retired_unconfirmed: true`,
   `candidate_ids` on the step, `retired_unconfirmed` on the held listing): they hold back
-  an overlapping retire while an undo of the rollback is unresolved, and count as restored
-  when it is found undone. A reconciled step recorded with no ids replays its target as
+  an overlapping retire while an undo of the rollback is unresolved, but only the bridge's
+  own `restored` list counts one as restored. An answer that is empty, holds an entry that
+  is not an id or an id the retire did not name, or is about another rollback is
+  unconfirmed, and a refused `get` puts its fixed message in the step's `refused`. A reconciled step recorded with no ids replays its target as
   candidates. An undo that fails without a refusal (a timeout) also clears an earlier
   refusal from health.
 

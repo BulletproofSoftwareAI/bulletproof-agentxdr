@@ -236,9 +236,8 @@ class MemoryLink:
     undo_unresolved: dict[str, set[str]] = field(default_factory=dict)
     # rollback_id -> ids a reconciled rollback may hold but the bridge did not confirm (its get
     # failed or answered no usable list): they join the undo_unresolved guard, so a retire
-    # overlapping them waits while an undo of that rollback is unresolved; an undo that restores
-    # them by name (undone) is the bridge's word, and one found already done counts them too
-    # (found_undone).
+    # overlapping them waits while an undo of that rollback is unresolved. Only the bridge's own
+    # `restored` list marks one restored; an undo found already done does not (found_undone).
     candidate_ids: dict[str, list[str]] = field(default_factory=dict)
 
     def hold(self, rollback_id: str, held: list[str], candidates: Sequence[str] = ()) -> None:
@@ -251,10 +250,10 @@ class MemoryLink:
 
     def found_undone(self, rollback_id: str) -> None:
         """An undo answered NotFound: the rollback was undone (by a lost reply of ours or at the
-        bridge), so what it held is live again by someone's restore. Its candidates count too: a
-        candidate it did not hold was not live when its retire ran (that retire takes every live
-        id it names), so it is held elsewhere or gone, and skipping it later retires nothing live."""
-        self.remember_restored([*self.held_ids.get(rollback_id, ()), *self.candidate_ids.get(rollback_id, ())])
+        bridge), so what it held is live again by someone's restore. Its candidates do not count:
+        the rollback may not have held them (a Partial retire, say) and one may still be live and
+        poisoned, so a later retire of one is sent (and recorded, and can be undone)."""
+        self.remember_restored(self.held_ids.get(rollback_id, ()))
 
     def guard_ids(self, rollback_id: str) -> set[str]:
         """The ids an unresolved undo of this rollback blocks: what it held, and its unconfirmed candidates."""
@@ -626,16 +625,23 @@ class PlaybookRunner:
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
         candidates: list[str] = []
+        refused: Optional[str] = None
+        named = clean_ids(order.get("ids"))
         try:
-            got = m.client.get(rid).get("retired")  # the bridge's get names them `retired`
+            answer = m.client.get(rid)
+            got = answer.get("retired")  # the bridge's get names them `retired`
             held = clean_ids(got)
-            # A rollback holds at least one id: an empty, short or non-list answer confirms nothing.
-            if not isinstance(got, list) or not held or len(held) != len(got):
+            # A rollback holds at least one id, all of them ids this retire named: an empty, short,
+            # non-list or foreign answer, or one about another rollback, confirms nothing.
+            if (not isinstance(got, list) or not held or len(held) != len(got)
+                    or answer.get("rollback_id", rid) != rid
+                    or not {canonical_id(i) for i in held} <= {canonical_id(i) for i in named}):
                 raise ValueError("memory bridge answered a get with no usable retired list")
-        except Exception:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
+        except Exception as exc:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
             # The bridge confirmed the rollback but not its ids. The ids this retire named are
             # candidates: they guard an undo of it whose answer is lost, never count as restored.
-            held, candidates = [], clean_ids(order.get("ids"))
+            held, candidates = [], named
+            refused = exc.refusal if isinstance(exc, MemoryBridgeError) else None
         m.pending.pop(req_id, None)
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                               "retired_count": len(held), "partial": False,
@@ -644,7 +650,8 @@ class PlaybookRunner:
         m.undone.discard(rid)
         self._counters["rollback_reconciled"] += 1
         return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False,
-                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {})}
+                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {}),
+                **({"refused": refused} if refused else {})}
 
     def _owed_fields(self, req_id: str) -> dict[str, Any]:
         """``pending``, and the owed retire's ``state`` when it is owed (rebuilt from it at start)."""

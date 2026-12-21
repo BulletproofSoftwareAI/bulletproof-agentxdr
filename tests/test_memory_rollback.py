@@ -1488,12 +1488,24 @@ def _get_answers_empty(fake):
     fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "retired": []})
 
 
-@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty],
-                         ids=["403", "malformed", "empty"])
+def _get_answers_a_foreign_id(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "retired": [IDS[2]]})
+
+
+def _get_answers_another_rollback(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "rollback_id": "rb_other"})
+
+
+@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty,
+                                       _get_answers_a_foreign_id, _get_answers_another_rollback],
+                         ids=["403", "malformed", "empty", "foreign-id", "other-rollback"])
 def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
     fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
     assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
+    assert probe.get("refused") == (MEMORY_NO_GRANT if get_fails is _no_grant_on_get else None)
     assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
     listing = r.memory_snapshot()[0][hidden]
     assert listing["retired_count"] == 0 and listing["retired_unconfirmed"] is True
@@ -1512,14 +1524,18 @@ def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_u
     held_back = rb(poison(r, record_id="rec_c", ids=[y]))
     assert held_back["outcome"] == "failed" and held_back["error"] == "undo_unresolved"
     assert len(fake.retires()) == sent and fake.memories[y] is None
-    # the undo, answered NotFound (already done): y was restored, so it is never retired again
+    # the undo, answered NotFound (already done): a candidate is not marked restored on that (the
+    # rollback may not have held it), so the waiting retire is sent, recorded and can be undone
     out = r.undo(hidden, actor="oncall", reason="restore it")
     assert out["outcome"] == "already_undone"
-    assert canonical_id(y) in r.memory.restored and hidden not in r.memory.candidate_ids
+    assert canonical_id(y) not in r.memory.restored and hidden not in r.memory.candidate_ids
     assert hidden not in r.memory.undo_unresolved
     clock.t += BACKOFF_S + 1
-    r.retry_pending("enforce")
-    assert fake.memories[y] is None, "the waiting retire does not hide what the operator restored"
+    [again] = r.retry_pending("enforce")
+    again_rid = again["steps"][0]["rollback_id"]
+    assert again["steps"][0]["outcome"] == "rolled_back" and fake.memories[y] == again_rid
+    assert r.undo(again_rid, actor="oncall", reason="restore it")["restored"] == [y]
+    assert fake.memories[y] is None and canonical_id(y) in r.memory.restored
 
 
 def test_a_reconciled_step_recorded_with_no_ids_replays_its_target_as_candidates():

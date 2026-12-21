@@ -63,11 +63,25 @@ remove_ours() {
   for f in "$WORK"/cid/init "$WORK"/cid/memory "$WORK"/cid/embed "$WORK"/cid/qdrant; do
     if [ -s "$f" ]; then STARTED+=("$(cat "$f")"); fi
   done
+  local id left=0
   if [ "${#STARTED[@]}" -gt 0 ]; then
     docker rm -f "${STARTED[@]}" >/dev/null 2>&1 || true
+    for id in "${STARTED[@]}"; do  # a container that survived is reported and fails the run
+      if docker container inspect "$id" >/dev/null 2>&1; then
+        echo "could not remove container ${id:0:12}; remove it with: docker rm -f ${id:0:12}" >&2
+        left=1
+      fi
+    done
   fi
+  return "$left"
 }
-trap 'remove_ours; rm -rf "$WORK"' EXIT
+on_exit() {
+  local rc=$?
+  remove_ours || rc=1
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

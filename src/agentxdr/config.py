@@ -311,27 +311,38 @@ class Config:
 
     def check_tenant_files_unshared(self, tenant: str) -> None:
         """Refuse a tenant (the default one included) whose ledger or privacy key is the
-        same file (a hard link) as another tenant's on this node: the default tenant's, or
-        any folder's under the tenants folder, whether or not that tenant still has tokens.
-        ``ValueError``. Run before anything is opened."""
+        same file as any file of another tenant on this node, under any name: the default
+        tenant's ledger and key, and every file in every folder under the tenants folder,
+        whether or not that tenant still has tokens. With tenants on the node, the default
+        tenant's ledger and key may not be symbolic links either. ``ValueError``. Run
+        before anything is opened."""
         mine = self.tenant_dir(tenant)
-        others = [] if tenant == DEFAULT_TENANT else [(DEFAULT_TENANT, self.data_dir)]
+        others: list[tuple[str, Path]] = []
+        if tenant != DEFAULT_TENANT:
+            others += [(DEFAULT_TENANT, self.data_dir / n) for n in ("ledger.db", "privacy.key")]
         if self.tenants_dir.is_dir():
-            others += [(d.name, d) for d in sorted(self.tenants_dir.iterdir()) if d.name != tenant and d.is_dir()]
+            for d in sorted(self.tenants_dir.iterdir()):
+                if d.name != tenant and d.is_dir() and not d.is_symlink():
+                    others += [(d.name, f) for f in sorted(d.iterdir())]
+        if tenant == DEFAULT_TENANT and others:
+            for name in ("ledger.db", "privacy.key"):
+                if (mine / name).is_symlink():
+                    raise ValueError(f"{mine / name} is a symbolic link; with tenants on this node the "
+                                     f"default tenant's state must be its own file")
         for name in ("ledger.db", "privacy.key"):
             try:
                 st = os.stat(mine / name)
             except FileNotFoundError:
                 continue  # created fresh: it cannot be anyone else's
-            for other, d in others:
+            for other, f in others:
                 try:
-                    same = os.path.samestat(st, os.stat(d / name))
+                    same = os.path.samestat(st, os.stat(f))
                 except FileNotFoundError:
                     continue
                 except OSError as err:  # unreadable: cannot show it is not shared
-                    raise ValueError(f"cannot check tenant {other}'s {name}: {type(err).__name__}") from None
+                    raise ValueError(f"cannot check tenant {other}'s {f.name}: {type(err).__name__}") from None
                 if same:
-                    raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s")
+                    raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s {f.name}")
 
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"

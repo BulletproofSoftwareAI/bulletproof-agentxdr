@@ -61,8 +61,8 @@ class TokenStore:
         if len(names) != len(set(names)):
             raise AuthConfigError("token names must be unique")
         # One credential, one tenant (C3.3): the same token under entries of two tenants
-        # would be resolved by file order, so it is refused. Within one tenant the first
-        # entry wins, as before.
+        # would be resolved by file order, so it is refused. Within one tenant the file
+        # loads as before (the last matching entry supplies the roles).
         tenant_of: dict[str, str] = {}
         for e in entries:
             if tenant_of.setdefault(e.sha256, e.tenant) != e.tenant:

@@ -21,7 +21,7 @@ or ledger through any API.
   `tokens.yaml` entry may carry `tenant:`; without it the token belongs to `default`.
   No header, query or body field selects a tenant; any such value is ignored. Token
   names stay unique across the whole file, and one token hash may not appear under
-  entries of two tenants (within one tenant the first entry wins, as before).
+  entries of two tenants (within one tenant such a file loads as before).
 - **Per-token state** (console record coalescing, the triage and case rate limits) is
   keyed by the whole token entry (name, roles, tenant), so a name moved to another
   tenant starts afresh.
@@ -61,9 +61,10 @@ each tenant the tokens file names), whether new or already there. A tenant folde
 ledger or privacy key that is a symbolic link, resolves outside
 `<data dir>/tenants/<id>`, or (with `AGENTXDR_STATE_ROOT`) lies off the state root is
 refused at start and by `verify-ledger --tenant`. At start, a tenant's ledger or
-privacy key that is the same file (a hard link) as the default tenant's or as any
-folder's under `tenants/` (a tenant with no tokens left included) is refused before
-anything is opened, the default tenant's own files checked first; `verify-ledger
+privacy key that is the same file (a hard link, under any name) as the default
+tenant's ledger or key or as any file in any folder under `tenants/` (a tenant with no
+tokens left included) is refused before anything is opened, the default tenant's own
+files checked first (and, with tenants on the node, refused if they are symbolic links); `verify-ledger
 --tenant` runs the same check. (SQLite's `-wal`/`-journal` side files are not checked.) A shared Memgraph
 keeps the default tenant's labels (`AgentDRAgent`, …) and gives tenant `t` the prefix
 `AgentDRT_<t with - as _>_`, so no query of one tenant matches, merges into or
@@ -82,12 +83,12 @@ traverses another's nodes.
   token; the console shows a `tenant: <id>` pill. The sign-in record lands in that
   tenant's ledger.
 - `GET /v1/stats` for a business unit adds `tenant`, shows its own SIEM counters and
-  leaves out the default tenant's feeds.
+  shows an empty `feeds` block (the feeds are the default tenant's).
 - A business unit's alert payload carries `tenant`; the OTLP log (`agentxdr.tenant`
   attribute) and the syslog structured data (`tenant=`) carry it too.
 - `GET /health` stays public and node-wide. With tenants it carries no counts (no
   record, class or rollback numbers, which would describe the default tenant), shows
-  each dependency (judge, webhook, SIEM) as its worst tenant's, and adds one
+  each per-tenant dependency (judge, SIEM) as its worst tenant's, and adds one
   `tenant_ledgers` line (`all readable`, or how many are not). It names no tenant.
 - A business unit's case export prints the `verify-case` command with
   `--ledger <data dir>/tenants/<id>/ledger.db`.

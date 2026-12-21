@@ -212,7 +212,9 @@ PROBES: dict[tuple[str, str], ProbeBuilder] = {
     ("POST", "/v1/cases"): lambda me, o: [
         Probe(body={"title": "probe", "alert_ids": [o.alert_id]}, foreign=(o.alert_id,)),
         Probe(body={"title": "probe", "trace_ids": [o.trace_id]}, foreign=(o.trace_id,))],
-    ("GET", "/v1/cases/{case_id}"): lambda me, o: [Probe(params={"case_id": o.case_id}, foreign=(o.case_id,))],
+    # The caller's own case too: a full answer must hold nothing of another tenant's.
+    ("GET", "/v1/cases/{case_id}"): lambda me, o: [Probe(params={"case_id": o.case_id}, foreign=(o.case_id,)),
+                                                   Probe(params={"case_id": me.case_id})],
     ("POST", "/v1/cases/{case_id}/notes"): lambda me, o: [
         Probe(params={"case_id": o.case_id}, body={"text": "probe"}, foreign=(o.case_id,))],
     ("POST", "/v1/cases/{case_id}/links"): lambda me, o: [
@@ -222,7 +224,7 @@ PROBES: dict[tuple[str, str], ProbeBuilder] = {
     ("POST", "/v1/cases/{case_id}/status"): lambda me, o: [
         Probe(params={"case_id": o.case_id}, body={"status": "closed"}, foreign=(o.case_id,))],
     ("GET", "/v1/cases/{case_id}/export"): lambda me, o: [
-        Probe(params={"case_id": o.case_id}, foreign=(o.case_id,))],
+        Probe(params={"case_id": o.case_id}, foreign=(o.case_id,)), Probe(params={"case_id": me.case_id})],
     ("POST", "/v1/console/signin"): lambda me, o: [Probe()],
     ("POST", "/v1/console/signout"): lambda me, o: [Probe(body={"cause": "user"})],
     ("GET", "/console/{asset}"): lambda me, o: [Probe(params={"asset": a}) for a in ("app.js", "kit.js", "console.css")],
@@ -935,7 +937,7 @@ def test_same_token_hash_under_two_tenants_is_refused(tmp_path):
 
 
 def test_same_token_hash_twice_in_one_tenant_still_loads(tmp_path):
-    """A single-tenant tokens file that lists one token twice loads as before (first wins)."""
+    """A single-tenant tokens file that lists one token twice loads as before."""
     p = tmp_path / "tokens.yaml"
     p.write_text(yaml.safe_dump({"tokens": [
         {"name": "a", "sha256": "b" * 64, "roles": ["auditor"]},
@@ -1114,12 +1116,17 @@ def test_siem_counters_and_queues_are_per_tenant(tmp_path):
 
 
 def test_health_shows_the_worst_tenants_dependency_without_naming_it(tmp_path):
-    client, _, _ = make_node(tmp_path)
-    acme = client.app.state.tenants.get("acme")
-    acme.alerter.webhook, acme.alerter.delivery_ok = "http://hook.invalid", False
+    """Each tenant has its own judge client: one failing shows on the node's health."""
+    cfg = _cfg(tmp_path)
+    cfg.judge_url = "http://judge.invalid"
+    for t in TENANTS:
+        add_token(cfg.tokens_path, f"{t}-a", ["auditor"], tenant=t)
+    client = TestClient(build_app(cfg))
+    client.app.state.tenants.get("acme").engine.judge_ok = False
     doc = client.get("/health").json()
-    hook = {c["name"]: c for c in doc["checks"]}["alert_webhook"]
-    assert hook == {"name": "alert_webhook", "status": "degraded", "detail": "last delivery failed"}
+    judge = {c["name"]: c for c in doc["checks"]}["judge"]
+    assert judge == {"name": "judge", "status": "degraded",
+                     "detail": "last call failed; tier 3 is skipped until it answers"}
     assert doc["status"] == "degraded" and "acme" not in json.dumps(doc)
 
 
@@ -1179,7 +1186,7 @@ def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
 def test_existing_tenant_folders_are_made_private(tmp_path):
     cfg = _two_tenants(tmp_path)
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
-        os.chmod(d, 0o755)
+        os.chmod(d, 0o750)  # looser than 0700: the group may list it
     TestClient(build_app(cfg))
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme", cfg.data_dir / "tenants" / "globex"):
         assert d.stat().st_mode & 0o777 == 0o700, d
@@ -1254,3 +1261,29 @@ def test_negative_control_a_new_id_query_on_a_probed_route_needs_coverage(tmp_pa
             sweep(client, seeds, app)
     finally:
         del PROBES[("GET", "/v1/alerts/by-trace")]
+
+
+# --- review round 5 -----------------------------------------------------------------------
+
+def test_a_default_ledger_linked_to_a_renamed_tenant_file_is_refused(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    old = cfg.data_dir / "tenants" / "globex" / "ledger.old"
+    os.rename(cfg.data_dir / "tenants" / "globex" / "ledger.db", old)
+    os.unlink(cfg.data_dir / "ledger.db")
+    os.link(old, cfg.data_dir / "ledger.db")
+    with pytest.raises(ValueError, match="tenant default's ledger.db is the same file as tenant globex's ledger.old"):
+        build_app(cfg)
+
+
+def test_a_symlinked_default_ledger_is_refused_with_tenants_only(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    real = cfg.data_dir / "elsewhere.db"
+    os.rename(cfg.data_dir / "ledger.db", real)
+    os.symlink(real, cfg.data_dir / "ledger.db")
+    with pytest.raises(ValueError, match="symbolic link"):
+        build_app(cfg)
+    single = _cfg(tmp_path / "single")
+    TestClient(build_app(single))
+    os.rename(single.data_dir / "ledger.db", single.data_dir / "elsewhere.db")
+    os.symlink(single.data_dir / "elsewhere.db", single.data_dir / "ledger.db")
+    TestClient(build_app(single))  # a single-tenant node keeps working as before

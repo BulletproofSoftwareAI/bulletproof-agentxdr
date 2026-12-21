@@ -132,7 +132,7 @@ def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
     filled = page.evaluate("""() => ['meta', 'foot', 'tiles', 'bulk-bar', 'triage-title', 'alert-rows', 'case-list', 'session-list', 'session-head',
         'timeline', 'holds-head', 'hold-rows', 'contained', 'rollbacks', 'response-rows', 'health-head',
         'health-rows', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'case-facts',
-        'case-notes', 'case-timeline']
+        'case-notes', 'case-timeline', 'case-status']
         .filter((id) => document.getElementById(id).textContent.trim() !== ''
                         && !(id === 'case-notes' && document.getElementById(id).textContent.trim() === 'Select a case.'))""")
     assert filled == [], filled

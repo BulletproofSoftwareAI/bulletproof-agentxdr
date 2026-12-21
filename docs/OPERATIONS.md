@@ -347,9 +347,9 @@ tokens:
 - A business unit's alerts carry `tenant` (in the record, the OTLP attribute
   `agentxdr.tenant` and the syslog `tenant=` parameter), and its
   `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows
-  `tenant: <id>`. Its `/v1/stats` shows its own SIEM counters and leaves out the feeds.
+  `tenant: <id>`. Its `/v1/stats` shows its own SIEM counters and an empty `feeds` block.
 - `GET /health` stays node-wide. With tenants it shows no counts, reports each
-  dependency (judge, webhook, SIEM) as its worst tenant's, and adds `tenant_ledgers`
+  per-tenant dependency (judge, SIEM) as its worst tenant's, and adds `tenant_ledgers`
   (`all readable` or how many are not), naming no tenant.
 - A business unit's case export prints `verify-case` with its `--ledger`.
 - Verify a tenant's ledger on the host with `agentxdr verify-ledger --tenant finance`;

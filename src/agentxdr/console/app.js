@@ -1124,6 +1124,7 @@ function resetSession() {
   state.caseNoteFor = null;
   state.caseId = null;
   state.traceWanted = null;
+  state.trace = null;
   // Nothing the last token was shown stays on the page, not even hidden (it may have been
   // another tenant's): every data panel, message, dialog field and the header.
   renderCaseDetail(null, 'Select a case.');
@@ -1132,7 +1133,12 @@ function resetSession() {
   for (const id of SESSION_PANELS) $(id).replaceChildren();
   for (const id of SESSION_TEXTS) $(id).textContent = '';
   for (const id of ['triage-form', 'case-form', 'case-note-form', 'release-form']) $(id).reset();
-  $('case-export').disabled = false;  // an export still in flight belongs to the last session
+  // A request still in flight belongs to the last session: the next one starts with its
+  // buttons enabled and the case buttons at rest.
+  for (const id of ['case-export', 'triage-save', 'release-go', 'case-save', 'case-note-save', 'case-status']) {
+    $(id).disabled = false;
+  }
+  $('case-status').textContent = '';
 }
 
 // Panels and texts filled from a signed-in token's answers (the catalog and playbooks are

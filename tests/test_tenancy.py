@@ -965,7 +965,7 @@ def test_a_tenant_ledger_shared_with_another_tenant_is_refused(tmp_path):
     a = cfg.data_dir / "tenants" / "acme" / "ledger.db"
     os.unlink(a)
     os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", a)  # a hard link: one file, two names
-    with pytest.raises(ValueError, match="same file"):
+    with pytest.raises(ValueError, match="has 2 hard links"):
         build_app(cfg)
 
 
@@ -1150,7 +1150,7 @@ def test_a_tenant_file_hard_linked_to_a_retired_tenants_is_refused(tmp_path, nam
     os.link(cfg.data_dir / "tenants" / "globex" / name, acme)
     cfg.tokens_path.write_text(yaml.safe_dump({"tokens": [
         e for e in yaml.safe_load(cfg.tokens_path.read_text())["tokens"] if e.get("tenant") != "globex"]}))
-    with pytest.raises(ValueError, match=f"{name} is the same file as tenant globex"):
+    with pytest.raises(ValueError, match=f"tenant acme's {name} has 2 hard links"):
         build_app(cfg)
 
 
@@ -1159,7 +1159,7 @@ def test_a_tenant_key_hard_linked_to_the_default_tenants_is_refused(tmp_path):
     acme = cfg.data_dir / "tenants" / "acme" / "privacy.key"
     os.unlink(acme)
     os.link(cfg.data_dir / "privacy.key", acme)
-    with pytest.raises(ValueError, match="tenant default's privacy.key is the same file as tenant acme's"):
+    with pytest.raises(ValueError, match="tenant default's privacy.key has 2 hard links"):
         build_app(cfg)
 
 
@@ -1178,7 +1178,7 @@ def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
         real(self, config, *a, **k)
 
     monkeypatch.setattr(srv.Plane, "__init__", spy)
-    with pytest.raises(ValueError, match="same file"):
+    with pytest.raises(ValueError, match="has 2 hard links"):
         build_app(cfg)
     assert "acme" not in opened
 
@@ -1230,7 +1230,7 @@ def test_a_default_ledger_hard_linked_to_a_tenants_is_refused_before_anything_op
     os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", cfg.data_dir / "ledger.db")
     cfg.tokens_path.write_text(yaml.safe_dump({"tokens": [
         e for e in yaml.safe_load(cfg.tokens_path.read_text())["tokens"] if e.get("tenant") != "globex"]}))
-    with pytest.raises(ValueError, match="tenant default's ledger.db is the same file as tenant globex's"):
+    with pytest.raises(ValueError, match="tenant default's ledger.db has 2 hard links"):
         build_app(cfg)
 
 
@@ -1241,7 +1241,7 @@ def test_verify_ledger_refuses_a_tenant_ledger_shared_with_another(tmp_path, mon
     os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", acme)
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
     assert cli_main(["verify-ledger", "--tenant", "acme"]) == 2
-    assert "same file as tenant globex" in capsys.readouterr().err
+    assert "has 2 hard links" in capsys.readouterr().err
 
 
 def test_negative_control_a_new_id_query_on_a_probed_route_needs_coverage(tmp_path):
@@ -1271,7 +1271,7 @@ def test_a_default_ledger_linked_to_a_renamed_tenant_file_is_refused(tmp_path):
     os.rename(cfg.data_dir / "tenants" / "globex" / "ledger.db", old)
     os.unlink(cfg.data_dir / "ledger.db")
     os.link(old, cfg.data_dir / "ledger.db")
-    with pytest.raises(ValueError, match="tenant default's ledger.db is the same file as tenant globex's ledger.old"):
+    with pytest.raises(ValueError, match="tenant default's ledger.db has 2 hard links"):
         build_app(cfg)
 
 
@@ -1287,3 +1287,31 @@ def test_a_symlinked_default_ledger_is_refused_with_tenants_only(tmp_path):
     os.rename(single.data_dir / "ledger.db", single.data_dir / "elsewhere.db")
     os.symlink(single.data_dir / "elsewhere.db", single.data_dir / "ledger.db")
     TestClient(build_app(single))  # a single-tenant node keeps working as before
+
+
+# --- review round 6 -----------------------------------------------------------------------
+
+def test_a_tenant_ledger_linked_to_a_nested_backup_is_refused(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    backup = cfg.data_dir / "tenants" / "globex" / "old" / "2026"
+    backup.mkdir(parents=True)
+    acme = cfg.data_dir / "tenants" / "acme" / "ledger.db"
+    os.link(acme, backup / "ledger.bak")
+    with pytest.raises(ValueError, match="tenant acme's ledger.db has 2 hard links"):
+        build_app(cfg)
+
+
+def test_a_symlinked_default_ledger_is_refused_on_the_first_multi_tenant_start(tmp_path):
+    """The upgrade from one tenant: tokens now name a business unit, but no tenant folder
+    exists yet. The symlinked default ledger is refused before anything is created."""
+    cfg = _cfg(tmp_path)
+    tok = add_token(cfg.tokens_path, "ops", ALL_ROLES)
+    TestClient(build_app(cfg))
+    os.rename(cfg.data_dir / "ledger.db", cfg.data_dir / "elsewhere.db")
+    os.symlink(cfg.data_dir / "elsewhere.db", cfg.data_dir / "ledger.db")
+    TestClient(build_app(cfg)).get("/v1/whoami", headers=H(tok))  # single-tenant: unchanged
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    assert not (cfg.data_dir / "tenants").exists()
+    with pytest.raises(ValueError, match="symbolic link"):
+        build_app(cfg)
+    assert not (cfg.data_dir / "tenants" / "acme").exists()

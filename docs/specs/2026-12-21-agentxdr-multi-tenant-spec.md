@@ -60,12 +60,13 @@ or ledger through any API.
 each tenant the tokens file names), whether new or already there. A tenant folder,
 ledger or privacy key that is a symbolic link, resolves outside
 `<data dir>/tenants/<id>`, or (with `AGENTXDR_STATE_ROOT`) lies off the state root is
-refused at start and by `verify-ledger --tenant`. At start, a tenant's ledger or
-privacy key that is the same file (a hard link, under any name) as the default
-tenant's ledger or key or as any file in any folder under `tenants/` (a tenant with no
-tokens left included) is refused before anything is opened, the default tenant's own
-files checked first (and, with tenants on the node, refused if they are symbolic links); `verify-ledger
---tenant` runs the same check. (SQLite's `-wal`/`-journal` side files are not checked.) A shared Memgraph
+refused at start and by `verify-ledger --tenant`. A tenant's ledger or privacy key with
+more than one hard link (another name for it exists anywhere: another tenant's file, a
+renamed or nested copy, the node key) is refused before anything is opened, at start and
+by `verify-ledger --tenant`. On a node whose tokens name a business unit, the default
+tenant's ledger and key are held to the same rule and may not be symbolic links (checked
+first, before any tenant folder is created); a single-tenant node is unchanged. SQLite's
+`-wal`/`-journal` side files are not checked. A shared Memgraph
 keeps the default tenant's labels (`AgentDRAgent`, …) and gives tenant `t` the prefix
 `AgentDRT_<t with - as _>_`, so no query of one tenant matches, merges into or
 traverses another's nodes.

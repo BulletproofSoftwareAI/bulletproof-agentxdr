@@ -327,9 +327,9 @@ tokens:
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
   (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
-  that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or is the
-  same file as another tenant's (a tenant with no tokens left included) is refused at
-  start. Every ledger is
+  that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
+  more than one hard link is refused at start; with business units, so is a default
+  ledger or key that is a symbolic link or has another hard link. Every ledger is
   signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
   Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
   the default tenant keeps `AgentDR…`.

@@ -421,6 +421,7 @@ async function submitTriage() {
   if (note.length > NOTE_MAX) { $('triage-err').textContent = `The note is at most ${NOTE_MAX} characters.`; return; }
   const body = { status, ...(note ? { note } : {}) };
   $('triage-save').disabled = true;
+  const sess = state.session;
   try {
     if (ids.length === 1) await act(`/v1/alerts/${encodeURIComponent(ids[0])}/triage`, body);
     else await act('/v1/alerts/triage', { alert_ids: ids, ...body });
@@ -432,7 +433,7 @@ async function submitTriage() {
     if (err instanceof AuthError) { $('triage-dialog').close(); signOut(err.message); return; }
     $('triage-err').textContent = 'Not recorded: ' + err.message;
   } finally {
-    $('triage-save').disabled = false;
+    if (sess === state.session) $('triage-save').disabled = false;
   }
 }
 
@@ -740,6 +741,7 @@ async function submitRelease() {
     return;
   }
   $('release-go').disabled = true;
+  const sess = state.session;
   try {
     const r = rollbackId
       ? await act(`/v1/memory/rollbacks/${encodeURIComponent(rollbackId)}/undo`, { step_up: stepUp })
@@ -754,7 +756,7 @@ async function submitRelease() {
     $('release-err').textContent = (rollbackId ? 'Not undone: ' : 'Not released: ') + err.message;
   } finally {
     stepUp.token = '';
-    $('release-go').disabled = false;
+    if (sess === state.session) $('release-go').disabled = false;
   }
 }
 
@@ -991,7 +993,7 @@ async function submitCase() {
     if (err instanceof AuthError) { $('case-dialog').close(); signOut(err.message); return; }
     $('case-err').textContent = 'Not opened: ' + err.message;
   } finally {
-    $('case-save').disabled = false;
+    if (sess === state.session) $('case-save').disabled = false;
   }
 }
 
@@ -1040,7 +1042,7 @@ async function submitCaseNote() {
     if (err instanceof AuthError) { $('case-note-dialog').close(); signOut(err.message); return; }
     $('case-note-err').textContent = 'Not recorded: ' + err.message;
   } finally {
-    $('case-note-save').disabled = false;
+    if (sess === state.session) $('case-note-save').disabled = false;
   }
 }
 
@@ -1231,6 +1233,15 @@ document.addEventListener('DOMContentLoaded', () => {
   $('signout').addEventListener('click', () => signOut('Signed out.', 'user'));
   // Closing or reloading the page drops the token; record that as the session's end.
   window.addEventListener('pagehide', () => { if (SESSION.signedIn()) recordSignout(SESSION.token(), 'unload'); });
+  // A page restored from the back/forward cache was signed out when it was hidden: it
+  // does not resume that session (it may have been another tenant's).
+  window.addEventListener('pageshow', (ev) => {
+    if (!ev.persisted) return;
+    SESSION.end();
+    state.gen += 1;
+    resetSession();
+    showSignin('Signed out when this page was left. Sign in again.');
+  });
   for (const t of TABS) $('tab-' + t).addEventListener('click', () => selectTab(t));
   $('triage-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitTriage(); });
   $('triage-cancel').addEventListener('click', () => $('triage-dialog').close());

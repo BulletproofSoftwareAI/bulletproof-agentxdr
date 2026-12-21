@@ -783,7 +783,9 @@ class Tenants:
     def __init__(self, config: Config, tokens: TokenStore, broker_client: httpx.Client | None = None,
                  memory_client: httpx.Client | None = None):
         self.config = config
-        config.check_tenant_files_unshared(DEFAULT_TENANT)  # before any plane opens a file
+        # Before any plane opens a file; business units are known from the tokens.
+        config.check_tenant_files_unshared(
+            DEFAULT_TENANT, multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
         self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._lock = threading.Lock()

@@ -226,3 +226,15 @@ def test_a_late_refusal_of_the_last_tenants_triage_does_not_sign_out_the_next(br
     assert "zqacmezq" not in page.content()
     assert page.inner_text("#triage-err") == ""
     ctx.close()
+
+
+def test_a_page_restored_from_the_back_forward_cache_is_signed_out(browser, node):
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = ctx.new_page()
+    page.goto(node["base"] + "/console/cases")
+    _sign_in(page, node, "acme")
+    page.wait_for_function("t => document.querySelector('#case-head strong')?.textContent === t", arg=ACME_TITLE)
+    page.evaluate("() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))")
+    page.wait_for_selector("#signin:not([hidden])")
+    assert ACME_TITLE not in page.content() and "zqacmezq" not in page.content()
+    ctx.close()

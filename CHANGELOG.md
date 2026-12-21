@@ -22,7 +22,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   Each tenant has its own SIEM exporter (queues and counters). With tenants, `GET
   /health` shows no counts, takes each dependency's worst tenant, and adds a
   `tenant_ledgers` line. Tenant state that is a symbolic link, lies off the state root
-  or has another hard link is refused; so is one token hash under two
+  or has another hard link or another tenant's identity (a bind mount) is refused; so is one token hash under two
   tenants' entries. Tenant folders are made 0700. The alert webhook stays the default
   tenant's: a business unit's alerts go to the SIEM export and its API, not the
   webhook. On sign-out, or a new sign-in, the console clears everything the last token

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -41,6 +42,7 @@ import agentxdr.server as server_mod
 
 from agentxdr._core.ids import new_id
 from agentxdr.auth import AuthConfigError, TokenStore, add_token
+from agentxdr import cli
 from agentxdr.cli import main as cli_main
 from agentxdr.config import Config
 from agentxdr.server import Tenants, build_app
@@ -1186,7 +1188,7 @@ def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
 def test_existing_tenant_folders_are_made_private(tmp_path):
     cfg = _two_tenants(tmp_path)
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
-        os.chmod(d, 0o750)  # looser than 0700: the group may list it
+        os.chmod(d, 0o710)  # looser than 0700: the group may enter it
     TestClient(build_app(cfg))
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme", cfg.data_dir / "tenants" / "globex"):
         assert d.stat().st_mode & 0o777 == 0o700, d
@@ -1315,3 +1317,82 @@ def test_a_symlinked_default_ledger_is_refused_on_the_first_multi_tenant_start(t
     with pytest.raises(ValueError, match="symbolic link"):
         build_app(cfg)
     assert not (cfg.data_dir / "tenants" / "acme").exists()
+
+
+# --- review round 7 -----------------------------------------------------------------------
+
+def test_a_tenant_folder_that_is_another_tenants_folder_is_refused(tmp_path, monkeypatch):
+    """A bind mount keeps the path and the link count: only the folder's identity shows it.
+    Simulated by giving globex's folder acme's identity."""
+    cfg = _two_tenants(tmp_path)
+    acme, globex = (cfg.data_dir / "tenants" / t for t in ("acme", "globex"))
+    real_stat = os.stat
+
+    def fake_stat(p, *a, **kw):
+        return real_stat(acme if Path(p) == globex else p, *a, **kw)
+
+    monkeypatch.setattr("agentxdr.config.os.stat", fake_stat)
+    with pytest.raises(ValueError, match="tenant (acme|globex)'s folder is the same folder as tenant (acme|globex)'s"):
+        build_app(cfg)
+    monkeypatch.undo()
+    TestClient(build_app(cfg))  # negative control: the same node with real identities starts
+
+
+def test_a_bind_mounted_ledger_is_refused(tmp_path, monkeypatch):
+    """A file bind mount: one link, another tenant's identity."""
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme" / "ledger.db"
+    real_stat = os.stat
+    monkeypatch.setattr("agentxdr.config.os.stat",
+                        lambda p, *a, **kw: real_stat(cfg.data_dir / "ledger.db" if Path(p) == acme else p, *a, **kw))
+    with pytest.raises(ValueError, match="tenant (acme|default)'s ledger.db is the same file as tenant (default|acme)'s ledger.db"):
+        build_app(cfg)
+
+
+def test_the_first_business_unit_admitted_after_start_checks_the_default_ledger(tmp_path):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "ops", ALL_ROLES)
+    TestClient(build_app(cfg))
+    os.rename(cfg.data_dir / "ledger.db", cfg.data_dir / "elsewhere.db")
+    os.symlink(cfg.data_dir / "elsewhere.db", cfg.data_dir / "ledger.db")
+    client = TestClient(build_app(cfg))  # single-tenant: starts as before
+    with pytest.raises(ValueError, match="symbolic link"):
+        client.app.state.tenants.get("acme")
+    assert not (cfg.data_dir / "tenants" / "acme").exists()
+
+
+def test_verify_ledger_decides_multi_tenancy_from_the_tokens(tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "ops", ALL_ROLES)
+    TestClient(build_app(cfg))
+    os.rename(cfg.data_dir / "ledger.db", cfg.data_dir / "elsewhere.db")
+    os.symlink(cfg.data_dir / "elsewhere.db", cfg.data_dir / "ledger.db")
+    assert cli._verify_ledger(cfg) == 0  # single-tenant: verifiable as before
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    assert cli._verify_ledger(cfg) == 2
+    assert "symbolic link" in capsys.readouterr().err
+
+
+def test_a_linked_sqlite_side_file_is_refused(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    side = cfg.data_dir / "tenants" / "acme" / "ledger.db-wal"
+    side.write_bytes(b"")
+    os.link(side, cfg.data_dir / "tenants" / "globex" / "stray")
+    with pytest.raises(ValueError, match="tenant acme's ledger.db-wal has 2 hard links"):
+        build_app(cfg)
+
+
+def test_serve_warns_of_enforce_mode_with_business_units(tmp_path, monkeypatch, capsys):
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    cfg = _cfg(tmp_path)
+    cfg.mode = "enforce"
+    add_token(cfg.tokens_path, "ops", ALL_ROLES)
+    assert cli._serve(cfg, "127.0.0.1", 0) == 0
+    assert "business unit" not in capsys.readouterr().err  # negative control: one tenant
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    cli._serve(cfg, "127.0.0.1", 0)
+    assert "enforce mode with 1 business unit(s)" in capsys.readouterr().err
+    cfg.mode = "shadow"
+    cli._serve(cfg, "127.0.0.1", 0)
+    assert "business unit" not in capsys.readouterr().err

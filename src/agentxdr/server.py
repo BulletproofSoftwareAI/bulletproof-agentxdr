@@ -799,6 +799,11 @@ class Tenants:
                 # Its folder and files must be its own: no link, no other tenant's file
                 # (checked before anything is opened).
                 self.config.check_tenant_paths(tenant)
+                if tenant != DEFAULT_TENANT:
+                    # A business unit admitted after start (a replaced token store) may be
+                    # this node's first: the default tenant's state is held to the
+                    # multi-tenant rule from now on.
+                    self.config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=True)
                 self.config.check_tenant_files_unshared(tenant)
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane

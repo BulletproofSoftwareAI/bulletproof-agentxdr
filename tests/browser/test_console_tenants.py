@@ -55,10 +55,10 @@ def node(tmp_path_factory):
         "globex": add_token(data / "tokens.yaml", "globex-analyst", ["analyst"], tenant="globex"),
     }
     port = _free_port()
-    env = {**os.environ, "AGENTXDR_DATA_DIR": str(data), "AGENTXDR_MODE": "shadow"}
-    for k in ("AGENTXDR_BROKER_URL", "AGENTXDR_ROUTER_URL", "AGENTXDR_JUDGE_URL", "AGENTXDR_ALERT_WEBHOOK",
-              "AGENTXDR_MEMGRAPH_URI", "AGENTXDR_STATE_ROOT", "AGENTXDR_TOKENS_FILE"):
-        env.pop(k, None)
+    # Nothing of the host's node settings (current or legacy names): no alert, SIEM or
+    # feed leaves this throwaway node.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
+    env.update({"AGENTXDR_DATA_DIR": str(data), "AGENTXDR_MODE": "shadow"})
     log = (data / "serve.log").open("w")
     proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--host", "127.0.0.1", "--port", str(port)],
                             env=env, stdout=log, stderr=subprocess.STDOUT)

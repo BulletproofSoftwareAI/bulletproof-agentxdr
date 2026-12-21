@@ -20,7 +20,7 @@ from pathlib import Path
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
-from .auth import ROLES, AuthConfigError, add_token
+from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import Config
 from .privacy import ContentHasher
 from .tenancy import DEFAULT_TENANT, TenantIdError, check_tenant_id
@@ -71,7 +71,11 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         return 2
     try:
         config.check_tenant_paths(tenant)
-        config.check_tenant_files_unshared(tenant)
+        try:  # as `serve` decides it: from the tokens
+            multi = any(e.tenant != DEFAULT_TENANT for e in TokenStore.load_or_empty(config.tokens_path).entries)
+        except AuthConfigError:
+            multi = True  # cannot tell: hold the default ledger to the stricter rule
+        config.check_tenant_files_unshared(tenant, multi_tenant=multi)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -227,6 +231,15 @@ def _serve(config: Config, host: str, port: int) -> int:
     if not config.tokens_path.exists():
         print(f"warning: no tokens file at {config.tokens_path}; every protected endpoint "
               "will answer 401 (run `agentxdr init node`)", file=sys.stderr)
+    elif config.mode == "enforce":
+        try:
+            units = sorted({e.tenant for e in TokenStore.load(config.tokens_path).entries} - {DEFAULT_TENANT})
+        except AuthConfigError:
+            units = []  # build_app reports the tokens file
+        if units:
+            print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
+                  "the default tenant's broker feed, so a business unit's held steps are never "
+                  "released (run a node with business units in shadow mode)", file=sys.stderr)
     uvicorn.run(build_app(config), host=host, port=port)
     return 0
 

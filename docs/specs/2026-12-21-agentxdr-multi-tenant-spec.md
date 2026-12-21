@@ -23,7 +23,7 @@ or ledger through any API.
   names stay unique across the whole file, and one token hash may not appear under
   entries of two tenants (within one tenant such a file loads as before).
 - **Per-token state** (console record coalescing, the triage and case rate limits) is
-  keyed by the whole token entry (name, roles, tenant), so a name moved to another
+  keyed by the whole token entry (name, hash, roles, tenant), so a name moved to another
   tenant starts afresh.
 - **One plane per tenant** (`server.Tenants`). Each tenant's `Plane` has its own
   ledger, privacy (HMAC) key, correlation graph, detection engine state and counters,
@@ -43,7 +43,8 @@ or ledger through any API.
   node-wide: on an enforce-mode node a business unit's `POST /v1/check` and inline ingest
   still answer and record `hold`, but nothing resolves those holds (verdicts come only
   from the broker feed), so a node with business units should run in shadow mode, or
-  treat their holds as alerts.
+  treat their holds as alerts; `serve` prints a warning when it starts in enforce mode
+  with a business unit.
 - **The alert webhook is the default tenant's**: it is the operator's channel and may
   be an event-router this node pulls, so a business unit's alert sent there could come
   back into the default tenant's ledger. A business unit's alerts are not sent to it;
@@ -65,8 +66,12 @@ more than one hard link (another name for it exists anywhere: another tenant's f
 renamed or nested copy, the node key) is refused before anything is opened, at start and
 by `verify-ledger --tenant`. On a node whose tokens name a business unit, the default
 tenant's ledger and key are held to the same rule and may not be symbolic links (checked
-first, before any tenant folder is created); a single-tenant node is unchanged. SQLite's
-`-wal`/`-journal` side files are not checked. A shared Memgraph
+first, before any tenant folder is created, and again when a first business unit is
+admitted after start); a single-tenant node is unchanged, `verify-ledger` included (it
+decides from the tokens as `serve` does). The folder, ledger and key must also not be the
+same file as the default tenant's or any tenant folder's (which catches a bind mount,
+where the link count does not rise). SQLite's `-wal`, `-shm` and `-journal` side files
+are held to the symbolic-link and hard-link rules too. A shared Memgraph
 keeps the default tenant's labels (`AgentDRAgent`, …) and gives tenant `t` the prefix
 `AgentDRT_<t with - as _>_`, so no query of one tenant matches, merges into or
 traverses another's nodes.

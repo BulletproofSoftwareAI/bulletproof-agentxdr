@@ -328,7 +328,7 @@ tokens:
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
   (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
-  more than one hard link is refused at start; with business units, so is a default
+  more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is
   signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
   Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
@@ -340,7 +340,7 @@ tokens:
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
   HTTP and is alert-and-case only. The mode is node-wide, and on an enforce-mode node a
   business unit's holds are recorded but nothing resolves them, so run a node with
-  business units in shadow mode.
+  business units in shadow mode (`serve` warns when it starts in enforce mode with one).
 - `AGENTXDR_ALERT_WEBHOOK` is the default tenant's: a business unit's alerts are not
   posted there (the webhook may be an event-router this node pulls, which would carry
   them into the default ledger). They reach the SIEM export and the tenant's API.

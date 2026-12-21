@@ -6,6 +6,27 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: multi-tenant business units, C3.3)
+
+- **Tenants.** A `tokens.yaml` entry may name a `tenant` (`agentxdr token create
+  --tenant finance`); a token without one belongs to the `default` tenant, so a node
+  whose tokens name no tenant is unchanged. Each tenant has its own ledger, privacy key,
+  correlation graph, detection state, alerts, triage, holds and cases, under
+  `<data dir>/tenants/<id>/` (the default tenant keeps the data dir's own files). Every
+  `/v1` route reads and writes only the caller's tenant, taken from its token and never
+  from the request; another tenant's id answers as an unknown id does, and nothing is
+  recorded. On a shared Memgraph each tenant has its own label prefix. A business
+  unit's alerts, `/v1/whoami`, console sign-in and `/v1/stats` name its tenant, and the
+  console shows it. Feeds, containment, the memory rollback and broker verdicts stay
+  with the default tenant. `agentxdr verify-ledger --tenant` checks a tenant's ledger.
+  `GET /health` adds a `tenant_ledgers` line when tenants exist.
+- **`tests/test_tenancy.py`** sweeps every route the app serves as each of three
+  tenants: no answer shows another tenant's markers, record ids or hashes; another
+  tenant's id answers as an unknown one; no call writes to another tenant's ledger. A
+  route with parameters or a body must have a probe, or the test fails. Negative
+  controls: one shared plane, a route reading the default plane, a route with no probe
+  and a route that answers a foreign id differently each fail the sweep.
+
 ### Added (Phase 2: memory rollback end to end, C2.4)
 
 - **`scripts/memory-rollback-e2e.sh` and `tests/test_memory_rollback_e2e.py`** run the

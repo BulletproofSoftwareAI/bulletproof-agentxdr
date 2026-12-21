@@ -62,6 +62,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .tenancy import DEFAULT_TENANT, check_tenant_id
+
 #: Console idle sign-out default, in seconds.
 DEFAULT_CONSOLE_IDLE_S = 15 * 60
 #: Alerts one token may triage per minute (a bulk request counts each alert it names).
@@ -278,6 +280,23 @@ class Config:
         return self.data_dir / "privacy.key"
 
     @property
+    def tenants_dir(self) -> Path:
+        """Where tenants other than the default keep their state (C3.3)."""
+        return self.data_dir / "tenants"
+
+    def tenant_dir(self, tenant: str) -> Path:
+        """A tenant's state folder: the data folder itself for the default tenant (unchanged
+        from single-tenant), ``<data dir>/tenants/<id>`` for another."""
+        check_tenant_id(tenant)
+        return self.data_dir if tenant == DEFAULT_TENANT else self.tenants_dir / tenant
+
+    def tenant_ledger_path(self, tenant: str) -> Path:
+        return self.tenant_dir(tenant) / "ledger.db"
+
+    def tenant_privacy_key_path(self, tenant: str) -> Path:
+        return self.tenant_dir(tenant) / "privacy.key"
+
+    @property
     def tokens_path(self) -> Path:
         return self.tokens_file or self.data_dir / "tokens.yaml"
 
@@ -288,7 +307,8 @@ class Config:
             check_state_root(root, {
                 "data folder": self.data_dir, "node key": self.key_path,
                 "privacy key": self.privacy_key_path, "ledger": self.ledger_path,
-                "tokens file": self.tokens_path, "feed cursor file": self.feeds_path})
+                "tokens file": self.tokens_path, "feed cursor file": self.feeds_path,
+                "tenants folder": self.tenants_dir})
 
     @classmethod
     def from_env(cls) -> "Config":

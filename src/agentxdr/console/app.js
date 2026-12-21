@@ -152,7 +152,9 @@ async function signIn(tok) {
   try {
     const me = await api('/v1/console/signin', 'POST');
     SESSION.start(me.idle_timeout_s);
-    state.me = { name: String(me.name || ''), roles: Array.isArray(me.roles) ? me.roles.map(String) : [] };
+    state.me = { name: String(me.name || ''), roles: Array.isArray(me.roles) ? me.roles.map(String) : [],
+                 // A business unit's token (C3.3): every view below is that tenant's.
+                 tenant: me.tenant ? String(me.tenant) : '' };
   } catch (err) {
     SESSION.end();
     showSignin(err instanceof AuthError ? err.message : 'Could not reach the node: ' + err.message);
@@ -206,6 +208,7 @@ function renderHeader(d) {
   const meta = $('meta');
   meta.replaceChildren(
     pill(state.me ? `${state.me.name} · ${state.me.roles.join(', ')}` : 'signed in', 'accent'),
+    ...(state.me && state.me.tenant ? [pill(`tenant: ${state.me.tenant}`, 'accent')] : []),
     pill(`v${d.health.version}`),
     pill(`mode: ${d.stats.mode}`, 'accent'),
     pill(`catalog v${d.stats.catalog_version}`),

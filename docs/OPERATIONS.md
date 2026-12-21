@@ -333,7 +333,7 @@ tokens:
   signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
   Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
   the default tenant keeps `AgentDR…`.
-- Every `/v1` route answers from the caller's tenant only. Another tenant's record,
+- Every `/v1` route answers from the caller's tenant only (the detection catalog and playbook list are node-wide and hold no tenant data). Another tenant's record,
   alert, case, session, rollback or agent class answers exactly as an id that exists
   nowhere (404, or 409 for release and undo), and nothing is recorded.
 - The broker and event-router feeds, containment, the memory rollback and broker

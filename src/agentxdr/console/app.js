@@ -1143,6 +1143,10 @@ function resetSession() {
   $('case-status').textContent = '';
   $('case-note').disabled = false;
   $('case-note').title = '';
+  // Filters start over too: the next tenant sees its own lists unfiltered.
+  state.sevFilter = 'all';
+  state.statusFilter = 'all';
+  state.caseFilter = 'open';
 }
 
 // Panels and texts filled from a signed-in token's answers (the catalog and playbooks are

@@ -804,11 +804,13 @@ class Tenants:
                     # multi-tenant rule from now on.
                     self.config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=True)
                 self.config.check_tenant_paths(tenant)
+                self.config.check_tenant_files_unshared(tenant)
                 if tenant != DEFAULT_TENANT:
-                    # Owner-only first, then check again: nothing can be swapped in between.
+                    # Owner-only (a folder already shown to be its own), then check again:
+                    # nothing can be swapped in between.
                     self.config.secure_tenant_dir(tenant)
                     self.config.check_tenant_paths(tenant)
-                self.config.check_tenant_files_unshared(tenant)
+                    self.config.check_tenant_files_unshared(tenant)
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
             return plane

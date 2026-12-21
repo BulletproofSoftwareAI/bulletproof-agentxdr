@@ -251,6 +251,23 @@ def _query_params(app, method: str, path: str) -> set[str]:
                 stack.extend(d.dependencies)
     return names
 
+def _other_inputs(app, method: str, path: str) -> set[str]:
+    """Every body, header (but the bearer token) and cookie input the route reads, its
+    dependencies' included: a route with any needs a probe that sends them."""
+    names = set()
+    for r in app.routes:
+        if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            stack = [r.dependant] if getattr(r, "dependant", None) else []
+            while stack:
+                d = stack.pop()
+                names |= {f"body {p.alias or p.name}" for p in d.body_params}
+                names |= {f"header {p.alias or p.name}" for p in d.header_params
+                          if (p.alias or p.name).lower() != "authorization"}
+                names |= {f"cookie {p.alias or p.name}" for p in d.cookie_params}
+                stack.extend(d.dependencies)
+    return names
+
+
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
 OWN_DATA = {("GET", "/v1/feed"): "marker", ("GET", "/v1/alerts"): "marker", ("GET", "/v1/cases"): "marker",
             ("GET", "/v1/ledger/export"): "marker"}
@@ -404,7 +421,8 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
         for method, path in routes(app):
             builder = PROBES.get((method, path))
             if builder is None:
-                if method == "GET" and "{" not in path and _query_params(app, method, path) <= AUTO_QUERY_PARAMS:
+                if (method == "GET" and "{" not in path and _query_params(app, method, path) <= AUTO_QUERY_PARAMS
+                        and not _other_inputs(app, method, path)):
                     builder = lambda me_, o_: [Probe(query=GET_QUERY)]  # noqa: E731
                 else:
                     failures.append(f"no cross-tenant probe for {method} {path}: add one to PROBES")
@@ -1314,8 +1332,20 @@ def test_a_symlinked_default_ledger_is_refused_on_the_first_multi_tenant_start(t
     TestClient(build_app(cfg)).get("/v1/whoami", headers=H(tok))  # single-tenant: unchanged
     add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
     assert not (cfg.data_dir / "tenants").exists()
-    with pytest.raises(ValueError, match="symbolic link"):
-        build_app(cfg)
+    opened = []
+    real = server_mod.Plane.__init__
+
+    def spy(self, *x, **kw):
+        opened.append(kw.get("tenant", DEFAULT_TENANT))
+        real(self, *x, **kw)
+
+    server_mod.Plane.__init__ = spy
+    try:
+        with pytest.raises(ValueError, match="symbolic link"):
+            build_app(cfg)
+    finally:
+        server_mod.Plane.__init__ = real
+    assert opened == []  # refused before the default plane opened the linked ledger
     assert not (cfg.data_dir / "tenants" / "acme").exists()
 
 
@@ -1478,4 +1508,26 @@ def test_tenant_folders_are_secured_before_the_identity_checks(tmp_path, monkeyp
 
     monkeypatch.setattr(Config, "check_tenant_files_unshared", spy)
     TestClient(build_app(cfg))
-    assert seen and set(seen) == {0o700}
+    assert seen == [0o500, 0o700]  # checked as found, then again once owner-only
+
+
+
+# --- review round 9 -----------------------------------------------------------------------
+
+def test_negative_control_a_get_route_with_a_header_input_needs_a_probe(tmp_path):
+    """A scoped GET that selects records from an optional header is not auto-probed."""
+    from fastapi import Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    @app.get("/v1/picked")
+    def picked(s=reader, x_pick: str | None = Header(default=None)):
+        return {"picked": x_pick}
+
+    seeds = seed_all(client, tokens)
+    failures: list[str] = []
+    _sweep(client, seeds, app.state.tenants, app, failures)
+    assert "no cross-tenant probe for GET /v1/picked: add one to PROBES" in failures
+    assert _other_inputs(app, "GET", "/v1/alerts") == set()  # positive control: query-only

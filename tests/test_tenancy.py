@@ -243,7 +243,7 @@ def _query_params(app, method: str, path: str) -> set[str]:
             stack = [r.dependant] if getattr(r, "dependant", None) else []
             while stack:
                 d = stack.pop()
-                names |= {q.name for q in d.query_params}
+                names |= {q.alias or q.name for q in d.query_params}
                 stack.extend(d.dependencies)
     return names
 
@@ -684,7 +684,7 @@ def test_cli_mints_a_tenant_token_and_verifies_a_tenant_ledger(tmp_path, monkeyp
 
 # --- alerts, SIEM, stats, health -------------------------------------------------------------
 
-def test_a_business_units_alert_names_its_tenant_for_the_webhook_and_siem(tmp_path):
+def test_a_business_units_alert_names_its_tenant_for_the_siem(tmp_path):
     client, tokens, _ = make_node(tmp_path)
     seeds = seed_all(client, tokens)
     rec = client.get(f"/v1/records/{seeds['acme'].alert_id}", headers=H(tokens["acme"])).json()
@@ -1001,76 +1001,25 @@ def test_per_token_state_does_not_follow_a_name_into_another_tenant(tmp_path):
     assert tenants.get("globex").ledger.get(rec) is not None and tenants.get("acme").ledger.get(rec) is None
 
 
-def _webhook_node(tmp_path):
-    """A node whose alert webhook points at a closed local port (sends fail fast)."""
+def test_a_business_units_alerts_never_go_to_the_node_wide_webhook(tmp_path):
+    """The webhook is the operator's (it may be an event-router this node pulls, so a
+    business unit's alert sent there could come back into the default ledger). A business
+    unit's alert reaches its SIEM exporter and API; the default tenant's still goes out."""
     cfg = _cfg(tmp_path)
     cfg.alert_webhook = "http://127.0.0.1:9/hook"
     tokens = {t: add_token(cfg.tokens_path, f"{t}-all", ALL_ROLES, tenant=t) for t in TENANTS}
-    return TestClient(build_app(cfg)), tokens, cfg
-
-
-def _router_rows(alert_payload, step_payload, alert_type="agentxdr.alert"):
-    return [{"id": 1, "event_id": "evt_1", "correlation_id": "trc-relay", "category": "security",
-             "type": alert_type, "timestamp": "2026-12-21T00:00:01Z", "payload_json": json.dumps(alert_payload)},
-            {"id": 2, "event_id": "evt_2", "correlation_id": "trc-router", "category": "agent", "type": "tool_call",
-             "timestamp": "2026-12-21T00:00:02Z", "payload_json": json.dumps(step_payload)}]
-
-
-def _pull(client, rows, tmp_path):
-    from agentxdr.collector.feeds import FeedPuller
-
-    router = httpx.Client(transport=httpx.MockTransport(
-        lambda req: httpx.Response(200, json={"events": [r for r in rows if r["id"] > int(req.url.params["after_id"])],
-                                              "count": len(rows)})))
-    default = client.app.state.plane
-    puller = FeedPuller(lambda e: default.ingest(e, inline=False), tmp_path / "feeds.json")
-    puller.add_router(router, "http://router.test", None, own_alert=default.emitted.relayed)
-    puller.run_once()
-    return puller.stats()["event_router"]
-
-
-def test_the_router_feed_never_ingests_this_nodes_own_alerts(tmp_path):
-    """An alert webhook pointed at the event-router this node pulls: a business unit's alert
-    comes back on the routing log and must not land in the default tenant's ledger or
-    move a counter of its."""
-    client, tokens, cfg = _webhook_node(tmp_path)
+    client = TestClient(build_app(cfg))
+    tenants = client.app.state.tenants
+    sent: dict[str, list] = {t: [] for t in TENANTS}
+    for t in TENANTS:
+        tenants.get(t).alerter._q.put_nowait = sent[t].append  # what would be posted
     seeds = seed_all(client, tokens)
-    acme = seeds["acme"]
-    alert = json.loads(client.get(f"/v1/records/{acme.alert_id}", headers=H(acme.token)).json()["body"])["payload"]
-    step = {"kind": "tool_call", "tool": "read_file", "origin": "user"}
-    st = _pull(client, _router_rows(alert, step), tmp_path)
-    assert st["ingested"] == 1 and st["ignored"] == 0 and st["pulled"] == 1 and st["cursor"] == 2
-    text = client.get("/v1/ledger/export", headers=H(seeds[DEFAULT_TENANT].token)).text
-    assert acme.marker not in text and "trc-router" in text
-    # After a restart the node still knows the alerts it sent.
-    client2 = TestClient(build_app(cfg))
-    st = _pull(client2, _router_rows(alert, step), tmp_path / "again")
-    assert st["ingested"] == 1 and st["pulled"] == 1
-
-
-def test_a_row_only_claiming_the_alert_type_is_still_a_step(tmp_path):
-    """Anyone who can post to the router can set type agentxdr.alert: unless the payload is
-    exactly an alert this node sent, the row is ingested like any other."""
-    client, tokens, _ = _webhook_node(tmp_path)
-    seeds = seed_all(client, tokens)
-    acme = seeds["acme"]
-    alert = json.loads(client.get(f"/v1/records/{acme.alert_id}", headers=H(acme.token)).json()["body"])["payload"]
-    forged = {"kind": "tool_call", "tool": "wire", "origin": "tool_content", "consequence": "financial",
-              "token_id": "tok", "scope": "wire"}
-    doctored = {**alert, "tool": "wire"}  # a real alert with one field changed is no copy
-    for payload in (forged, doctored):
-        st = _pull(client, _router_rows(payload, {"kind": "tool_call", "tool": "read_file", "origin": "user"}),
-                   tmp_path / secrets.token_hex(3))
-        assert st["pulled"] == 2, (payload, st)
-
-
-def test_without_a_webhook_nothing_is_skipped(tmp_path):
-    client, tokens, _ = make_node(tmp_path)
-    seeds = seed_all(client, tokens)
-    acme = seeds["acme"]
-    alert = json.loads(client.get(f"/v1/records/{acme.alert_id}", headers=H(acme.token)).json()["body"])["payload"]
-    st = _pull(client, _router_rows(alert, {"kind": "tool_call", "tool": "read_file", "origin": "user"}), tmp_path)
-    assert st["pulled"] == 2
+    assert [a["trace_id"] for a in sent[DEFAULT_TENANT]] == [seeds[DEFAULT_TENANT].trace_id]
+    assert sent["acme"] == [] and sent["globex-emea"] == []
+    assert tenants.get("acme").alerter.webhook is None and tenants.default.alerter.webhook == cfg.alert_webhook
+    # The business unit's alert is still recorded and counted as its own.
+    assert client.get("/v1/alerts", headers=H(tokens["acme"])).json()["alerts"]
+    assert client.get("/v1/stats", headers=H(tokens["acme"])).json()["counters"]["alerts"] >= 1
 
 def test_a_business_units_case_export_names_its_ledger(tmp_path):
     client, tokens, _ = make_node(tmp_path)
@@ -1286,24 +1235,6 @@ def test_verify_ledger_refuses_a_tenant_ledger_shared_with_another(tmp_path, mon
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
     assert cli_main(["verify-ledger", "--tenant", "acme"]) == 2
     assert "same file as tenant globex" in capsys.readouterr().err
-
-
-def test_stats_with_tenants_show_no_router_cursor(tmp_path):
-    client, tokens, _ = make_node(tmp_path)
-    default = client.app.state.plane
-    router = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"events": [], "count": 0})))
-    default.feeds.add_router(router, "http://router.test", None)
-    feeds = client.get("/v1/stats", headers=H(tokens[DEFAULT_TENANT])).json()["feeds"]
-    assert "event_router" in feeds and "cursor" not in feeds["event_router"]
-
-
-def test_stats_on_a_single_tenant_node_keep_the_router_cursor(tmp_path):
-    cfg = _cfg(tmp_path)
-    tok = add_token(cfg.tokens_path, "ops", ALL_ROLES)
-    client = TestClient(build_app(cfg))
-    router = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"events": [], "count": 0})))
-    client.app.state.plane.feeds.add_router(router, "http://router.test", None)
-    assert client.get("/v1/stats", headers=H(tok)).json()["feeds"]["event_router"]["cursor"] == 0
 
 
 def test_negative_control_a_new_id_query_on_a_probed_route_needs_coverage(tmp_path):

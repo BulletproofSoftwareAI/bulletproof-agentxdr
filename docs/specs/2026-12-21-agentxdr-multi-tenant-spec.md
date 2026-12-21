@@ -34,8 +34,8 @@ or ledger through any API.
   tenant's plane is the only one the node itself uses directly (node key, feeds).
   Shutdown closes every plane's SIEM exporter and Memgraph driver.
 - **Shared by all tenants**: the node signing key (every ledger verifies with the one
-  key published at `/.well-known/agentxdr-node.json`), the SIEM, webhook and judge
-  settings, the detection catalog and playbooks, the mode.
+  key published at `/.well-known/agentxdr-node.json`), the SIEM and judge settings, the
+  detection catalog and playbooks, the mode.
 - **Default tenant only**: the broker and event-router feeds, containment at the
   broker, the memory rollback, and verdicts from the broker feed. A business unit
   ingests over HTTP; since containment and rollback act only on steps from those
@@ -44,14 +44,10 @@ or ledger through any API.
   still answer and record `hold`, but nothing resolves those holds (verdicts come only
   from the broker feed), so a node with business units should run in shadow mode, or
   treat their holds as alerts.
-- **Router loop guard**: the node remembers (by digest, bounded, rebuilt from the
-  ledgers at start) every alert it sent to its webhook, every tenant's. The event-router
-  feed skips a row of type `agentxdr.alert` only when its payload is an exact copy of
-  one of those, and moves no counter for it; any other row, whatever its type, is mapped
-  as a step as before. So a webhook pointed at that event-router cannot carry a
-  business unit's alert, or a count of them, into the default tenant's ledger or stats.
-  With tenants, `/v1/stats` leaves out the feed cursors (the router cursor passes those
-  rows too).
+- **The alert webhook is the default tenant's**: it is the operator's channel and may
+  be an event-router this node pulls, so a business unit's alert sent there could come
+  back into the default tenant's ledger. A business unit's alerts are not sent to it;
+  they reach its own SIEM exporter (tagged with its tenant) and its API.
 
 ## Storage
 
@@ -87,8 +83,8 @@ traverses another's nodes.
   tenant's ledger.
 - `GET /v1/stats` for a business unit adds `tenant`, shows its own SIEM counters and
   leaves out the default tenant's feeds.
-- A business unit's alert payload carries `tenant`; the webhook payload, the OTLP log
-  (`agentxdr.tenant` attribute) and the syslog structured data (`tenant=`) carry it too.
+- A business unit's alert payload carries `tenant`; the OTLP log (`agentxdr.tenant`
+  attribute) and the syslog structured data (`tenant=`) carry it too.
 - `GET /health` stays public and node-wide. With tenants it carries no counts (no
   record, class or rollback numbers, which would describe the default tenant), shows
   each dependency (judge, webhook, SIEM) as its worst tenant's, and adds one
@@ -134,11 +130,10 @@ links on and holding a contained class, a memory rollback and a verdict, and che
 that no business unit can release that class or undo that rollback. Other tests cover
 per-tenant correlation over HTTP ingest (a flagged agent in one tenant is no cascade
 parent in another), each plane's Memgraph prefix, per-tenant SIEM counters, the
-router-feed loop guard (an exact copy of a sent alert is skipped, also after a restart;
-a forged or doctored row typed as an alert is still a step; without a webhook nothing is
-skipped), duplicate token hashes, symlinked and hard-linked tenant state (the default
+webhook staying the default tenant's (a business unit's alert is never queued for it),
+duplicate token hashes, symlinked and hard-linked tenant state (the default
 tenant's and a retired tenant's included, and in `verify-ledger`), 0700 on existing
-folders, feed cursors left out of stats with tenants, and counts-free health. Browser
+folders, and counts-free health. Browser
 tests sign one tenant out and another in on the same page and find nothing of the first,
 in the page or hidden in it (no panel keeps even a count); check that a case export
 answering after sign-out is not saved (with a positive control that the same export

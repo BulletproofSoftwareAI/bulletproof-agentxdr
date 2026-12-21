@@ -340,12 +340,12 @@ tokens:
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
   HTTP and is alert-and-case only. The mode is node-wide, and on an enforce-mode node a
   business unit's holds are recorded but nothing resolves them, so run a node with
-  business units in shadow mode. The event-router feed skips an `agentxdr.alert` row only
-  when it is an exact copy of an alert this node sent, without counting it, so a webhook
-  pointed at that event-router does not loop a business unit's alerts into the default
-  ledger or stats; with tenants, `/v1/stats` leaves out the feed cursors.
-- A business unit's alerts carry `tenant` (in the record, the webhook payload, the
-  OTLP attribute `agentxdr.tenant` and the syslog `tenant=` parameter), and its
+  business units in shadow mode.
+- `AGENTXDR_ALERT_WEBHOOK` is the default tenant's: a business unit's alerts are not
+  posted there (the webhook may be an event-router this node pulls, which would carry
+  them into the default ledger). They reach the SIEM export and the tenant's API.
+- A business unit's alerts carry `tenant` (in the record, the OTLP attribute
+  `agentxdr.tenant` and the syslog `tenant=` parameter), and its
   `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows
   `tenant: <id>`. Its `/v1/stats` shows its own SIEM counters and leaves out the feeds.
 - `GET /health` stays node-wide. With tenants it shows no counts, reports each

@@ -67,7 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
-from .alerts import Alerter, EmittedAlerts
+from .alerts import Alerter
 from .siem import SiemExporter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
@@ -252,7 +252,7 @@ class Plane:
 
     def __init__(self, config: Config, broker_client: httpx.Client | None = None,
                  memory_client: httpx.Client | None = None, *, tenant: str = DEFAULT_TENANT,
-                 key: SigningKey | None = None, emitted: EmittedAlerts | None = None):
+                 key: SigningKey | None = None):
         """One tenant's plane (C3.3). The default tenant's is the single-tenant node, with
         the node-wide links (feeds, containment, memory rollback); another tenant's keeps
         its own ledger, privacy key, graph, detection state, alerts and cases under
@@ -281,10 +281,12 @@ class Plane:
         self.graph = self._graph(config, tenant)
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
-        self.alerter = Alerter(config.alert_threshold, config.alert_webhook, config.alert_webhook_token)
-        # Node-wide (every tenant's alerts): the event-router feed skips exact copies of them.
-        self.emitted = emitted if emitted is not None else EmittedAlerts()
-        self.alerter.emitted = self.emitted
+        # The alert webhook is the operator's channel, the default tenant's: it may be an
+        # event-router this node pulls, so a business unit's alert sent there could come back
+        # into the default ledger. A business unit's alerts go to its SIEM exporter (tagged
+        # with its tenant) and its API instead.
+        self.alerter = Alerter(config.alert_threshold, config.alert_webhook if node_links else None,
+                               config.alert_webhook_token if node_links else None)
         # C3.2: alerts to an OTLP collector and/or syslog; off unless configured,
         # and a bad setting stops the node rather than silently exporting nothing.
         # One exporter per tenant, so no tenant's alerts fill another's queue or counters.
@@ -326,9 +328,6 @@ class Plane:
         self._cases: dict[str, dict[str, Any]] = {}
         for r in self.ledger.find(CASE_KIND):
             apply_case_record(self._cases, r["record_id"], r["ts"], json.loads(r["body"])["payload"])
-        if config.alert_webhook:  # alerts sent before a restart may still come back
-            for r in self.ledger.find("alert"):
-                self.emitted.add(json.loads(r["body"])["payload"])
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
                                 verdict=self.record_verdict)
@@ -336,8 +335,7 @@ class Plane:
         if node_links and config.broker_url:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if node_links and config.router_url:
-            self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token,
-                                  own_alert=self.emitted.relayed)
+            self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:
@@ -786,8 +784,7 @@ class Tenants:
                  memory_client: httpx.Client | None = None):
         self.config = config
         config.check_tenant_files_unshared(DEFAULT_TENANT)  # before any plane opens a file
-        self.emitted = EmittedAlerts()  # every tenant's sent alerts, for the router feed
-        self.default = Plane(config, broker_client=broker_client, memory_client=memory_client, emitted=self.emitted)
+        self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._lock = threading.Lock()
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
@@ -801,7 +798,7 @@ class Tenants:
                 # (checked before anything is opened).
                 self.config.check_tenant_paths(tenant)
                 self.config.check_tenant_files_unshared(tenant)
-                plane = Plane(self.config, tenant=tenant, key=self.default.key, emitted=self.emitted)
+                plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
             return plane
 
@@ -1317,15 +1314,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                 "counters": {**plane.engine.counters, **plane.alerter.counters, **plane.siem.stats()},
                 "siem": {"otlp": bool(plane.siem.otlp_url),
                          "syslog": plane.siem.syslog.transport if plane.siem.syslog else None},
-                "feeds": feed_stats(plane)}
-
-    def feed_stats(plane: Plane) -> dict[str, Any]:
-        # With tenants, the router cursor also passes this node's own relayed alerts (a
-        # business unit's among them), so it is left out; the counters count only steps.
-        feeds = plane.feeds.stats()
-        if len(tenants.planes()) > 1:
-            feeds = {name: {k: v for k, v in f.items() if k != "cursor"} for name, f in feeds.items()}
-        return feeds
+                "feeds": plane.feeds.stats()}
 
     @app.get("/v1/catalog")
     def catalog(s: Scope = reader) -> dict[str, Any]:

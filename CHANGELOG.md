@@ -23,11 +23,11 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   /health` shows no counts, takes each dependency's worst tenant, and adds a
   `tenant_ledgers` line. Tenant state that is a symbolic link, lies off the state root
   or is the same file as another tenant's is refused; so is one token hash under two
-  tenants' entries. Tenant folders are made 0700. The event-router feed no longer
-  ingests or counts an exact copy of an alert this node sent (a row merely typed
-  `agentxdr.alert` is still a step); with tenants, `/v1/stats` leaves out feed cursors.
-  On sign-out the console clears everything the last token was shown and drops any
-  answer to a request made before it (an export, a release, a triage).
+  tenants' entries. Tenant folders are made 0700. The alert webhook stays the default
+  tenant's: a business unit's alerts go to the SIEM export and its API, not the
+  webhook. On sign-out, or a new sign-in, the console clears everything the last token
+  was shown and drops any answer to a request made before it (an export, a release, a
+  triage).
 - **`tests/test_tenancy.py`** checks every route the app serves is public or a `/v1`
   route that takes the tenant scope and answers 401 without a token, then sweeps every
   route as each of three tenants: no answer shows another tenant's markers, record ids

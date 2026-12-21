@@ -328,6 +328,8 @@ class Config:
                     same = os.path.samestat(st, os.stat(d / name))
                 except FileNotFoundError:
                     continue
+                except OSError as err:  # unreadable: cannot show it is not shared
+                    raise ValueError(f"cannot check tenant {other}'s {name}: {type(err).__name__}") from None
                 if same:
                     raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s")
 

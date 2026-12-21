@@ -9,11 +9,9 @@ ingest; a full queue or a failed POST is counted, not retried forever.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import queue
 import threading
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -32,7 +30,6 @@ class Alerter:
         self.webhook = webhook
         self.counters: dict[str, int] = defaultdict(int)
         self.delivery_ok: Optional[bool] = None  # outcome of the last webhook post (None: none yet)
-        self.emitted: Optional[EmittedAlerts] = None  # the node's record of what it sent (C3.3)
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._client = client or httpx.Client(timeout=5.0)
         self._q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=max_queue)
@@ -59,8 +56,6 @@ class Alerter:
         self.counters["alerts"] += 1
         if not self.webhook:
             return
-        if self.emitted is not None:  # sent out: it may come back on the event-router feed
-            self.emitted.add(alert)
         try:
             self._q.put_nowait(alert)
         except queue.Full:
@@ -94,46 +89,3 @@ class Alerter:
 
         threading.Thread(target=_join, daemon=True).start()
         done.wait(timeout_s)
-
-
-class EmittedAlerts:
-    """Digests of the alerts this node emitted, every tenant's (C3.3), so the event-router
-    feed can tell this node's own alert relayed back (its webhook pointed at that router)
-    from a step. Only an exact copy of an emitted alert matches: a row that merely claims
-    the type ``agentxdr.alert`` is a step like any other. Bounded; thread-safe."""
-
-    def __init__(self, maxlen: int = 100_000):
-        self._order: deque[str] = deque()
-        self._set: set[str] = set()
-        self._max = maxlen
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def digest(alert: Any) -> str:
-        return hashlib.sha256(json.dumps(alert, sort_keys=True, separators=(",", ":"),
-                                         ensure_ascii=False).encode()).hexdigest()
-
-    def add(self, alert: dict[str, Any]) -> None:
-        d = self.digest(alert)
-        with self._lock:
-            if d in self._set:
-                return
-            self._set.add(d)
-            self._order.append(d)
-            while len(self._order) > self._max:
-                self._set.discard(self._order.popleft())
-
-    def relayed(self, row: dict[str, Any]) -> bool:
-        """True when a routing-log row's payload is exactly an alert this node emitted."""
-        raw = row.get("payload_json")
-        if not isinstance(raw, str):
-            return False
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            return False
-        if not isinstance(payload, dict):
-            return False
-        d = self.digest(payload)
-        with self._lock:
-            return d in self._set

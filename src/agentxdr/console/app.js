@@ -155,8 +155,12 @@ function idleSignOut(tok) {
 }
 
 async function signIn(tok) {
+  // A new token starts from nothing: whatever an earlier token loaded or still has in
+  // flight is dropped (it may be another tenant's).
+  state.gen += 1;
+  resetSession();
   // Only the newest sign-in may finish: an older one answering late must not label or load
-  // the session of a token entered after it (it may be another tenant's).
+  // the session of a token entered after it.
   const attempt = ++state.signinSeq;
   SESSION.hold(tok);
   try {
@@ -1081,7 +1085,7 @@ async function exportCase() {
     if (err instanceof AuthError) { signOut(err.message); return; }
     $('case-msg').textContent = 'Not exported: ' + err.message;
   } finally {
-    $('case-export').disabled = false;
+    if (sess === state.session) $('case-export').disabled = false;
   }
 }
 
@@ -1128,15 +1132,16 @@ function resetSession() {
   for (const id of SESSION_PANELS) $(id).replaceChildren();
   for (const id of SESSION_TEXTS) $(id).textContent = '';
   for (const id of ['triage-form', 'case-form', 'case-note-form', 'release-form']) $(id).reset();
+  $('case-export').disabled = false;  // an export still in flight belongs to the last session
 }
 
 // Panels and texts filled from a signed-in token's answers (the catalog and playbooks are
 // the node's, the same for every tenant). Each render function rebuilds its panel whole.
-const SESSION_PANELS = ['meta', 'tiles', 'sev-filter', 'status-filter', 'bulk-bar', 'alert-rows', 'case-filter',
+const SESSION_PANELS = ['meta', 'foot', 'catalog-rows', 'playbook-rows', 'tiles', 'sev-filter', 'status-filter', 'bulk-bar', 'alert-rows', 'case-filter',
                         'case-list', 'session-list', 'session-head', 'timeline', 'holds-head', 'hold-rows', 'contained',
                         'rollbacks',
                         'response-rows', 'health-head', 'health-rows'];
-const SESSION_TEXTS = ['catalog-head', 'playbooks-head', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'triage-target',
+const SESSION_TEXTS = ['catalog-head', 'playbooks-head', 'triage-title', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'triage-target',
                        'triage-err', 'case-target', 'case-err', 'case-note-err', 'release-what', 'release-target',
                        'release-err'];
 

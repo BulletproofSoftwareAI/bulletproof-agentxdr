@@ -129,7 +129,7 @@ def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
     page.wait_for_selector("#signin:not([hidden])")
     # Signed out: nothing of acme's is left in the page, not even in the hidden app, and no
     # panel keeps a count (a number carries no acme string).
-    filled = page.evaluate("""() => ['meta', 'tiles', 'alert-rows', 'case-list', 'session-list', 'session-head',
+    filled = page.evaluate("""() => ['meta', 'foot', 'tiles', 'bulk-bar', 'triage-title', 'alert-rows', 'case-list', 'session-list', 'session-head',
         'timeline', 'holds-head', 'hold-rows', 'contained', 'rollbacks', 'response-rows', 'health-head',
         'health-rows', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'case-facts',
         'case-notes', 'case-timeline']

@@ -217,7 +217,7 @@ class MemoryLink:
     client: Optional[MemoryRollback] = None
     enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
-    last_refusal: Optional[str] = None  # MEMORY_REFUSAL or MEMORY_NO_GRANT when the bridge last refused
+    last_refusal: Optional[str] = None  # the fixed refusal message when the bridge last refused (MemoryBridgeError.refusal)
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
     # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state}
     # (state: INTENDED, SENT or ANSWERED).
@@ -600,7 +600,7 @@ class PlaybookRunner:
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
         try:
-            held = clean_ids(m.client.get(rid).get("ids"))
+            held = clean_ids(m.client.get(rid).get("retired"))  # the bridge's get names them `retired`
         except Exception:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
             held = []
         m.pending.pop(req_id, None)
@@ -799,6 +799,7 @@ class PlaybookRunner:
             except Exception as exc:  # noqa: BLE001 - recorded, then raised to the caller
                 error = exc
                 outcome = {"outcome": "failed", "error": type(exc).__name__}
+                m.last_refusal = None  # this failure is not a refusal; an older one no longer applies
             else:
                 incomplete = clean_ids(doc.get("incomplete"))
                 outcome = {"outcome": "undone", "restored": clean_ids(doc.get("restored")),

@@ -194,7 +194,7 @@ class FakeBridge:
         meta = self.rollbacks[b["rollback_id"]]
         return self._json(200, {"success": True, "rollback_id": b["rollback_id"], "retired_at": meta["retired_at"],
                                 "retired_by": meta["retired_by"], "retired_reason": meta["retired_reason"],
-                                "ids": held, "copies": {"claude_memories": len(held)}})
+                                "retired": held, "count": len(held), "copies": {"claude_memories": len(held)}})
 
     def op_list(self, b):
         rows = [{"rollback_id": rid, "retired_at": m["retired_at"], "retired_by": m["retired_by"],
@@ -669,7 +669,7 @@ def test_the_client_speaks_the_bridge_shape_and_never_shows_the_key():
     fake = FakeBridge()
     c = MemoryRollback("http://memory/", CREDENTIAL, client=fake.client())
     out = c.retire(IDS[:2], actor="a", reason="r", request_id="req-1")
-    assert out["rollback_id"] and c.get(out["rollback_id"])["ids"] == IDS[:2]
+    assert out["rollback_id"] and c.get(out["rollback_id"])["retired"] == IDS[:2]
     assert c.list(10)["rollbacks"][0]["rollback_id"] == out["rollback_id"]
     assert c.undo(out["rollback_id"], actor="a")["restored"] == IDS[:2]
     with pytest.raises(MemoryBridgeError) as err:
@@ -935,6 +935,11 @@ def test_undo_errors_answer_502_with_fixed_text(tmp_path, monkeypatch):
     h = health(c)["memory_rollback"]
     assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + MEMORY_NO_GRANT
     assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"][0]["rollback_id"] == rid
+    # A later failure that is not a refusal clears the refusal from health.
+    fake.no_grant, fake.down = set(), True
+    assert _undo(c, rid, t["operator"]).status_code == 502
+    h = health(c)["memory_rollback"]
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed"
 
 
 def test_undo_without_a_memory_link_is_409(tmp_path, monkeypatch):

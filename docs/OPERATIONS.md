@@ -935,12 +935,17 @@ its operator key (`GOVERNANCE_API_KEY`, every grant), which works as
 its own principal and key, holding only what the rollback uses:
 
 ```json
-{ "version": 1, "name": "memory",
-  "principals": { "agentxdr": { "description": "AgentXDR's rollback playbook",
-                                "grants": ["read", "rollback"], "key_env": "BPM_AGENTXDR_BRIDGE_KEY" } } }
+{ "version": 1, "name": "memory", "stdio_principal": "local",
+  "principals": {
+    "local": { "description": "The stdio session, as it was with no policy file", "grants": ["admin"] },
+    "agentxdr": { "description": "AgentXDR's rollback playbook",
+                  "grants": ["read", "rollback"], "key_env": "BPM_AGENTXDR_BRIDGE_KEY" } } }
 ```
 
-(Merge the principal into the bridge's existing policy file if it has one.) Generate
+If the bridge already has a policy file, add only the `agentxdr` principal to it. If
+it has none, the file you add replaces the built-in defaults: a stdio principal the
+file does not define is refused everything, so keep the `local` entry (or whatever
+grants your stdio sessions should have, for example `agent`). Generate
 one secret of 32 characters or more, not shared with another principal, and set it
 in both places: as `BPM_AGENTXDR_BRIDGE_KEY` in the memory server's environment and
 as `AGENTXDR_MEMORY_KEY` on AgentXDR. Do not limit the principal to `projects`:

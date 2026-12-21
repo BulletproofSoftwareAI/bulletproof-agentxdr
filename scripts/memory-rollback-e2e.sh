@@ -8,14 +8,15 @@
 #   embed    a deterministic embedding stub (scripts/e2e/embed_stub.py)
 #   memory   the bulletproof-memory MCP server with its governance bridge,
 #            published on a random loopback port, with an access policy of four
-#            bridge principals (keys generated here, never printed or put on a
-#            command line):
+#            bridge principals (keys generated here, never printed, exported to
+#            other programs' environments or put on a command line):
 #              agentxdr          read + rollback (what AgentXDR's key needs)
 #              agentxdr-nogrant  read only (negative control)
 #              agentxdr-scoped   read + rollback, limited to projects (negative control)
 #              writer            agent (read + write): plants and recalls
-# then runs tests/test_memory_rollback_e2e.py against it. On exit it removes exactly
-# the containers this run started (by id), whatever the outcome.
+# then runs tests/test_memory_rollback_e2e.py against it. On exit, interrupt or
+# termination it removes exactly the containers this run created (by the ids
+# `docker create` returned), whatever the outcome.
 #
 # Needs docker and a memory server image with the rollback API (memory AMG P2 item
 # 15) and per-principal access (item 16), given as MEMORY_IMAGE, e.g. one built from
@@ -24,47 +25,79 @@
 #   MEMORY_IMAGE=bpm-mcp-server:e2e bash scripts/memory-rollback-e2e.sh
 # Optional: E2E_PREFIX (container name prefix, default axdr-mem-e2e), QDRANT_IMAGE,
 # STUB_IMAGE (any image with python3), PYTHON (runs pytest; default python3).
-# Extra arguments go to pytest.
+# Extra arguments go to pytest. On macOS the policy folder is made under TMPDIR,
+# which Docker Desktop shares by default.
 set -euo pipefail
+set +x  # never trace: the key lines below must not reach stderr
 cd "$(dirname "$0")/.."
 
 : "${MEMORY_IMAGE:?set MEMORY_IMAGE to a bulletproof-memory mcp-server image with rollback and access control}"
 PREFIX="${E2E_PREFIX:-axdr-mem-e2e}"
-case "$PREFIX" in *[!a-z0-9-]*|"") echo "E2E_PREFIX must be lower-case letters, digits and '-'" >&2; exit 2;; esac
-QDRANT_IMAGE="${QDRANT_IMAGE:-qdrant/qdrant:v1.20.3}"
-STUB_IMAGE="${STUB_IMAGE:-python:3.12-slim}"
+case "$PREFIX" in
+  -*|*[!a-z0-9-]*|"") echo "E2E_PREFIX must be lower-case letters, digits and '-', not starting with '-'" >&2; exit 2;;
+esac
+QDRANT_IMAGE="${QDRANT_IMAGE:-qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649}"
+STUB_IMAGE="${STUB_IMAGE:-python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14}"
 PYTHON="${PYTHON:-python3}"
 RUN="$("$PYTHON" -c 'import secrets; print(secrets.token_hex(4))')"
 LABEL="io.bulletproof.agentxdr.e2e-run=$RUN"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/axdr-mem-e2e.XXXXXX")"
 STARTED=()
+# The bridge is on loopback: never send its keys through a configured HTTP proxy.
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="$NO_PROXY"
 
-# Removes only the containers this run started, by the ids `docker run` returned.
+# Removes only the containers this run created, by the ids `docker create` returned.
 remove_ours() {
   if [ "${#STARTED[@]}" -gt 0 ]; then
     docker rm -f "${STARTED[@]}" >/dev/null 2>&1 || true
   fi
 }
 trap 'remove_ours; rm -rf "$WORK"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# start VAR ROLE [docker run args...]: start a detached container and keep its id.
+# start VAR ROLE [docker create args...]: create a container, keep its id, then start it,
+# so a container that is created but fails to start is still removed.
 start() {
   local var="$1" role="$2" id
   shift 2
-  id="$(docker run -d --name "$PREFIX-$role-$RUN" --label "$LABEL" "$@")"
+  id="$(docker create --name="$PREFIX-$role-$RUN" --label "$LABEL" "$@")"
   STARTED+=("$id")
   printf -v "$var" '%s' "$id"
+  docker start "$id" >/dev/null
+}
+
+# fail MESSAGE: a fixed diagnostic (container states only; no logs, which could hold a key).
+fail() {
+  echo "$1" >&2
+  local id
+  for id in "${STARTED[@]}"; do
+    docker inspect -f '{{.Name}} {{.State.Status}} exit={{.State.ExitCode}}' "$id" >&2 2>/dev/null || true
+  done
+  exit 1
 }
 
 rand() { "$PYTHON" -c 'import secrets; print(secrets.token_hex(24))'; }
 umask 077
+KEY_OPERATOR="$(rand)"
+KEY_AGENTXDR="$(rand)"
+KEY_NOGRANT="$(rand)"
+KEY_SCOPED="$(rand)"
+KEY_WRITER="$(rand)"
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then  # mask the generated keys in any CI log line
+  for v in "$KEY_OPERATOR" "$KEY_AGENTXDR" "$KEY_NOGRANT" "$KEY_SCOPED" "$KEY_WRITER"; do
+    echo "::add-mask::$v"
+  done
+fi
 {
-  echo "GOVERNANCE_API_KEY=$(rand)"
-  echo "BPM_E2E_AGENTXDR_KEY=$(rand)"
-  echo "BPM_E2E_NOGRANT_KEY=$(rand)"
-  echo "BPM_E2E_SCOPED_KEY=$(rand)"
-  echo "BPM_E2E_WRITER_KEY=$(rand)"
+  echo "GOVERNANCE_API_KEY=$KEY_OPERATOR"
+  echo "BPM_E2E_AGENTXDR_KEY=$KEY_AGENTXDR"
+  echo "BPM_E2E_NOGRANT_KEY=$KEY_NOGRANT"
+  echo "BPM_E2E_SCOPED_KEY=$KEY_SCOPED"
+  echo "BPM_E2E_WRITER_KEY=$KEY_WRITER"
 } > "$WORK/keys.env"
+unset KEY_OPERATOR
 mkdir "$WORK/policy"
 cat > "$WORK/policy/access-policy.json" <<'JSON'
 {
@@ -89,27 +122,6 @@ JSON
 chmod 755 "$WORK" "$WORK/policy"
 chmod 644 "$WORK/policy/access-policy.json"
 
-set -a
-# shellcheck disable=SC1091
-. "$WORK/keys.env"
-set +a
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then  # mask the generated keys in any CI log line
-  for v in "$GOVERNANCE_API_KEY" "$BPM_E2E_AGENTXDR_KEY" "$BPM_E2E_NOGRANT_KEY" "$BPM_E2E_SCOPED_KEY" \
-           "$BPM_E2E_WRITER_KEY"; do
-    echo "::add-mask::$v"
-  done
-fi
-
-# fail MESSAGE: a fixed diagnostic (container states only; no logs, which could hold a key).
-fail() {
-  echo "$1" >&2
-  local id
-  for id in "${STARTED[@]}"; do
-    docker inspect -f '{{.Name}} {{.State.Status}} exit={{.State.ExitCode}}' "$id" >&2 2>/dev/null || true
-  done
-  exit 1
-}
-
 start QDRANT qdrant -p 127.0.0.1::5681 "$QDRANT_IMAGE"
 NS="container:$QDRANT"
 start EMBED embed --network "$NS" \
@@ -117,7 +129,7 @@ start EMBED embed --network "$NS" \
 
 up=0
 for _ in $(seq 1 60); do
-  if docker run --rm --label "$LABEL" --network "$NS" "$STUB_IMAGE" python3 -c \
+  if docker exec "$EMBED" python3 -c \
     "import urllib.request as u; u.urlopen('http://127.0.0.1:6333/readyz', timeout=1); u.urlopen('http://127.0.0.1:11434/api/tags', timeout=1)" \
     >/dev/null 2>&1; then up=1; break; fi
   sleep 1
@@ -131,13 +143,16 @@ start MEMORY memory --network "$NS" --env-file "$WORK/keys.env" \
   -e QDRANT_URL="http://127.0.0.1:6333" -e OLLAMA_URL="http://127.0.0.1:11434" \
   -e GOVERNANCE_HTTP_PORT=5681 -e GOVERNANCE_BIND_ADDR=0.0.0.0 -e RERANK_ENABLED=false \
   -e BPM_ACCESS_POLICY=/policy/access-policy.json -v "$WORK/policy:/policy:ro" "$MEMORY_IMAGE"
+rm -f "$WORK/keys.env"  # read once, at create
 PORT="$(docker port "$QDRANT" 5681/tcp | head -1 | sed 's/.*://')"
+
+# Only now are the four keys the tests use exported, to the readiness probe and pytest.
 export AGENTXDR_MEMORY_E2E_URL="http://127.0.0.1:$PORT"
-export AGENTXDR_MEMORY_E2E_KEY="$BPM_E2E_AGENTXDR_KEY"
-export AGENTXDR_MEMORY_E2E_NOGRANT_KEY="$BPM_E2E_NOGRANT_KEY"
-export AGENTXDR_MEMORY_E2E_SCOPED_KEY="$BPM_E2E_SCOPED_KEY"
-export AGENTXDR_MEMORY_E2E_WRITER_KEY="$BPM_E2E_WRITER_KEY"
-unset GOVERNANCE_API_KEY BPM_E2E_AGENTXDR_KEY BPM_E2E_NOGRANT_KEY BPM_E2E_SCOPED_KEY BPM_E2E_WRITER_KEY
+export AGENTXDR_MEMORY_E2E_KEY="$KEY_AGENTXDR"
+export AGENTXDR_MEMORY_E2E_NOGRANT_KEY="$KEY_NOGRANT"
+export AGENTXDR_MEMORY_E2E_SCOPED_KEY="$KEY_SCOPED"
+export AGENTXDR_MEMORY_E2E_WRITER_KEY="$KEY_WRITER"
+unset KEY_AGENTXDR KEY_NOGRANT KEY_SCOPED KEY_WRITER
 
 # The bridge is up when AgentXDR's principal can list rollbacks. The key is read from
 # the environment, never put on a command line.
@@ -147,9 +162,10 @@ req = urllib.request.Request(os.environ["AGENTXDR_MEMORY_E2E_URL"] + "/memory/ro
                              data=json.dumps({"operation": "list"}).encode(),
                              headers={"Content-Type": "application/json",
                                       "x-api-key": os.environ["AGENTXDR_MEMORY_E2E_KEY"]})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback: no proxy
 for _ in range(90):
     try:
-        with urllib.request.urlopen(req, timeout=2) as r:
+        with opener.open(req, timeout=2) as r:
             if r.status == 200:
                 raise SystemExit(0)
     except SystemExit:

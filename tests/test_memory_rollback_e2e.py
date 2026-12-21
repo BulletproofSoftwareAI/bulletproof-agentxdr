@@ -70,7 +70,9 @@ def _key(who: str) -> str:
 
 
 def bridge(path: str, body: dict, who: str) -> httpx.Response:
-    return httpx.post(f"{URL}{path}", json=body, headers={"x-api-key": _key(who)}, timeout=30.0)
+    # trust_env=False: the bridge is on loopback, so a configured proxy never sees a key.
+    with httpx.Client(timeout=30.0, trust_env=False) as client:
+        return client.post(f"{URL}{path}", json=body, headers={"x-api-key": _key(who)})
 
 
 def tool(name: str, args: dict) -> dict:
@@ -160,7 +162,16 @@ def router():
 # -- the AgentXDR node ---------------------------------------------------------------
 
 
-def node(tmp_path, monkeypatch, router, *, who: str, mode: str = "enforce", rollback: bool = True):
+@pytest.fixture
+def nodes():
+    """Closes every node and memory client a test made."""
+    made: list = []
+    yield made
+    for thing in made:
+        thing.close()
+
+
+def node(nodes, tmp_path, monkeypatch, router, *, who: str, mode: str = "enforce", rollback: bool = True):
     """A node whose memory link uses ``who``'s key, and the list of operations it sent the bridge."""
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url=None, broker_token=None,
@@ -172,8 +183,10 @@ def node(tmp_path, monkeypatch, router, *, who: str, mode: str = "enforce", roll
     def count(request: httpx.Request) -> None:
         sent.append(json.loads(request.content or b"{}").get("operation", "?"))
 
-    client = httpx.Client(timeout=5.0, event_hooks={"request": [count]})
-    return TestClient(build_app(cfg, memory_client=client)), toks, sent
+    client = httpx.Client(timeout=5.0, trust_env=False, event_hooks={"request": [count]})
+    c = TestClient(build_app(cfg, memory_client=client))
+    nodes.extend([c, client])
+    return c, toks, sent
 
 
 def H(tok):
@@ -195,12 +208,29 @@ def health(c):
     return {x["name"]: x for x in c.get("/health").json()["checks"]}["memory_rollback"]
 
 
+def exported_steps(c, t) -> list[dict]:
+    """Every response step in the node's ledger export (JSON lines of signed records)."""
+    export = c.get("/v1/ledger/export", headers=H(t["auditor"]))
+    assert export.status_code == 200
+    steps = []
+    for line in export.text.splitlines():
+        if line.strip():
+            payload = json.loads(json.loads(line)["body"]).get("payload") or {}
+            steps.extend(s for s in payload.get("steps") or [] if isinstance(s, dict))
+    return steps
+
+
+def no_key_in(*texts: str) -> bool:
+    """None of the four bridge keys appears in any of these texts."""
+    return not any(_key(who) in text for who in _ENV for text in texts)
+
+
 # -- the done check ------------------------------------------------------------------
 
 
-def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_it(tmp_path, monkeypatch,
+def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_it(nodes, tmp_path, monkeypatch,
                                                                                   router, planted):
-    c, t, sent = node(tmp_path, monkeypatch, router, who="agentxdr")
+    c, t, sent = node(nodes, tmp_path, monkeypatch, router, who="agentxdr")
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "rolled_back", step
@@ -227,10 +257,14 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
     assert planted["poisoned"] in after and planted["control"] in after, "undo restores the memory to recall"
     assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
     assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["intact"] is True
-    export = c.get("/v1/ledger/export", headers=H(t["auditor"]))
-    assert export.status_code == 200 and rid in export.text, "the export holds the rollback and its undo"
-    leaked = _key("agentxdr") in export.text
-    assert not leaked, "the bridge key never reaches the ledger"
+    steps = exported_steps(c, t)
+    assert any(s.get("action") == "rollback" and s.get("outcome") == "rolled_back" and s.get("rollback_id") == rid
+               for s in steps), "the export holds the rollback"
+    assert any(s.get("action") == "undo" and s.get("outcome") == "undone"
+               and (s.get("target") or {}).get("rollback_id") == rid for s in steps), "and its undo"
+    clean = no_key_in(c.get("/v1/ledger/export", headers=H(t["auditor"])).text, c.get("/health").text,
+                      c.get("/v1/responses?limit=1000", headers=H(t["auditor"])).text, undo.text)
+    assert clean, "no bridge key reaches the ledger, health, responses or the undo answer"
 
 
 # -- negative controls ---------------------------------------------------------------
@@ -240,10 +274,10 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
     ("nogrant", MEMORY_NO_GRANT),  # read only
     ("writer", MEMORY_NO_GRANT),  # an agent principal: read and write, no rollback
     ("scoped", MEMORY_ACCESS_DENIED),  # read and rollback, but limited to projects
-])
-def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(tmp_path, monkeypatch, router,
+], ids=["read-only", "agent", "project-limited"])
+def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(nodes, tmp_path, monkeypatch, router,
                                                                          planted, who, refusal):
-    c, t, sent = node(tmp_path, monkeypatch, router, who=who)
+    c, t, sent = node(nodes, tmp_path, monkeypatch, router, who=who)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "failed" and step["error"] == "AccessDenied", step
@@ -252,7 +286,8 @@ def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(tmp_pa
     assert planted["poisoned"] in recalled(planted["project"]), "nothing was retired"
     h = health(c)
     assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + refusal
-    assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
+    listing = c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()
+    assert listing["held"] == [] and listing["owed"] == [], "nothing held, nothing owed for a retry"
     # The bridge itself refuses that key's retire, and allows AgentXDR's principal the same one.
     body = {"operation": "retire", "predicate": {"ids": [planted["poisoned"]]}, "actor": "e2e", "reason": "control",
             "dry_run": True}
@@ -264,9 +299,9 @@ def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(tmp_pa
     ("shadow", True, ["shadow"]),
     ("enforce", False, ["memory_rollback_off"]),
 ])
-def test_shadow_or_rollback_off_sends_nothing_and_the_memory_stays_recalled(tmp_path, monkeypatch, router,
+def test_shadow_or_rollback_off_sends_nothing_and_the_memory_stays_recalled(nodes, tmp_path, monkeypatch, router,
                                                                            planted, mode, rollback, why):
-    c, t, sent = node(tmp_path, monkeypatch, router, who="agentxdr", mode=mode, rollback=rollback)
+    c, t, sent = node(nodes, tmp_path, monkeypatch, router, who="agentxdr", mode=mode, rollback=rollback)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "not_acted" and step["why"] == why, step

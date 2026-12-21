@@ -11,8 +11,9 @@ time window (see :mod:`agentxdr.respond.playbooks`).
 Errors come back as :class:`MemoryBridgeError` with the HTTP status and the bridge's
 error *name* only (``TooMany``, ``RequestConflict``, ``Partial``...), taken from a
 fixed list; the bridge's message is never kept, so nothing it says reaches a record,
-health or an HTTP answer. A 401 (unknown key) and a 403 ``AccessDenied`` (the key's
-principal has no ``rollback`` grant) each get their own fixed message. The key can
+health or an HTTP answer. A 401 (unknown key) gets MEMORY_REFUSAL; a 403 ``AccessDenied``
+gets MEMORY_NO_GRANT when the bridge's reason is the missing ``rollback`` grant and
+MEMORY_ACCESS_DENIED for any other denial (the reason is classified, never kept). The key can
 retire any memory: it is held in the request headers only, and never logged,
 recorded or shown in ``repr``.
 """

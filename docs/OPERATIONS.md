@@ -1119,8 +1119,9 @@ does none of it:
   have held; each such inline step gets a signed `hold` record (`GET /v1/holds`), counted
   as `would_hold` in `GET /v1/stats` (`feed_would_hold` for steps pulled from a feed).
 - A freeze or memory rollback that enforce mode would have sent records `outcome:
-  not_acted` with `why` including `shadow` (`GET /v1/responses`), and nothing is sent to
-  the broker or the memory bridge.
+  not_acted` with `why` including `shadow` (`GET /v1/responses`), and no freeze or
+  rollback request is sent (the feeds are still read, and an operator can still release
+  or undo an earlier action).
 
 Before switching, read that record: go through `GET /v1/holds` by reason and the
 `not_acted` steps in `GET /v1/responses`, and check each against what the agent was

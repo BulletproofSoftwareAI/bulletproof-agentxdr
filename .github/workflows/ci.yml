@@ -23,7 +23,9 @@ jobs:
   # package, an interface up besides lo, a route off the host, a default port), and
   # fails the run unless each module that needs one was skipped with a reason and
   # another test passed. The last two steps are negative controls: the same check must
-  # stop a run that has a sibling setting, and one outside the namespace.
+  # stop a run that has a sibling setting, and one outside the namespace. The other
+  # rules (a package, a port, a sibling test that runs, a partial run) are proved by
+  # tests/test_zero_siblings.py, which is part of the suite this job runs.
   zero-siblings:
     runs-on: ubuntu-latest
     permissions:
@@ -36,8 +38,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e . pytest
+      # The summary line is printed only when the conftest's checks ran and passed.
       - name: the suite with zero siblings
-        run: bash scripts/zero-siblings.sh -q -rs
+        run: |
+          set -o pipefail
+          bash scripts/zero-siblings.sh -q -rs | tee "$RUNNER_TEMP/zs.log"
+          grep -qx "zero-siblings: no sibling setting, package, interface, route or port; whole suite" "$RUNNER_TEMP/zs.log"
       - name: "negative control: a sibling setting stops the run"
         env:
           AGENTXDR_BROKER_URL: http://127.0.0.1:8440
@@ -53,7 +59,7 @@ jobs:
           set +e
           python -m pytest -q > "$RUNNER_TEMP/nc.log" 2>&1; rc=$?
           cat "$RUNNER_TEMP/nc.log"
-          [ "$rc" -eq 4 ] && grep -q "zero-siblings: .*a route out exists" "$RUNNER_TEMP/nc.log"
+          [ "$rc" -eq 4 ] && grep -q "^Exit: zero-siblings: .*network interface .* is up.*a route out exists" "$RUNNER_TEMP/nc.log"
   # C2.6 done check: Playwright drives /console/cases at 1440 and 400 px against a node
   # run as a plain process, and the downloaded case export verifies against its ledger.
   # The test job above has no Playwright and skips this module; here a missing browser

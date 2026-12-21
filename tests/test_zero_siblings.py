@@ -10,11 +10,14 @@ is proved by the CI job ``zero-siblings`` (its negative-control step runs the su
 outside the namespace and must fail) and by the unit tests at the end.
 """
 
+import ast
+import errno
 import os
 import re
 import socket
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -39,7 +42,7 @@ PLAIN = {"tests/test_plain.py": "def test_alone():\n    pass\n"}
 PASSING_MEMGRAPH = "def test_graph():\n    pass\n"
 
 
-def run(tmp_path, files, env=None, switch=True, extra="", args=()):
+def run(tmp_path, files, env=None, switch=True, extra="", args=(), cwd=""):
     (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "conftest.py").write_text(CONFTEST + DETERMINISTIC + extra, encoding="utf-8")
@@ -47,12 +50,12 @@ def run(tmp_path, files, env=None, switch=True, extra="", args=()):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text, encoding="utf-8")
     e = {k: v for k, v in os.environ.items()
-         if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k != "PYTEST_ADDOPTS"}
+         if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
     e["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     if switch:
         e[zs.SWITCH] = "1"
     e.update(env or {})
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args], cwd=tmp_path,
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args], cwd=tmp_path / cwd,
                        env=e, capture_output=True, text=True, timeout=120)
     return r.returncode, r.stdout + r.stderr
 
@@ -106,7 +109,10 @@ NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "ALERT_THRESHOLD"
 
 
 def test_every_setting_the_node_reads_is_sorted_into_sibling_or_node_local():
-    read = set(re.findall(r'_env\("([A-Z0-9_]+)"', (ROOT / "src" / "agentxdr" / "config.py").read_text(encoding="utf-8")))
+    tree = ast.parse((ROOT / "src" / "agentxdr" / "config.py").read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_env"]
+    assert all(c.args and isinstance(c.args[0], ast.Constant) for c in calls), "an _env call this test cannot read"
+    read = {c.args[0].value for c in calls}
     assert read == NODE_LOCAL | set(zs.SIBLING_SETTINGS), "sort the new setting into SIBLING_SETTINGS or NODE_LOCAL"
     assert not NODE_LOCAL & set(zs.SIBLING_SETTINGS)
 
@@ -115,7 +121,11 @@ def test_every_setting_the_node_reads_is_sorted_into_sibling_or_node_local():
                                        (("-m", "slow"), "-m given"), (("--ignore", "tests/test_memgraph.py"), "--ignore given"),
                                        (("--deselect", "tests/test_plain.py::test_alone"), "--deselect given"),
                                        (("-o", "testpaths=tests/test_plain.py"), "-o given"),
-                                       (("-c", "pyproject.toml"), "-c given"), (("--rootdir", "tests"), "--rootdir given")])
+                                       (("-c", "pyproject.toml"), "-c given"), (("--rootdir", "tests"), "--rootdir given"),
+                                       (("--collect-only",), "--collect-only given"),
+                                       (("--setup-only",), "--setup-only given"),
+                                       (("--confcutdir", "."), "--confcutdir given"),
+                                       (("--ignore-glob", "*memgraph*"), "--ignore-glob given")])
 def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, args=args)
     assert rc == pytest.ExitCode.USAGE_ERROR, out
@@ -123,11 +133,12 @@ def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
 
 
 def test_a_test_deselected_by_a_plugin_fails_the_run(tmp_path):
-    hook = ("\n\ndef pytest_collection_modifyitems(config, items):\n"
-            "    gone = [i for i in items if i.name == 'test_alone']\n"
-            "    items[:] = [i for i in items if i not in gone]\n"
-            "    config.hook.pytest_deselected(items=gone)\n")
-    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n"}, extra=hook)
+    plugin = ("def pytest_collection_modifyitems(config, items):\n"
+              "    gone = [i for i in items if i.name == 'test_alone']\n"
+              "    items[:] = [i for i in items if i not in gone]\n"
+              "    config.hook.pytest_deselected(items=gone)\n")
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n",
+                             "zs_plugin.py": plugin}, args=("-p", "zs_plugin"))
     assert rc == pytest.ExitCode.TESTS_FAILED, out
     assert "zero-siblings: 1 tests were deselected: run the whole suite" in out
 
@@ -154,6 +165,8 @@ def test_a_sibling_port_that_answers_stops_the_run(tmp_path, family, host):
     try:
         listener = _listener(family, host)
     except OSError as e:
+        if family == socket.AF_INET or e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+            raise
         pytest.skip(f"no {host} here: {e}")
     with listener:
         port = listener.getsockname()[1]
@@ -214,8 +227,60 @@ def test_a_run_where_no_test_passes_fails(tmp_path):
     assert "zero-siblings: no test passed" in out
 
 
+def test_a_test_dropped_silently_after_collection_fails_the_run(tmp_path):
+    plugin = ("def pytest_collection_modifyitems(config, items):\n"
+              "    items[:] = [i for i in items if i.name != 'test_more']\n")
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n",
+                             "zs_plugin.py": plugin}, args=("-p", "zs_plugin"))
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: 1 tests were dropped after collection: run the whole suite" in out
+
+
+def test_a_sibling_test_that_skips_from_its_body_fails_the_run(tmp_path):
+    body = "import pytest\n\n\ndef test_graph():\n    x = 1  # the body ran\n    pytest.skip('no Memgraph')\n"
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph" in out
+
+
+def test_a_sibling_test_whose_setup_fails_is_named(tmp_path):
+    body = ("import pytest\n\n\n@pytest.fixture\ndef g():\n    raise ConnectionError('no Memgraph')\n\n\n"
+            "def test_graph(g):\n    pass\n\n\n@pytest.mark.skip(reason='no Memgraph here')\ndef test_other():\n    pass\n")
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph" in out
+
+
+@pytest.mark.parametrize("raise_", ["raise unittest.SkipTest()", "raise unittest.SkipTest('')"])
+def test_a_bare_unittest_skip_has_no_reason(tmp_path, raise_):
+    files = {**SKIPPING, "tests/test_contain_e2e.py": f"import unittest\n{raise_}\n"}
+    rc, out = run(tmp_path, {**files, **PLAIN})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_contain_e2e.py was skipped with no reason" in out
+
+
+def test_a_unittest_skip_with_a_reason_counts(tmp_path):
+    files = {**SKIPPING, "tests/test_contain_e2e.py": "import unittest\nraise unittest.SkipTest('no broker here')\n"}
+    rc, out = run(tmp_path, {**files, **PLAIN})
+    assert rc == 0, out
+    assert "zero-siblings: tests/test_contain_e2e.py skipped (needs authz-broker): no broker here" in out
+
+
+def test_an_xpass_is_not_a_passing_test(tmp_path):
+    xpass = "import pytest\n\n\n@pytest.mark.xfail(reason='flaky')\ndef test_alone():\n    pass\n"
+    rc, out = run(tmp_path, {**SKIPPING, "tests/test_plain.py": xpass})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: no test passed" in out
+
+
+def test_a_run_from_a_subfolder_stops(tmp_path):
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, cwd="tests")
+    assert rc == pytest.ExitCode.USAGE_ERROR, out
+    assert "zero-siblings: run from " in out and "run the whole suite from" in out
+
+
 def test_the_network_check_needs_linux(monkeypatch):
-    monkeypatch.setattr(zs.sys, "platform", "darwin")
+    monkeypatch.setattr(zs, "sys", types.SimpleNamespace(platform="darwin"))
     assert zs._network_problems() == [
         "the network check needs Linux, not darwin: run it through scripts/zero-siblings.sh"]
 
@@ -230,7 +295,7 @@ def _interfaces(monkeypatch, flags):
         name = arg[:16].rstrip(b"\0")
         return arg[:16] + struct.pack("H", 0x1 if name == b"lo" else flags) + arg[18:]
 
-    monkeypatch.setattr(zs.sys, "platform", "linux")
+    monkeypatch.setattr(zs, "sys", types.SimpleNamespace(platform="linux"))
     monkeypatch.setattr(zs.socket, "if_nameindex", lambda: [(1, "lo"), (2, "zs0")])
     monkeypatch.setattr(fcntl, "ioctl", ioctl)
     return [p for p in zs._network_problems() if "interface" in p]
@@ -249,20 +314,42 @@ def test_the_network_check_fails_when_it_cannot_read_the_interfaces(monkeypatch)
     def broken():
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(zs.sys, "platform", "linux")
+    monkeypatch.setattr(zs, "sys", types.SimpleNamespace(platform="linux"))
     monkeypatch.setattr(zs.socket, "if_nameindex", broken)
     assert "could not read the network interfaces: [Errno 1] Operation not permitted" in zs._network_problems()
 
 
-# What marks a test module as needing a sibling: it reads a sibling test gate, or
-# imports (or importorskips) a sibling's package.
-GATE = re.compile("|".join([*map(re.escape, zs.SIBLING_TEST_GATES),
-                            *(rf"^\s*(from|import)\s+{p}\b" for p in zs.SIBLING_PACKAGES),
-                            *(rf"importorskip\(\s*[\"']{p}\b" for p in zs.SIBLING_PACKAGES)]), re.M)
+def needs_a_sibling(source: str) -> bool:
+    """A module needs a sibling if it names a sibling test gate (as a whole string, not in
+    a docstring or comment), or imports or importorskips a sibling's package."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Constant) and node.value in zs.SIBLING_TEST_GATES:
+            return True
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] in zs.SIBLING_PACKAGES for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in zs.SIBLING_PACKAGES:
+            return True
+        if (isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", None)) == "importorskip"
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and str(node.args[0].value).split(".")[0] in zs.SIBLING_PACKAGES):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("source,needs", [
+    ("import os, neo4j\n", True),
+    ("from aab.server import create_app\n", True),
+    ("import pytest\nneo4j = pytest.importorskip('neo4j')\n", True),
+    ("import os\nURI = os.environ.get('AGENTXDR_TEST_MEMGRAPH_URI')\n", True),
+    ('"""Set AGENTXDR_TEST_MEMGRAPH_URI to run this."""\n# needs AGENTXDR_E2E_REQUIRED\n', False),
+    ("import types\nfake = types.ModuleType('neo4j')\n", False),
+])
+def test_what_counts_as_needing_a_sibling(source, needs):
+    assert needs_a_sibling(source) is needs
 
 
 def test_the_sibling_module_list_matches_the_suite():
     files = {*HERE.rglob("test_*.py"), *HERE.rglob("*_test.py")}
     gated = {p.relative_to(ROOT).as_posix() for p in files
-             if p.name != Path(__file__).name and GATE.search(p.read_text(encoding="utf-8"))}
+             if p.name != Path(__file__).name and needs_a_sibling(p.read_text(encoding="utf-8"))}
     assert gated == set(zs.SIBLING_MODULES), "update SIBLING_MODULES in tests/conftest.py"

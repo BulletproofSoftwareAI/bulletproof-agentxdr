@@ -5,8 +5,9 @@ runs the suite through ``scripts/zero-siblings.sh``, inside a network namespace 
 has only loopback. With it on, this file:
 
 1. stops the run before any test is collected when it is not the whole suite (paths,
-   ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--lf``, ``--ff``, ``--sw``, ``-o``,
-   ``-c`` or ``--rootdir`` given), or when a
+   ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--lf``, ``--ff``, ``--sw``,
+   ``--collect-only``, ``--setup-only``, ``-o``, ``-c``, ``--rootdir`` or
+   ``--confcutdir`` given), or when a
    sibling could be reached: a setting the node reads for a broker, event-router, memory
    bridge, Memgraph, judge, webhook, SIEM or feed is present (under either prefix,
    ``AGENTXDR_`` or the pre-0.4.0 ``AGENTDR_``, even empty), or a sibling test gate is;
@@ -14,8 +15,11 @@ has only loopback. With it on, this file:
    up, or the kernel has a route off the host; or something answers on a sibling's
    default loopback port (IPv4 or IPv6);
 2. fails the run at the end unless every module that needs a sibling
-   (:data:`SIBLING_MODULES`) was skipped with a reason and ran no test (an xfail counts
-   as run), no test was deselected, and at least one other test passed.
+   (:data:`SIBLING_MODULES`) was skipped with a reason, at collection or setup, and ran
+   no test (a test that reaches its call, or an xfail, counts as run); no test was
+   deselected or dropped after collection; and at least one other test passed.
+
+Not safe under pytest-xdist: each worker would keep its own tally.
 
 So the job proves AgentXDR's suite passes alone, and a test that needs a sibling is
 skipped by name rather than passing without one. ``tests/test_zero_siblings.py``
@@ -25,6 +29,7 @@ checks this file and keeps its lists in step with the code and the tests.
 import errno
 import importlib.util
 import os
+import re
 import socket
 import sys
 
@@ -64,7 +69,8 @@ SIBLING_PACKAGES = {
     "neo4j": "the Memgraph driver (the memgraph extra)",
 }
 
-# Each sibling's default port, which must not answer on loopback.
+# Each sibling's default port (its install default; the memory bridge's as
+# scripts/memory-rollback-e2e.sh runs it), which must not answer on loopback.
 SIBLING_PORTS = {
     8440: "authz-broker",
     8085: "event-router",
@@ -97,10 +103,15 @@ def _selection_problems(config) -> list[str]:
     problems = []
     if config.args_source == pytest.Config.ArgsSource.ARGS:
         problems.append(f"paths given ({' '.join(config.args)}): run the whole suite")
+    elif config.invocation_params.dir != config.rootpath:
+        problems.append(f"run from {config.invocation_params.dir}: run the whole suite from {config.rootpath}")
     for opt, flag in (("keyword", "-k"), ("markexpr", "-m"), ("deselect", "--deselect"),
                       ("ignore", "--ignore"), ("ignore_glob", "--ignore-glob"), ("lf", "--lf"),
                       ("failedfirst", "--ff"), ("stepwise", "--sw"), ("stepwise_skip", "--sw-skip"),
-                      ("override_ini", "-o"), ("inifilename", "-c"), ("rootdir", "--rootdir")):
+                      ("stepwise_reset", "--sw-reset"), ("collectonly", "--collect-only"),
+                      ("setuponly", "--setup-only"), ("setupplan", "--setup-plan"),
+                      ("override_ini", "-o"), ("inifilename", "-c"), ("rootdir", "--rootdir"),
+                      ("confcutdir", "--confcutdir")):
         if getattr(config.option, opt, None):
             problems.append(f"{flag} given: run the whole suite")
     return problems
@@ -165,11 +176,16 @@ def _module(nodeid: str) -> str:
     return nodeid.split("::", 1)[0]
 
 
+# pytest's "Skipped: why", and unittest's "unittest.case.SkipTest: why"; either bare.
+_SKIP_TEXT = re.compile(r"(?:Skipped|(?:[\w.]+\.)?SkipTest)(?::\s*(?P<why>.*))?", re.S)
+
+
 def _reason(report) -> str:
     longrepr = report.longrepr
     text = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr or "")
     text = text.strip()
-    return text[len("Skipped:"):].strip() if text.startswith("Skipped:") else ("" if text == "Skipped" else text)
+    m = _SKIP_TEXT.fullmatch(text)
+    return (m.group("why") or "").strip() if m else text
 
 
 class _Tally:
@@ -178,6 +194,7 @@ class _Tally:
         self.ran: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
         self.others_passed = 0
         self.deselected = 0
+        self.dropped = 0
         self.problems: list[str] = []
 
     def finish(self):
@@ -190,6 +207,9 @@ class _Tally:
                 self.problems.append(f"{module} was skipped with no reason")
         if self.deselected:
             self.problems.append(f"{self.deselected} tests were deselected: run the whole suite")
+        if self.dropped > self.deselected:
+            self.problems.append(f"{self.dropped - self.deselected} tests were dropped after collection: "
+                                 "run the whole suite")
         if not self.others_passed:
             self.problems.append("no test passed")
 
@@ -207,6 +227,17 @@ def pytest_configure(config):
     if problems:
         pytest.exit("zero-siblings: " + "; ".join(problems), returncode=pytest.ExitCode.USAGE_ERROR)
     _CURRENT["tally"] = _Tally()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_collection_modifyitems(session, config, items):
+    # Outermost: sees every item collected, and what is left after every other plugin.
+    before = len(items)
+    result = yield
+    tally = _CURRENT.get("tally")
+    if tally is not None:
+        tally.dropped += max(0, before - len(items))
+    return result
 
 
 def pytest_deselected(items):
@@ -227,18 +258,19 @@ def pytest_runtest_logreport(report):
     if tally is None:
         return
     module = _module(report.nodeid)
+    xfail = hasattr(report, "wasxfail")
     if module not in SIBLING_MODULES:
-        if report.when == "call" and report.passed:
+        if report.when == "call" and report.passed and not xfail:
             tally.others_passed += 1
         return
-    if hasattr(report, "wasxfail"):
-        # An xfail is not a skip: it ran the test (or its setup), or was set not to run.
+    if report.when == "setup" and report.skipped and not xfail:
+        tally.skipped[module].append(_reason(report))
+    elif report.when == "call" or xfail or report.failed:
+        # The test reached its body (a skip from inside it comes too late), is an xfail,
+        # which runs it or was set not to, or its setup or teardown failed (it tried to
+        # reach the sibling): none of these is a skip for a missing sibling.
         if report.nodeid not in tally.ran[module]:
             tally.ran[module].append(report.nodeid)
-    elif report.skipped:
-        tally.skipped[module].append(_reason(report))
-    elif report.when == "call":
-        tally.ran[module].append(report.nodeid)
 
 
 @pytest.hookimpl(tryfirst=True)

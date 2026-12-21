@@ -22,6 +22,8 @@ if [ "$(id -u)" -eq 0 ]; then
   exec unshare --net -- sh -ec 'ip link set lo up; exec "$@"' sh "$python" -m pytest "$@"
 fi
 
+command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; exit 2; }
+
 # sudo resets the environment, and may not preserve it on request. The suite must run
 # with this one (a sibling setting left in it is what the conftest has to catch), so
 # it goes through a pipe: root makes the namespace and brings loopback up, setpriv

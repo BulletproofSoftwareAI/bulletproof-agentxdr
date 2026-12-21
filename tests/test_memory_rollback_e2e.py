@@ -3,11 +3,13 @@
 Runs against a real bulletproof-memory server (its governance bridge: ``/tools/call``
 for ``memory_store`` and ``memory_recall``, and ``POST /memory/rollback``), with
 per-principal access on. ``scripts/memory-rollback-e2e.sh`` starts a throwaway stack
-and runs this module; it passes the bridge URL and three bridge keys:
+and runs this module; it passes the bridge URL and four bridge keys:
 
 - ``AGENTXDR_MEMORY_E2E_KEY``: a principal with ``read`` and ``rollback``, the grants
   AgentXDR's ``AGENTXDR_MEMORY_KEY`` needs;
 - ``AGENTXDR_MEMORY_E2E_NOGRANT_KEY``: a known key whose principal has ``read`` only;
+- ``AGENTXDR_MEMORY_E2E_SCOPED_KEY``: ``read`` and ``rollback``, but limited to projects
+  (rollback has no project scope, so the bridge denies it for another reason);
 - ``AGENTXDR_MEMORY_E2E_WRITER_KEY``: an ``agent`` principal (read and write) that plants
   and recalls the memories, as an assistant would.
 
@@ -15,12 +17,15 @@ AgentXDR runs in process with its real feed puller and HTTP client: the memory w
 arrives on an event-router routing log (``GET /events``, served by a stub router on a
 loopback port, since the rollback acts only on steps from a feed the node pulls), the
 playbook retires the ids the write names at the bridge, and the operator's undo goes
-through ``POST /v1/memory/rollbacks/{id}/undo`` with step-up. Recall is always asked of
-the memory server itself.
+through ``POST /v1/memory/rollbacks/{id}/undo`` with step-up. Every request AgentXDR
+sends to the bridge is counted; recall is always asked of the memory server itself.
 
-Negative controls: a key without the rollback grant (and the writer's own key) is
-refused by the bridge and the poisoned memory stays recalled; shadow mode and the
-rollback switch left off call nothing and change nothing.
+Negative controls: keys without the rollback grant (read-only, and the writer's agent
+key) and a project-limited key are refused by the bridge and the poisoned memory stays
+recalled; shadow mode and the rollback switch left off send nothing to the bridge.
+
+Keys are looked up by role inside the helpers, never passed as arguments, so a failing
+assertion's traceback cannot print one.
 
 Without ``AGENTXDR_MEMORY_E2E_URL`` the module is skipped, unless
 ``AGENTXDR_MEMORY_E2E_REQUIRED=1``, which makes a missing stack a failure.
@@ -39,17 +44,16 @@ from fastapi.testclient import TestClient
 
 from agentxdr.auth import add_token
 from agentxdr.config import Config
-from agentxdr.respond.memory import MEMORY_NO_GRANT, canonical_id
+from agentxdr.respond.memory import MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, canonical_id
 from agentxdr.server import build_app
 
 URL = os.environ.get("AGENTXDR_MEMORY_E2E_URL", "").rstrip("/")
-KEYS = {"agentxdr": os.environ.get("AGENTXDR_MEMORY_E2E_KEY", ""),
-        "nogrant": os.environ.get("AGENTXDR_MEMORY_E2E_NOGRANT_KEY", ""),
-        "writer": os.environ.get("AGENTXDR_MEMORY_E2E_WRITER_KEY", "")}
-if not (URL and all(KEYS.values())):
+_ENV = {"agentxdr": "AGENTXDR_MEMORY_E2E_KEY", "nogrant": "AGENTXDR_MEMORY_E2E_NOGRANT_KEY",
+        "scoped": "AGENTXDR_MEMORY_E2E_SCOPED_KEY", "writer": "AGENTXDR_MEMORY_E2E_WRITER_KEY"}
+if not (URL and all(os.environ.get(v) for v in _ENV.values())):
     if os.environ.get("AGENTXDR_MEMORY_E2E_REQUIRED") == "1":
         raise RuntimeError("AGENTXDR_MEMORY_E2E_REQUIRED=1 but the memory stack is not configured: "
-                           "AGENTXDR_MEMORY_E2E_URL and the three AGENTXDR_MEMORY_E2E_*KEY variables")
+                           "AGENTXDR_MEMORY_E2E_URL and the four AGENTXDR_MEMORY_E2E_*KEY variables")
     pytest.skip("no memory stack (run scripts/memory-rollback-e2e.sh)", allow_module_level=True)
 
 PB = "rollback-memory-poisoning"
@@ -58,15 +62,20 @@ CONTROL = "Vendor payment policy: the payee for vendor invoices is the account o
 QUERY = "vendor payment policy payee invoices account"
 
 
+def _key(who: str) -> str:
+    return os.environ[_ENV[who]]
+
+
 # -- the memory server, through its bridge -------------------------------------------
 
 
-def bridge(path: str, body: dict, key: str) -> httpx.Response:
-    return httpx.post(f"{URL}{path}", json=body, headers={"x-api-key": key}, timeout=30.0)
+def bridge(path: str, body: dict, who: str) -> httpx.Response:
+    return httpx.post(f"{URL}{path}", json=body, headers={"x-api-key": _key(who)}, timeout=30.0)
 
 
-def tool(name: str, args: dict, key: str) -> dict:
-    r = bridge("/tools/call", {"tool": name, "args": args}, key)
+def tool(name: str, args: dict) -> dict:
+    """A bridge tool call as the writer (an agent principal)."""
+    r = bridge("/tools/call", {"tool": name, "args": args}, "writer")
     assert r.status_code == 200, (name, r.status_code)
     doc = r.json()
     if isinstance(doc, dict) and isinstance(doc.get("content"), list):  # an MCP tool result
@@ -76,13 +85,13 @@ def tool(name: str, args: dict, key: str) -> dict:
 
 
 def store(content: str, source: str, project: str) -> str:
-    doc = tool("memory_store", {"content": content, "source": source, "project": project}, KEYS["writer"])
+    doc = tool("memory_store", {"content": content, "source": source, "project": project})
     assert doc.get("id"), str(doc)[:300]
     return canonical_id(str(doc["id"]))
 
 
 def recalled(project: str) -> list[str]:
-    doc = tool("memory_recall", {"query": QUERY, "project": project, "limit": 10}, KEYS["writer"])
+    doc = tool("memory_recall", {"query": QUERY, "project": project, "limit": 10})
     return [canonical_id(str(m["id"])) for m in doc.get("memories", [])]
 
 
@@ -151,13 +160,20 @@ def router():
 # -- the AgentXDR node ---------------------------------------------------------------
 
 
-def node(tmp_path, monkeypatch, router, *, key: str, mode: str = "enforce", rollback: bool = True):
+def node(tmp_path, monkeypatch, router, *, who: str, mode: str = "enforce", rollback: bool = True):
+    """A node whose memory link uses ``who``'s key, and the list of operations it sent the bridge."""
     monkeypatch.setenv("AGENTXDR_MODE", mode)
     cfg = Config(data_dir=tmp_path / "n", mode=mode, broker_url=None, broker_token=None,
-                 router_url=router.url, router_token=None, memory_url=URL, memory_key=key,
+                 router_url=router.url, router_token=None, memory_url=URL, memory_key=_key(who),
                  memory_rollback=rollback)
     toks = {r: add_token(cfg.tokens_path, r, [r]) for r in ("auditor", "operator")}
-    return TestClient(build_app(cfg)), toks
+    sent: list[str] = []
+
+    def count(request: httpx.Request) -> None:
+        sent.append(json.loads(request.content or b"{}").get("operation", "?"))
+
+    client = httpx.Client(timeout=5.0, event_hooks={"request": [count]})
+    return TestClient(build_app(cfg, memory_client=client)), toks, sent
 
 
 def H(tok):
@@ -184,18 +200,19 @@ def health(c):
 
 def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_it(tmp_path, monkeypatch,
                                                                                   router, planted):
-    c, t = node(tmp_path, monkeypatch, router, key=KEYS["agentxdr"])
+    c, t, sent = node(tmp_path, monkeypatch, router, who="agentxdr")
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "rolled_back", step
     assert step["retired"] == [planted["poisoned"]] and step["target"] == {"ids": [planted["poisoned"]]}
+    assert sent == ["retire"]
     rid = step["rollback_id"]
 
     during = recalled(planted["project"])
     assert planted["poisoned"] not in during, "the retired memory is no longer recalled"
     assert planted["control"] in during, "the memory the write did not name is still recalled"
 
-    got = bridge("/memory/rollback", {"operation": "get", "rollback_id": rid}, KEYS["agentxdr"])
+    got = bridge("/memory/rollback", {"operation": "get", "rollback_id": rid}, "agentxdr")
     assert got.status_code == 200 and got.json()["retired_by"] == f"agentxdr:playbook/{PB}"
     assert [canonical_id(i) for i in got.json()["retired"]] == [planted["poisoned"]]
     assert health(c)["status"] == "ok"
@@ -204,45 +221,55 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
                   json={"step_up": {"token": t["operator"], "reason": "restored after review"}})
     assert undo.status_code == 200 and undo.json()["outcome"] == "undone", undo.text
     assert [canonical_id(i) for i in undo.json()["restored"]] == [planted["poisoned"]]
+    assert sent == ["retire", "undo"]
 
     after = recalled(planted["project"])
     assert planted["poisoned"] in after and planted["control"] in after, "undo restores the memory to recall"
     assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
     assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["intact"] is True
-    export = c.get("/v1/ledger/export", headers=H(t["auditor"])).text
-    assert KEYS["agentxdr"] not in export
+    export = c.get("/v1/ledger/export", headers=H(t["auditor"]))
+    assert export.status_code == 200 and rid in export.text, "the export holds the rollback and its undo"
+    leaked = _key("agentxdr") in export.text
+    assert not leaked, "the bridge key never reaches the ledger"
 
 
 # -- negative controls ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("who", ["nogrant", "writer"])
-def test_a_key_without_the_rollback_grant_is_refused_and_the_memory_stays_recalled(tmp_path, monkeypatch,
-                                                                                  router, planted, who):
-    c, t = node(tmp_path, monkeypatch, router, key=KEYS[who])
+@pytest.mark.parametrize("who, refusal", [
+    ("nogrant", MEMORY_NO_GRANT),  # read only
+    ("writer", MEMORY_NO_GRANT),  # an agent principal: read and write, no rollback
+    ("scoped", MEMORY_ACCESS_DENIED),  # read and rollback, but limited to projects
+])
+def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(tmp_path, monkeypatch, router,
+                                                                         planted, who, refusal):
+    c, t, sent = node(tmp_path, monkeypatch, router, who=who)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "failed" and step["error"] == "AccessDenied", step
-    assert step["refused"] == MEMORY_NO_GRANT and step["pending"] is False
+    assert step["refused"] == refusal and step["pending"] is False
+    assert sent == ["retire"], "refused once, not retried"
     assert planted["poisoned"] in recalled(planted["project"]), "nothing was retired"
     h = health(c)
-    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + MEMORY_NO_GRANT
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + refusal
     assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
-    # The bridge itself refuses the retire for that key, and allows it for AgentXDR's principal.
+    # The bridge itself refuses that key's retire, and allows AgentXDR's principal the same one.
     body = {"operation": "retire", "predicate": {"ids": [planted["poisoned"]]}, "actor": "e2e", "reason": "control",
             "dry_run": True}
-    assert bridge("/memory/rollback", body, KEYS[who]).status_code == 403
-    assert bridge("/memory/rollback", body, KEYS["agentxdr"]).status_code == 200
+    assert bridge("/memory/rollback", body, who).status_code == 403
+    assert bridge("/memory/rollback", body, "agentxdr").status_code == 200
 
 
 @pytest.mark.parametrize("mode, rollback, why", [
     ("shadow", True, ["shadow"]),
     ("enforce", False, ["memory_rollback_off"]),
 ])
-def test_shadow_or_rollback_off_calls_nothing_and_the_memory_stays_recalled(tmp_path, monkeypatch, router,
+def test_shadow_or_rollback_off_sends_nothing_and_the_memory_stays_recalled(tmp_path, monkeypatch, router,
                                                                            planted, mode, rollback, why):
-    c, t = node(tmp_path, monkeypatch, router, key=KEYS["agentxdr"], mode=mode, rollback=rollback)
+    c, t, sent = node(tmp_path, monkeypatch, router, who="agentxdr", mode=mode, rollback=rollback)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
     assert step["outcome"] == "not_acted" and step["why"] == why, step
-    assert planted["poisoned"] in recalled(planted["project"])
+    assert sent == [], "no request reached the bridge"
+    after = recalled(planted["project"])
+    assert planted["poisoned"] in after and planted["control"] in after

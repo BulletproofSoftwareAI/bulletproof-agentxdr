@@ -31,10 +31,11 @@ from agentxdr.config import Config
 from agentxdr.detect import Catalog
 from agentxdr.normalizer import from_otel_span, from_router_event
 from agentxdr.normalizer.schema import MAX_MEMORY_ID_LEN, MAX_MEMORY_IDS
-from agentxdr.respond.memory import (MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone,
+                                     MemoryBridgeError, MemoryLinkOff,
                                      MemoryRollback, NotRolledBackHere, bridge_error)
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
-                                        Playbooks)
+                                        Playbooks, undo_settled)
 from agentxdr.server import build_app
 
 CATALOG = Catalog.load()
@@ -365,15 +366,42 @@ def test_a_principal_without_the_rollback_grant_is_named_not_owed_and_retires_no
     assert rb(poison(r, record_id="rec_step2"))["outcome"] == "rolled_back" and r.memory.last_refusal is None
 
 
-@pytest.mark.parametrize("status, text, refusal", [
-    (401, "Unauthorized", MEMORY_REFUSAL),
-    (403, "Forbidden", MEMORY_REFUSAL),  # a 403 that is not the bridge's AccessDenied keeps the key message
-    (403, 'AccessDenied: principal "x" has no "rollback" grant', MEMORY_NO_GRANT),
-    (500, "AccessDenied: the access check failed", None),  # a failed check is a store failure: owed
+@pytest.mark.parametrize("status, text, name, refusal", [
+    (401, "Unauthorized", "http_401", MEMORY_REFUSAL),
+    (403, "Forbidden", "http_403", MEMORY_REFUSAL),  # a 403 that is not the bridge's AccessDenied keeps the key message
+    (403, 'AccessDenied: principal "x" has no "rollback" grant (/memory/rollback retire)', "AccessDenied",
+     MEMORY_NO_GRANT),
+    # Other denials name no grant to add: a project-limited principal, a broker check, deny-all.
+    (403, 'AccessDenied: principal "x" is limited to projects a and /memory/rollback retire has no project scope',
+     "AccessDenied", MEMORY_ACCESS_DENIED),
+    (403, 'AccessDenied: principal "x" has no "read" grant (/memory/rollback list)', "AccessDenied",
+     MEMORY_ACCESS_DENIED),
+    (403, "AccessDenied: authz broker denied: no X-AAB-Principal", "AccessDenied", MEMORY_ACCESS_DENIED),
+    # The bridge's 500 when its access check fails is a store failure: owed, and an undo stays unresolved.
+    (500, "AccessDenied: the access check failed", "http_500", None),
 ])
-def test_the_refusal_message_follows_the_status_and_the_error_name(status, text, refusal):
+def test_the_refusal_message_follows_the_status_and_the_error_name(status, text, name, refusal):
     err = bridge_error(httpx.Response(status, json={"success": False, "error": text}))
-    assert err.refusal == refusal and err.refused is (refusal is not None)
+    assert err.name == name and err.refusal == refusal and err.refused is (refusal is not None)
+    assert undo_settled(err.name) is (status < 500)
+
+
+def test_an_undo_answered_500_access_denied_stays_unresolved(tmp_path, monkeypatch):
+    # The 500 the bridge answers when its access check throws may follow a restore it did not report.
+    c, t, fake = node(tmp_path, monkeypatch)
+    feed(c, _write(IDS[:2]))
+    rid = node_rb(c, t)[0]["rollback_id"]
+
+    def failing_check(request):
+        return httpx.Response(500, json={"success": False, "error": "AccessDenied: the access check failed"})
+    c.app.state.plane.responses.memory.client = MemoryRollback("http://memory", CREDENTIAL,
+                                                                client=httpx.Client(transport=httpx.MockTransport(
+                                                                    failing_check)))
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "memory bridge refused the undo (http_500)"
+    undo = next(x for x in reversed(responses(c, t)) if x.get("actor"))["steps"][0]
+    assert undo["outcome"] == "failed" and undo["error"] == "http_500" and "refused" not in undo
+    assert not undo_settled(undo["error"])
 
 
 def test_request_conflict_is_permanent_and_retires_nothing():

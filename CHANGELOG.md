@@ -13,20 +13,24 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   embedding stub and the memory server, with per-principal access): a planted poisoned
   memory, named by a `memory_write` on the routing log the node pulls, is retired by the
   `rollback-memory-poisoning` playbook and no longer recalled, the memory beside it still
-  is, and the operator's undo restores it. Negative controls: a key with `read` only and
-  an `agent` key are refused and the memory stays recalled; shadow mode and
-  `AGENTXDR_MEMORY_ROLLBACK` unset call nothing. CI job `memory-rollback-e2e` builds the
-  memory server from a pinned commit and runs it.
+  is, and the operator's undo restores it. Negative controls: a key with `read` only, an
+  `agent` key and a project-limited key are refused once and the memory stays recalled;
+  shadow mode and `AGENTXDR_MEMORY_ROLLBACK` unset send the bridge nothing. CI job
+  `memory-rollback-e2e` builds the memory server from a pinned commit and runs it.
 
 ### Changed
 
-- **A key whose principal has no `rollback` grant is named as such.** bulletproof-memory's
-  per-principal access answers 403 `AccessDenied` for a key it knows whose principal lacks
-  the grant. The step now records `error: AccessDenied` and health and the undo answer
-  say `memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no rollback
-  grant (grant it read and rollback in the bridge's access policy)`, instead of calling
-  the key missing or wrong. A 401 keeps that message. The docs show the least-privilege
-  principal for AgentXDR (`read` and `rollback`) in place of the bridge's operator key.
+- **A refusal by the bridge's access policy is named as such.** bulletproof-memory's
+  per-principal access answers 403 `AccessDenied` for a key it knows when its policy
+  denies the call. The step now records `error: AccessDenied`, and health and the undo
+  answer say `memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no
+  rollback grant (grant it read and rollback in the bridge's access policy)` when the
+  bridge's reason is the missing grant, or a general access-policy message otherwise
+  (project limits, a broker check), instead of calling the key missing or wrong. A 401
+  keeps that message; the bridge's 500 when its access check fails stays `http_500`
+  (owed, and an undo with that answer stays unresolved). The docs show the
+  least-privilege principal for AgentXDR (`read` and `rollback`) in place of the bridge's
+  operator key.
 
 ### Fixed
 

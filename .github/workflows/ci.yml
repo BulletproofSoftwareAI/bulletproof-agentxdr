@@ -69,8 +69,13 @@ jobs:
   # rollback grant is refused. The test job above has no stack and skips that module.
   memory-rollback-e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v5
         with:
           repository: BulletproofSoftwareAI/bulletproof-memory

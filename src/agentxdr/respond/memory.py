@@ -19,19 +19,31 @@ recorded or shown in ``repr``.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional, Sequence
 
 import httpx
 
 #: The bridge's error names (bulletproof-memory ``RollbackErrorCode``); any other is ``http_<status>``.
 BRIDGE_ERROR_NAMES = frozenset({"PredicateEmpty", "PredicateInvalid", "TooMany", "ScanIncomplete", "NotFound",
-                                "Partial", "RequestConflict", "AccessDenied"})
+                                "Partial", "RequestConflict"})
+#: The name a 403 ``AccessDenied`` is recorded under. Only a 403 gets it: the bridge also
+#: answers ``AccessDenied`` with a 500 when its access check fails, and that stays ``http_500``
+#: (owed, and an undo with that answer stays unresolved).
+ACCESS_DENIED = "AccessDenied"
 #: The fixed health and record message for a 401 from the bridge (or a 403 that is not AccessDenied).
 MEMORY_REFUSAL = "memory bridge refused the key: AGENTXDR_MEMORY_KEY is missing or wrong"
-#: The fixed message for a 403 AccessDenied: a bridge with per-principal access (bulletproof-memory,
-#: AMG P2 item 16) knows the key, but the key's principal does not hold the ``rollback`` grant.
+#: The fixed message for a 403 AccessDenied whose reason is the missing grant: a bridge with
+#: per-principal access (bulletproof-memory, AMG P2 item 16) knows the key, but the key's
+#: principal does not hold the ``rollback`` grant.
 MEMORY_NO_GRANT = ("memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no rollback grant "
                    "(grant it read and rollback in the bridge's access policy)")
+#: The fixed message for any other 403 AccessDenied: a principal limited to projects (rollback
+#: has no project scope), a broker check the request did not pass, or a policy that denies all.
+MEMORY_ACCESS_DENIED = ("memory bridge refused the call: its access policy denied the principal of "
+                        "AGENTXDR_MEMORY_KEY (check its rollback grant, its project limits and any broker check)")
+#: The bridge's reason for a missing rollback grant (``AccessDenied: principal "<id>" has no "rollback" grant``).
+_NO_ROLLBACK_GRANT = re.compile(r'AccessDenied: principal "[^"\n]{0,200}" has no "rollback" grant\b')
 #: Longest id or rollback id kept from a bridge answer; longer ones are dropped.
 MAX_ID_LEN = 128
 #: Most ids kept from any one list in a bridge answer (a rollback takes at most 1000).
@@ -59,11 +71,12 @@ class MemoryBridgeError(Exception):
     """The bridge answered an error status. ``name`` is its error name or ``http_<status>``;
     ``detail`` holds only sanitised fields (rollback_id, retired_so_far, copies)."""
 
-    def __init__(self, status: int, name: str, detail: dict[str, Any]):
+    def __init__(self, status: int, name: str, detail: dict[str, Any], no_grant: bool = False):
         super().__init__(f"memory bridge answered {status} ({name})")
         self.status = status
         self.name = name
         self.detail = detail
+        self.no_grant = no_grant  # a 403 AccessDenied whose reason is the missing rollback grant
 
     @property
     def transient(self) -> bool:
@@ -80,7 +93,9 @@ class MemoryBridgeError(Exception):
         """The fixed message for a refusal (never the bridge's text), or None when not refused."""
         if not self.refused:
             return None
-        return MEMORY_NO_GRANT if self.status == 403 and self.name == "AccessDenied" else MEMORY_REFUSAL
+        if self.status == 403 and self.name == ACCESS_DENIED:
+            return MEMORY_NO_GRANT if self.no_grant else MEMORY_ACCESS_DENIED
+        return MEMORY_REFUSAL
 
 
 def canonical_id(value: str) -> str:
@@ -122,6 +137,10 @@ def bridge_error(resp: httpx.Response) -> MemoryBridgeError:
     text = doc.get("error")
     head = text.split(":", 1)[0].strip() if isinstance(text, str) else ""
     name = head if head in BRIDGE_ERROR_NAMES else f"http_{resp.status_code}"
+    no_grant = False
+    if resp.status_code == 403 and head == ACCESS_DENIED:
+        name = ACCESS_DENIED
+        no_grant = _NO_ROLLBACK_GRANT.match(text) is not None  # classified here; the text is not kept
     detail: dict[str, Any] = {}
     rid = clean_id(doc.get("rollback_id"))
     if rid:
@@ -130,7 +149,7 @@ def bridge_error(resp: httpx.Response) -> MemoryBridgeError:
         detail["retired_so_far"] = clean_ids(doc.get("retired_so_far"))
     if "copies" in doc:
         detail["copies"] = clean_copies(doc.get("copies"))
-    return MemoryBridgeError(resp.status_code, name, detail)
+    return MemoryBridgeError(resp.status_code, name, detail, no_grant=no_grant)
 
 
 class MemoryRollback:

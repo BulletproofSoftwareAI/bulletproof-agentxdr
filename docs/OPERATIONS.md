@@ -25,7 +25,7 @@ tokens writes no file. Any other argument is refused.
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
-| `memory_rollback` | no | `off` while the rollback is off (experimental; see `AGENTXDR_MEMORY_ROLLBACK`) or with no memory link; `degraded` after a failed bridge call (a refused key, or a key whose principal lacks the `rollback` grant, is named); `ok` with the rollbacks held and retires owed |
+| `memory_rollback` | no | `off` while the rollback is off (experimental; see `AGENTXDR_MEMORY_ROLLBACK`) or with no memory link; `degraded` after a failed bridge call (a refused key, or a refusal by the bridge's access policy, is named); `ok` with the rollbacks held and retires owed |
 | `alert_webhook` | no | `off` if not configured; `degraded` after a failed delivery |
 | `siem_otlp`, `siem_syslog` | no | `off` if not configured; `degraded` after a failed export (see [SIEM export](#siem-export)) |
 
@@ -863,15 +863,19 @@ predicate, so every retry of one incident continues the same rollback.
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
 | `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds); held and undoable here |
 | `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
-| `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a key whose principal lacks the `rollback` grant (`AccessDenied`, a 403, with `refused`) | permanent; the bridge retired nothing |
+| `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a 403 `AccessDenied` from the bridge's access policy (with `refused`; the 500 the bridge answers when its access check fails is `http_500` and owed) | permanent; the bridge retired nothing |
 
 The record names the bridge's error (`error`: one of its error names, or
 `http_<status>`), never its message text. A refused key turns health check
 `memory_rollback` `degraded` with `memory bridge refused the key: AGENTXDR_MEMORY_KEY
-is missing or wrong`; a 403 `AccessDenied` (the bridge knows the key, but its principal
-has no `rollback` grant) with `memory bridge refused the call: the principal of
+is missing or wrong`. A 403 `AccessDenied` (the bridge knows the key, but its access
+policy denies the call) reads `memory bridge refused the call: the principal of
 AGENTXDR_MEMORY_KEY has no rollback grant (grant it read and rollback in the bridge's
-access policy)`. A rollback failure never fails ingest.
+access policy)` when the bridge's reason is the missing `rollback` grant, and otherwise
+(a principal limited to projects, a broker check, a policy that denies everything)
+`memory bridge refused the call: its access policy denied the principal of
+AGENTXDR_MEMORY_KEY (check its rollback grant, its project limits and any broker
+check)`. A rollback failure never fails ingest.
 
 Owed retires work like owed freezes: the call has a 5 s timeout, a failure
 backs the link off for 30 s (retires in the window are owed with
@@ -931,27 +935,33 @@ its operator key (`GOVERNANCE_API_KEY`, every grant), which works as
 its own principal and key, holding only what the rollback uses:
 
 ```json
-{ "principals": { "agentxdr": { "description": "AgentXDR's rollback playbook",
+{ "version": 1, "name": "memory",
+  "principals": { "agentxdr": { "description": "AgentXDR's rollback playbook",
                                 "grants": ["read", "rollback"], "key_env": "BPM_AGENTXDR_BRIDGE_KEY" } } }
 ```
 
-Set that key (32 characters or more, not shared with another principal) as
-`AGENTXDR_MEMORY_KEY`. A key whose principal lacks the grant (for example an `agent`
-principal, which holds read and write only) is refused with a 403 `AccessDenied`:
-the step records `failed` / `AccessDenied` with the fixed `refused` message above,
-nothing is retired, and it is not retried. With the bridge's broker check on
-(`BPM_AUTHZ=broker`) the bridge also needs an `X-AAB-Principal` header, which
-AgentXDR does not send yet, so the bridge refuses the rollback (fail closed).
+(Merge the principal into the bridge's existing policy file if it has one.) Generate
+one secret of 32 characters or more, not shared with another principal, and set it
+in both places: as `BPM_AGENTXDR_BRIDGE_KEY` in the memory server's environment and
+as `AGENTXDR_MEMORY_KEY` on AgentXDR. Do not limit the principal to `projects`:
+rollback has no project scope, so a project-limited principal is refused. A key the
+policy denies (for example an `agent` principal, which holds read and write only) is
+refused with a 403 `AccessDenied`: the step records `failed` / `AccessDenied` with the
+fixed `refused` message above, nothing is retired, and it is not retried. With the
+bridge's broker check on (`BPM_AUTHZ=broker`) the bridge also needs an
+`X-AAB-Principal` header, which AgentXDR does not send yet, so the bridge refuses the
+rollback (fail closed, with the general access-policy message).
 
 **End to end.** `scripts/memory-rollback-e2e.sh` (CI job `memory-rollback-e2e`)
 starts a throwaway stack (Qdrant, an embedding stub, and a memory server image you
-name in `MEMORY_IMAGE`, with an access policy of three principals) and runs
+name in `MEMORY_IMAGE`, with an access policy of four principals) and runs
 `tests/test_memory_rollback_e2e.py`: a planted poisoned memory, named by a
 `memory_write` on the routing log the node pulls, is retired by the playbook and no
 longer recalled while the memory beside it still is; the operator's undo restores
-it to recall. Negative controls: a key with `read` only, and an `agent` key, are
-refused and the memory stays recalled; shadow mode and the rollback switch left off
-call nothing.
+it to recall. Negative controls: a key with `read` only, an `agent` key and a
+project-limited key with the grant are refused once, not retried, and the memory
+stays recalled; shadow mode and the rollback switch left off send the bridge
+nothing. The script removes only the containers it started.
 
 #### Memory rollback: known gaps
 

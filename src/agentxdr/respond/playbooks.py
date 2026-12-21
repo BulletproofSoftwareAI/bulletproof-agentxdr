@@ -76,7 +76,7 @@ import yaml
 from ..detect.catalog import Catalog
 from ..normalizer.schema import UNVERIFIED_PREFIX
 from .actions import Responder, broker_refusal
-from .memory import (BRIDGE_ERROR_NAMES, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+from .memory import (ACCESS_DENIED, BRIDGE_ERROR_NAMES, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
                      MemoryRollback, MemoryRollbackOff, NotRolledBackHere, canonical_id, clean_copies, clean_id,
                      clean_ids)
 
@@ -854,7 +854,8 @@ def undo_settled(error: Optional[str]) -> bool:
     timeout, a transport error, a 5xx, an answer that does not parse) may have restored the ids."""
     if not isinstance(error, str):
         return False
-    return error in BRIDGE_ERROR_NAMES - {"Partial"} or re.fullmatch(r"http_4\d\d", error) is not None
+    return (error in BRIDGE_ERROR_NAMES - {"Partial"} or error == ACCESS_DENIED  # ACCESS_DENIED: only ever a 403
+            or re.fullmatch(r"http_4\d\d", error) is not None)
 
 
 def rollback_reason(playbook: str, record_id: str) -> str:

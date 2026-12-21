@@ -1188,7 +1188,7 @@ def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
 def test_existing_tenant_folders_are_made_private(tmp_path):
     cfg = _two_tenants(tmp_path)
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
-        os.chmod(d, 0o710)  # looser than 0700: the group may enter it
+        os.chmod(d, 0o500)  # not 0700: the node must set it
     TestClient(build_app(cfg))
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme", cfg.data_dir / "tenants" / "globex"):
         assert d.stat().st_mode & 0o777 == 0o700, d
@@ -1396,3 +1396,86 @@ def test_serve_warns_of_enforce_mode_with_business_units(tmp_path, monkeypatch, 
     cfg.mode = "shadow"
     cli._serve(cfg, "127.0.0.1", 0)
     assert "business unit" not in capsys.readouterr().err
+
+
+
+# --- review round 8 -----------------------------------------------------------------------
+
+def _alert_for(client, token, trace):
+    r = client.post("/v1/ingest/otel", json=_span(trace, "spn-x", f"agent-{trace}"), headers=H(token))
+    assert r.status_code == 200, r.text
+    mine = [a for a in client.get(f"/v1/alerts?{GET_QUERY}", headers=H(token)).json()["alerts"]
+            if a["trace_id"] == trace]
+    assert len(mine) == 1, mine
+    return mine[0]["alert_id"]
+
+
+def test_every_status_filter_lists_the_callers_own_records_only(tmp_path):
+    """One distinguishable record per filtered branch and tenant; each answer must be
+    exactly the caller's own, filter by filter (a branch reading another plane fails)."""
+    client, tokens, _ = make_node(tmp_path)
+    want: dict[str, dict[str, set[str]]] = {}
+    for t, tok in tokens.items():
+        s = seed_tenant(client, t, tok)
+        r = client.post("/v1/cases", json={"title": f"closed {s.marker}", "trace_ids": [s.trace_id]}, headers=H(tok))
+        closed = r.json()["case"]["case_id"]
+        assert client.post(f"/v1/cases/{closed}/status", json={"status": "closed"},
+                           headers=H(tok)).status_code == 200
+        alerts = {st: _alert_for(client, tok, f"trc-{st}-{s.marker}")
+                  for st in ("new", "acknowledged", "false_positive", "escalated")}
+        for st, aid in alerts.items():
+            if st != "new":
+                r = client.post(f"/v1/alerts/{aid}/triage", json={"status": st}, headers=H(tok))
+                assert r.status_code == 200, r.text
+        want[t] = {"case:open": {s.case_id}, "case:closed": {closed},
+                   **{f"alert:{st}": {aid} for st, aid in alerts.items()}}
+    everyone = {t: set().union(*w.values()) for t, w in want.items()}
+    for t, tok in tokens.items():
+        theirs = set().union(*(ids for o, ids in everyone.items() if o != t))
+        for key, ids in want[t].items():
+            kind, st = key.split(":")
+            body = client.get(f"/v1/{kind}s?{GET_QUERY}&status={st}", headers=H(tok)).json()
+            got = {x[f"{kind}_id"] for x in body[f"{kind}s"]}
+            assert ids <= got, (t, key, got)
+            assert not got & theirs, (t, key, got & theirs)
+            assert all((x["triage"] if kind == "alert" else x)["status"] == st for x in body[f"{kind}s"]), (t, key)
+
+
+def test_a_tenant_key_that_is_the_node_key_is_refused(tmp_path, monkeypatch):
+    """A file bind mount of the node key onto a tenant's privacy key: one link."""
+    cfg = _two_tenants(tmp_path)
+    pk = cfg.data_dir / "tenants" / "acme" / "privacy.key"
+    real_stat = os.stat
+    monkeypatch.setattr("agentxdr.config.os.stat",
+                        lambda p, *a, **kw: real_stat(cfg.key_path if Path(p) == pk else p, *a, **kw))
+    with pytest.raises(ValueError, match="tenant acme's privacy.key is the same file as the node key"):
+        build_app(cfg)
+
+
+def test_a_wal_shared_with_another_tenant_is_refused(tmp_path, monkeypatch):
+    cfg = _two_tenants(tmp_path)
+    a, g = (cfg.data_dir / "tenants" / t / "ledger.db-wal" for t in ("acme", "globex"))
+    for f in (a, g):
+        f.write_bytes(b"")
+    real_stat = os.stat
+    monkeypatch.setattr("agentxdr.config.os.stat",
+                        lambda p, *x, **kw: real_stat(a if Path(p) == g else p, *x, **kw))
+    with pytest.raises(ValueError, match="ledger.db-wal is the same file as tenant (acme|globex)'s ledger.db-wal"):
+        build_app(cfg)
+
+
+def test_tenant_folders_are_secured_before_the_identity_checks(tmp_path, monkeypatch):
+    cfg = _two_tenants(tmp_path)
+    for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
+        os.chmod(d, 0o500)  # not 0700: the node must set it first
+    seen = []
+    real = Config.check_tenant_files_unshared
+
+    def spy(self, tenant, *a, **kw):
+        if tenant == "acme":
+            seen.append(os.stat(self.tenant_dir(tenant)).st_mode & 0o777)
+        return real(self, tenant, *a, **kw)
+
+    monkeypatch.setattr(Config, "check_tenant_files_unshared", spy)
+    TestClient(build_app(cfg))
+    assert seen and set(seen) == {0o700}

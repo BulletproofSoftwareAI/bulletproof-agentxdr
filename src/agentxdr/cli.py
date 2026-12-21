@@ -74,7 +74,7 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         try:  # as `serve` decides it: from the tokens
             multi = any(e.tenant != DEFAULT_TENANT for e in TokenStore.load_or_empty(config.tokens_path).entries)
         except AuthConfigError:
-            multi = True  # cannot tell: hold the default ledger to the stricter rule
+            multi = True  # cannot tell (`serve` would refuse this file): the stricter rule
         config.check_tenant_files_unshared(tenant, multi_tenant=multi)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)

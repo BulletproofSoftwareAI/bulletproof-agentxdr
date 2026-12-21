@@ -310,29 +310,40 @@ class Config:
             raise ValueError(f"tenant folder {d} resolves outside {self.tenants_dir}")
         root = _env("STATE_ROOT")
         if root:
-            check_state_root(root, {"tenant folder": d, "tenant ledger": d / "ledger.db",
-                                    "tenant privacy key": d / "privacy.key"})
+            check_state_root(root, {"tenant folder": d, **{f"tenant {n}": d / n for n in TENANT_STATE_FILES}})
+
+    def secure_tenant_dir(self, tenant: str) -> None:
+        """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
+        other account can swap an entry between the checks and the opening. Run after
+        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow."""
+        for d in (self.tenants_dir, self.tenant_dir(tenant)):
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
 
     def check_tenant_files_unshared(self, tenant: str, multi_tenant: bool = True) -> None:
-        """Refuse a tenant whose folder, ledger or privacy key could be another's:
-        - a ledger or key with more than one hard link (another name for it exists
-          somewhere: another tenant's file, a renamed or nested copy, the node key);
-        - a folder, ledger or key that is the same file as the default tenant's or as any
-          tenant folder's under ``tenants/`` (one with no tokens left included), which also
-          catches a bind mount, where the link count does not rise;
-        - for the default tenant, a ledger or key that is a symbolic link.
+        """Refuse a tenant whose folder or state (ledger, SQLite side files, privacy key)
+        could be another's:
+        - a state file with more than one hard link (another name for it exists somewhere:
+          another tenant's file, a renamed or nested copy, the node key);
+        - a folder or state file that is the same folder or file as the default tenant's,
+          any tenant folder's under ``tenants/`` (one with no tokens left included), the node
+          key or the tokens file, which also catches a bind mount, where the link count
+          does not rise;
+        - for the default tenant, a state file that is a symbolic link.
         The default tenant is checked only on a node with business units (``multi_tenant``:
         decided from the tokens, before any folder exists), so a single-tenant node is
         unchanged. ``ValueError``. Run before anything is opened."""
         if tenant == DEFAULT_TENANT and not multi_tenant:
             return
         mine = self.tenant_dir(tenant)
-        others: list[tuple[str, Path]] = []
+        dirs: list[tuple[str, Path]] = []
         if tenant != DEFAULT_TENANT:
-            others.append((DEFAULT_TENANT, self.data_dir))
+            dirs.append((DEFAULT_TENANT, self.data_dir))
         if self.tenants_dir.is_dir():
-            others += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
-                       if d.name != tenant and d.is_dir() and not d.is_symlink()]
+            dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
+                     if d.name != tenant and d.is_dir() and not d.is_symlink()]
+        files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
+        files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]
 
         def stat(p: Path, who: str) -> os.stat_result | None:
             try:
@@ -340,32 +351,34 @@ class Config:
             except FileNotFoundError:
                 return None
             except OSError as err:  # unreadable: cannot show it is not shared
-                raise ValueError(f"cannot check tenant {who}'s {p.name}: {type(err).__name__}") from None
+                raise ValueError(f"cannot check {who}: {type(err).__name__}") from None
 
-        mine_dir = stat(mine, tenant) if tenant != DEFAULT_TENANT else None
+        mine_dir = stat(mine, f"tenant {tenant}'s folder") if tenant != DEFAULT_TENANT else None
         mine_files = {}
         for name in TENANT_STATE_FILES:
             p = mine / name
             if tenant == DEFAULT_TENANT and p.is_symlink():
                 raise ValueError(f"{p} is a symbolic link; with tenants on this node the default "
                                  f"tenant's state must be its own file")
-            st = stat(p, tenant)
+            st = stat(p, f"tenant {tenant}'s {name}")
             if st is None:
                 continue  # created fresh: it cannot be anyone else's
             if st.st_nlink > 1:
                 raise ValueError(f"tenant {tenant}'s {name} has {st.st_nlink} hard links; a tenant's "
                                  f"state must be its own file")
             mine_files[name] = st
-        for other, d in others:
-            if mine_dir is not None:
-                st = stat(d, other)
+        if mine_dir is not None:
+            for who, d in dirs:
+                st = stat(d, f"tenant {who}'s folder")
                 if st is not None and os.path.samestat(mine_dir, st):
-                    raise ValueError(f"tenant {tenant}'s folder is the same folder as tenant {other}'s")
+                    raise ValueError(f"tenant {tenant}'s folder is the same folder as tenant {who}'s")
+        for label, f in files:
+            st = stat(f, label)
+            if st is None:
+                continue
             for name, mst in mine_files.items():
-                for oname in ("ledger.db", "privacy.key"):
-                    st = stat(d / oname, other)
-                    if st is not None and os.path.samestat(mst, st):
-                        raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s {oname}")
+                if os.path.samestat(mst, st):
+                    raise ValueError(f"tenant {tenant}'s {name} is the same file as {label}")
 
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"

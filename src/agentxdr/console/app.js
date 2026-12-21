@@ -1141,6 +1141,8 @@ function resetSession() {
     $(id).disabled = false;
   }
   $('case-status').textContent = '';
+  $('case-note').disabled = false;
+  $('case-note').title = '';
 }
 
 // Panels and texts filled from a signed-in token's answers (the catalog and playbooks are

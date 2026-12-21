@@ -1498,9 +1498,22 @@ def _get_answers_another_rollback(fake):
     fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "rollback_id": "rb_other"})
 
 
+def _get_answers_no_rollback_id(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {k: v for k, v in json.loads(real(b).content).items()
+                                             if k != "rollback_id"})
+
+
+def _get_answers_a_short_list(fake):  # count says two, the list names one
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": 2})
+
+
 @pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty,
-                                       _get_answers_a_foreign_id, _get_answers_another_rollback],
-                         ids=["403", "malformed", "empty", "foreign-id", "other-rollback"])
+                                       _get_answers_a_foreign_id, _get_answers_another_rollback,
+                                       _get_answers_no_rollback_id, _get_answers_a_short_list],
+                         ids=["403", "malformed", "empty", "foreign-id", "other-rollback", "no-rollback-id",
+                              "short-list"])
 def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
     fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden

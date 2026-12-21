@@ -980,6 +980,10 @@ end to end, which is why the rollback is experimental and off by default. The
 write-ahead intent, the reconciling probe and the `undo_unresolved` hold narrow
 the window but do not close every interleaving of a node crash, a lost retire or
 undo reply, and an operator undo. See the exactly-once rollback design issue, #19.
+One such case: a retire whose answer was lost and whose retry is then refused for
+good (the key lost its grant, a 401 or 403) is dropped, not owed, so a rollback the
+bridge made for the first attempt is neither held nor owed here; find it with the
+bridge's `list` operation (its `retired_by` names the playbook) and undo it there.
 
 ### The broker's check (`POST /v1/check`)
 

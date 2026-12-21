@@ -631,11 +631,13 @@ class PlaybookRunner:
             answer = m.client.get(rid)
             got = answer.get("retired")  # the bridge's get names them `retired`
             held = clean_ids(got)
-            # A rollback holds at least one id, all of them ids this retire named: an empty, short,
-            # non-list or foreign answer, or one about another rollback, confirms nothing.
+            # A rollback holds at least one id, all of them ids this retire named, and the bridge
+            # answers its rollback_id and how many it holds: an empty, short, non-list or foreign
+            # answer, one about another rollback, or one whose count disagrees confirms nothing.
+            distinct = {canonical_id(i) for i in held}
             if (not isinstance(got, list) or not held or len(held) != len(got)
-                    or answer.get("rollback_id", rid) != rid
-                    or not {canonical_id(i) for i in held} <= {canonical_id(i) for i in named}):
+                    or answer.get("rollback_id") != rid or answer.get("count") != len(distinct)
+                    or not distinct <= {canonical_id(i) for i in named}):
                 raise ValueError("memory bridge answered a get with no usable retired list")
         except Exception as exc:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
             # The bridge confirmed the rollback but not its ids. The ids this retire named are

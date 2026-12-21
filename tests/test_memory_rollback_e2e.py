@@ -212,8 +212,12 @@ def exported_steps(c, t) -> list[dict]:
     """Every response step in the node's ledger export (JSON lines of signed records)."""
     export = c.get("/v1/ledger/export", headers=H(t["auditor"]))
     assert export.status_code == 200
+    return steps_in(export.text)
+
+
+def steps_in(export_text: str) -> list[dict]:
     steps = []
-    for line in export.text.splitlines():
+    for line in export_text.splitlines():
         if line.strip():
             payload = json.loads(json.loads(line)["body"]).get("payload") or {}
             steps.extend(s for s in payload.get("steps") or [] if isinstance(s, dict))
@@ -288,11 +292,14 @@ def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(nodes,
     assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + refusal
     listing = c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()
     assert listing["held"] == [] and listing["owed"] == [], "nothing held, nothing owed for a retry"
-    clean = no_key_in(c.get("/v1/ledger/export", headers=H(t["auditor"])).text, c.get("/health").text,
+    export = c.get("/v1/ledger/export", headers=H(t["auditor"]))  # once: the export is rate limited
+    assert export.status_code == 200
+    [recorded] = [s for s in steps_in(export.text) if s.get("action") == "rollback"]
+    assert recorded["outcome"] == "failed" and recorded["refused"] == refusal, "the signed record says why"
+    clean = no_key_in(export.text, c.get("/health").text,
                       c.get("/v1/responses?limit=1000", headers=H(t["auditor"])).text)
     assert clean, "no bridge key reaches the ledger, health or responses on a refusal"
-    export = c.get("/v1/ledger/export", headers=H(t["auditor"])).text
-    assert "AccessDenied: principal" not in export, "nor the bridge's refusal text"
+    assert "AccessDenied: principal" not in export.text, "nor the bridge's refusal text"
     # The bridge itself refuses that key's retire, and allows AgentXDR's principal the same one.
     body = {"operation": "retire", "predicate": {"ids": [planted["poisoned"]]}, "actor": "e2e", "reason": "control",
             "dry_run": True}

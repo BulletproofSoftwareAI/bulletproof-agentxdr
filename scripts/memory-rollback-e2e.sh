@@ -55,7 +55,8 @@ export no_proxy="$NO_PROXY"
 
 # Removes only the containers this run created: Docker writes each id to its
 # --cidfile as it creates the container, so a signal between create and start
-# cannot leave one unknown.
+# does not leave one unknown (a signal inside the docker CLI itself, before it
+# writes the file, still can).
 remove_ours() {
   local f
   STARTED=()
@@ -63,14 +64,16 @@ remove_ours() {
   for f in "$WORK"/cid/init "$WORK"/cid/memory "$WORK"/cid/embed "$WORK"/cid/qdrant; do
     if [ -s "$f" ]; then STARTED+=("$(cat "$f")"); fi
   done
-  local id left=0
+  local id left=0 said
   if [ "${#STARTED[@]}" -gt 0 ]; then
     docker rm -f "${STARTED[@]}" >/dev/null 2>&1 || true
-    for id in "${STARTED[@]}"; do  # a container that survived is reported and fails the run
-      if docker container inspect "$id" >/dev/null 2>&1; then
-        echo "could not remove container ${id:0:12}; remove it with: docker rm -f ${id:0:12}" >&2
-        left=1
-      fi
+    for id in "${STARTED[@]}"; do  # unless Docker says it is gone, it is reported and fails the run
+      said="$(docker container inspect "$id" 2>&1 >/dev/null || true)"
+      case "$said" in
+        *[Nn]"o such container"*) ;;  # Docker and Podman spellings
+        *) echo "could not confirm container ${id:0:12} is removed; check with: docker rm -f ${id:0:12}" >&2
+           left=1;;
+      esac
     done
   fi
   return "$left"

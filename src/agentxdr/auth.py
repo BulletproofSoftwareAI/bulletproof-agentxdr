@@ -60,11 +60,13 @@ class TokenStore:
         names = [e.name for e in entries]
         if len(names) != len(set(names)):
             raise AuthConfigError("token names must be unique")
-        # One credential, one identity: the same token under two entries (two names, roles or
-        # tenants) would be resolved by file order, so it is refused (C3.3).
-        digests = [e.sha256 for e in entries]
-        if len(digests) != len(set(digests)):
-            raise AuthConfigError("the same token (sha256) appears under more than one entry")
+        # One credential, one tenant (C3.3): the same token under entries of two tenants
+        # would be resolved by file order, so it is refused. Within one tenant the first
+        # entry wins, as before.
+        tenant_of: dict[str, str] = {}
+        for e in entries:
+            if tenant_of.setdefault(e.sha256, e.tenant) != e.tenant:
+                raise AuthConfigError("the same token (sha256) appears under entries of two tenants")
         self.entries = entries
 
     @classmethod

@@ -50,6 +50,8 @@ def node(tmp_path_factory):
     tokens = {
         "acme-ingest": add_token(data / "tokens.yaml", "acme-ingest", ["ingest"], tenant="acme"),
         "acme": add_token(data / "tokens.yaml", "acme-analyst", ["analyst"], tenant="acme"),
+        # A second acme analyst: case exports are limited per token (one every few seconds).
+        "acme2": add_token(data / "tokens.yaml", "acme-analyst-2", ["analyst"], tenant="acme"),
         "globex": add_token(data / "tokens.yaml", "globex-analyst", ["analyst"], tenant="globex"),
     }
     port = _free_port()
@@ -107,7 +109,8 @@ def _sign_in(p, node, who):
     p.fill("#token", node["tokens"][who])
     p.click("#auth button[type=submit]")
     p.wait_for_selector("#app:not([hidden])")
-    p.wait_for_function("t => document.querySelector('#meta')?.textContent.includes(t)", arg=f"tenant: {who}")
+    tenant = who.rstrip("0123456789")
+    p.wait_for_function("t => document.querySelector('#meta')?.textContent.includes(t)", arg=f"tenant: {tenant}")
 
 
 def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
@@ -124,6 +127,10 @@ def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
 
     page.click("#signout")
     page.wait_for_selector("#signin:not([hidden])")
+    # Signed out: nothing of acme's is left in the page, not even in the hidden app.
+    html = page.content()
+    for secret in (ACME_TITLE, ACME_TRACE, ACME_AGENT, "zqacmezq", "tenant: acme"):
+        assert secret not in html, secret
     _sign_in(page, node, "globex")
     page.wait_for_function("() => document.querySelector('#case-list')?.textContent.includes('No cases yet')")
     body = page.evaluate("document.body.innerText")
@@ -134,3 +141,50 @@ def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
     assert "Select a case." in page.inner_text("#case-notes")
     ctx.close()
     assert not errors, errors
+
+
+def test_an_export_answering_after_sign_out_is_not_downloaded(browser, node):
+    """acme starts a case export; before it answers, acme signs out and globex signs in.
+    The late answer (acme's whole case) must not be saved on globex's screen."""
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+    page = ctx.new_page()
+    downloads = []
+    page.on("download", lambda d: downloads.append(d.suggested_filename))
+    page.goto(node["base"] + "/console/cases")
+    _sign_in(page, node, "acme")
+    page.wait_for_function("t => document.querySelector('#case-head strong')?.textContent === t", arg=ACME_TITLE)
+    held = []
+    page.route("**/v1/cases/*/export", lambda route: held.append(route))
+    page.click("#case-export")
+    page.wait_for_function("() => document.querySelector('#case-export').disabled")
+    assert held, "the export request was not made"
+    page.click("#signout")
+    page.wait_for_selector("#signin:not([hidden])")
+    _sign_in(page, node, "globex")
+    held[0].continue_()
+    page.wait_for_timeout(1000)
+    assert downloads == []
+    assert "Exported" not in page.inner_text("#case-msg")
+    ctx.close()
+
+
+def test_control_an_export_that_answers_in_time_is_downloaded(browser, node):
+    """The positive control for the test above, with the same held export and the same
+    download listener: released while acme is still signed in, it is saved."""
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+    page = ctx.new_page()
+    downloads = []
+    page.on("download", lambda d: downloads.append(d.suggested_filename))
+    page.goto(node["base"] + "/console/cases")
+    _sign_in(page, node, "acme2")
+    page.wait_for_function("t => document.querySelector('#case-head strong')?.textContent === t", arg=ACME_TITLE)
+    held = []
+    page.route("**/v1/cases/*/export", lambda route: held.append(route))
+    page.click("#case-export")
+    page.wait_for_function("() => document.querySelector('#case-export').disabled")
+    assert held, "the export request was not made"
+    held[0].continue_()
+    page.wait_for_function("() => document.querySelector('#case-msg').textContent.startsWith('Exported')")
+    page.wait_for_timeout(1000)
+    assert len(downloads) == 1 and downloads[0].startswith("agentxdr-case-"), downloads
+    ctx.close()

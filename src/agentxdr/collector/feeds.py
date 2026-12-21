@@ -30,8 +30,11 @@ log = logging.getLogger("agentxdr.feeds")
 
 MAX_PAGES_PER_TICK = 50
 MAX_KNOWN_DECISIONS = 50_000
-#: Event types this node emits (``agentxdr.alert``); the router feed never ingests them.
-OWN_EVENT_PREFIX = "agentxdr."
+#: The event types this node emits (its alert webhook's ``agentxdr.alert``); the router
+#: feed skips them without counting them.
+OWN_EVENT_TYPES = frozenset({"agentxdr.alert"})
+#: A mapper's answer for a row to pass over silently (not ingested, not "ignored").
+SKIP = object()
 
 
 class Feed:
@@ -82,8 +85,8 @@ class FeedPuller:
             # This node's own output relayed back (its alert webhook pointed at the same
             # event-router): never a step. With tenants (C3.3), ingesting it would put a
             # business unit's alert into the default tenant's ledger.
-            if str(row.get("type") or "").startswith(OWN_EVENT_PREFIX):
-                return None
+            if row.get("type") in OWN_EVENT_TYPES:
+                return SKIP
             return from_routing_row(row)
 
         self._feeds.append(Feed("event_router", "id", lambda c: fetch_router_log(client, base_url, token, c),
@@ -146,13 +149,19 @@ class FeedPuller:
                         # No usable cursor, or not past the last one: never ingest twice.
                         feed.counters["skipped"] += 1
                         continue
-                    feed.counters["pulled"] += 1
                     try:
                         event = feed.mapper(row)
                     except Exception as exc:
                         event = False
                         log.warning("feeds: %s skipped record at %s %s (%s)", feed.name, feed.cursor_field, at,
                                     type(exc).__name__)
+                    if event is SKIP:
+                        # This node's own event relayed back: no counter moves (with tenants it
+                        # may be a business unit's alert, which the default tenant's stats must
+                        # not count). The cursor moves past it, as for any row.
+                        pos = at
+                        continue
+                    feed.counters["pulled"] += 1
                     if event is False:
                         feed.counters["skipped"] += 1
                     elif event is None:

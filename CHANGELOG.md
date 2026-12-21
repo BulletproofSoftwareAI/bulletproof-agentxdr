@@ -22,20 +22,23 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   Each tenant has its own SIEM exporter (queues and counters). With tenants, `GET
   /health` shows no counts, takes each dependency's worst tenant, and adds a
   `tenant_ledgers` line. Tenant state that is a symbolic link, lies off the state root
-  or is shared with another tenant is refused; so is one token hash under two entries.
-  The event-router feed no longer ingests this node's own `agentxdr.*` events. The
-  console clears the last tenant's case on sign-out.
+  or is the same file as another tenant's is refused; so is one token hash under two
+  tenants' entries. Tenant folders are made 0700. The event-router feed no longer
+  ingests or counts this node's own `agentxdr.alert` events. On sign-out the console
+  clears everything the last token was shown, and drops a case export that answers
+  after it.
 - **`tests/test_tenancy.py`** checks every route the app serves is public or a `/v1`
   route that takes the tenant scope and answers 401 without a token, then sweeps every
   route as each of three tenants: no answer shows another tenant's markers, record ids
   or hashes; another tenant's id answers 403, 404 or 409 exactly as an unknown one and
   records nothing; no call writes to another tenant's ledger; no answer changes while
   other tenants work. A route with path parameters, a body, or query parameters beyond
-  `limit`, `include_console` and `status` must have a probe, or the test fails. Negative
+  `limit` and `include_console` must have a probe, or the test fails. Negative
   controls: one shared plane, a route reading the default plane, a route with no probe,
   an id in a query, a size-only leak, a mount, a refusal that records, and a route that
   answers a foreign id differently each fail. `tests/browser/test_console_tenants.py`
-  signs one tenant out and another in on the same page.
+  signs one tenant out and another in on the same page and holds a case export past
+  sign-out.
 
 ### Added (Phase 2: memory rollback end to end, C2.4)
 

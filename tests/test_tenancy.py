@@ -189,6 +189,11 @@ ProbeBuilder = Callable[[Seed, Seed], list[Probe]]
 #: Every route that a GET without path parameters cannot probe: how to call it as tenant
 #: ``me`` while naming tenant ``other``'s ids wherever the route takes one.
 PROBES: dict[tuple[str, str], ProbeBuilder] = {
+    # Each status filter too: a filtered branch reads the same tenant's data.
+    ("GET", "/v1/alerts"): lambda me, o: [Probe(query=GET_QUERY)] + [
+        Probe(query=f"{GET_QUERY}&status={st}") for st in ("new", "acknowledged", "false_positive", "escalated")],
+    ("GET", "/v1/cases"): lambda me, o: [Probe(query=GET_QUERY)] + [
+        Probe(query=f"{GET_QUERY}&status={st}") for st in ("open", "closed")],
     ("POST", "/v1/ingest/router"): lambda me, o: [Probe(body=_router_event(f"probe-{me.marker}"))],
     ("POST", "/v1/ingest/otel"): lambda me, o: [Probe(body=_span(f"probe-{me.marker}", "spn-p", me.agent_id))],
     ("POST", "/v1/check"): lambda me, o: [Probe(body=_router_event(f"probe-{me.marker}"))],
@@ -227,14 +232,19 @@ PROBES: dict[tuple[str, str], ProbeBuilder] = {
 GET_QUERY = "limit=1000&include_console=true"
 #: The only query parameters a GET route may take and still be probed automatically. A
 #: route taking any other (an id, a session, a filter) needs a PROBES entry.
-AUTO_QUERY_PARAMS = {"limit", "include_console", "status"}
+AUTO_QUERY_PARAMS = {"limit", "include_console"}
 
 
 def _query_params(app, method: str, path: str) -> set[str]:
+    """Every query parameter the route reads, its dependencies' included."""
     names = set()
     for r in app.routes:
         if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
-            names |= {q.name for q in getattr(getattr(r, "dependant", None), "query_params", [])}
+            stack = [r.dependant] if getattr(r, "dependant", None) else []
+            while stack:
+                d = stack.pop()
+                names |= {q.name for q in d.query_params}
+                stack.extend(d.dependencies)
     return names
 
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
@@ -910,13 +920,22 @@ def test_negative_control_a_refusal_that_records_fails_the_sweep(tmp_path, monke
                for f in failures), failures[:5]
 
 
-def test_same_token_hash_under_two_entries_is_refused(tmp_path):
+def test_same_token_hash_under_two_tenants_is_refused(tmp_path):
     p = tmp_path / "tokens.yaml"
     p.write_text(yaml.safe_dump({"tokens": [
         {"name": "a", "sha256": "b" * 64, "roles": ["auditor"]},
         {"name": "b", "sha256": "b" * 64, "roles": ["operator"], "tenant": "acme"}]}))
-    with pytest.raises(AuthConfigError, match="same token"):
+    with pytest.raises(AuthConfigError, match="two tenants"):
         TokenStore.load(p)
+
+
+def test_same_token_hash_twice_in_one_tenant_still_loads(tmp_path):
+    """A single-tenant tokens file that lists one token twice loads as before (first wins)."""
+    p = tmp_path / "tokens.yaml"
+    p.write_text(yaml.safe_dump({"tokens": [
+        {"name": "a", "sha256": "b" * 64, "roles": ["auditor"]},
+        {"name": "b", "sha256": "b" * 64, "roles": ["operator"]}]}))
+    assert [e.name for e in TokenStore.load(p).entries] == ["a", "b"]
 
 
 def test_a_symlinked_tenant_folder_is_refused(tmp_path):
@@ -999,7 +1018,9 @@ def test_the_router_feed_never_ingests_this_nodes_own_alerts(tmp_path):
     puller.add_router(router, "http://router.test", None)
     puller.run_once()
     st = puller.stats()["event_router"]
-    assert st["ingested"] == 1 and st["ignored"] == 1 and st["cursor"] == 2
+    # The relayed alert moves no counter (the default tenant's stats must not count a
+    # business unit's alerts); only the cursor passes it.
+    assert st["ingested"] == 1 and st["ignored"] == 0 and st["pulled"] == 1 and st["cursor"] == 2
     text = client.get("/v1/ledger/export", headers=H(seeds[DEFAULT_TENANT].token)).text
     assert acme.marker not in text and "trc-router" in text
 
@@ -1104,3 +1125,95 @@ def test_health_shows_the_worst_tenants_dependency_without_naming_it(tmp_path):
     hook = {c["name"]: c for c in doc["checks"]}["alert_webhook"]
     assert hook == {"name": "alert_webhook", "status": "degraded", "detail": "last delivery failed"}
     assert doc["status"] == "degraded" and "acme" not in json.dumps(doc)
+
+
+# --- review round 2 -----------------------------------------------------------------------
+
+def _two_tenants(tmp_path):
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    add_token(cfg.tokens_path, "g", ["auditor"], tenant="globex")
+    TestClient(build_app(cfg))  # creates both tenants' folders and files
+    return cfg
+
+
+@pytest.mark.parametrize("name", ["ledger.db", "privacy.key"])
+def test_a_tenant_file_hard_linked_to_a_retired_tenants_is_refused(tmp_path, name):
+    """globex has no tokens any more, but its folder is still there: acme's file may not be
+    the same file as globex's."""
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme" / name
+    os.unlink(acme)
+    os.link(cfg.data_dir / "tenants" / "globex" / name, acme)
+    cfg.tokens_path.write_text(yaml.safe_dump({"tokens": [
+        e for e in yaml.safe_load(cfg.tokens_path.read_text())["tokens"] if e.get("tenant") != "globex"]}))
+    with pytest.raises(ValueError, match=f"{name} is the same file as tenant globex"):
+        build_app(cfg)
+
+
+def test_a_tenant_key_hard_linked_to_the_default_tenants_is_refused(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme" / "privacy.key"
+    os.unlink(acme)
+    os.link(cfg.data_dir / "privacy.key", acme)
+    with pytest.raises(ValueError, match="privacy.key is the same file as tenant default"):
+        build_app(cfg)
+
+
+def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
+    import agentxdr.server as srv
+
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme" / "ledger.db"
+    os.unlink(acme)
+    os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", acme)
+    opened = []
+    real = srv.Plane.__init__
+
+    def spy(self, config, *a, **k):
+        opened.append(k.get("tenant", DEFAULT_TENANT))
+        real(self, config, *a, **k)
+
+    monkeypatch.setattr(srv.Plane, "__init__", spy)
+    with pytest.raises(ValueError, match="same file"):
+        build_app(cfg)
+    assert "acme" not in opened
+
+
+def test_existing_tenant_folders_are_made_private(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
+        os.chmod(d, 0o755)
+    TestClient(build_app(cfg))
+    for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme", cfg.data_dir / "tenants" / "globex"):
+        assert d.stat().st_mode & 0o777 == 0o700, d
+
+
+def test_health_with_tenants_does_not_say_whether_the_judge_was_called(tmp_path):
+    def judge_detail(path, tenant):
+        cfg = _cfg(path)
+        cfg.judge_url = "http://judge.invalid"
+        if tenant:
+            add_token(cfg.tokens_path, "a", ["auditor"], tenant=tenant)
+        checks = TestClient(build_app(cfg)).get("/health").json()["checks"]
+        return {c["name"]: c["detail"] for c in checks}["judge"]
+
+    assert "not called yet" in judge_detail(tmp_path / "single", None)  # single-tenant: unchanged
+    assert "not called yet" not in judge_detail(tmp_path / "multi", "acme")
+
+
+def test_negative_control_a_query_parameter_from_a_dependency_needs_a_probe(tmp_path):
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+
+    def trace_filter(trace_id: str | None = None) -> str | None:
+        return trace_id
+
+    @app.get("/v1/steps")
+    def steps(trace_id: str | None = Depends(trace_filter)):
+        return {"steps": [r["record_id"] for r in app.state.plane.ledger if trace_id and trace_id in r["body"]]}
+
+    seeds = seed_all(client, tokens)
+    assert "no cross-tenant probe for GET /v1/steps: add one to PROBES" in sweep(client, seeds, app)

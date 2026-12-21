@@ -20,8 +20,8 @@ or ledger through any API.
 - **Where the tenant comes from**: only the authenticated bearer token. Each
   `tokens.yaml` entry may carry `tenant:`; without it the token belongs to `default`.
   No header, query or body field selects a tenant; any such value is ignored. Token
-  names stay unique across the whole file, and so do token hashes (one token cannot be
-  two entries of different tenants).
+  names stay unique across the whole file, and one token hash may not appear under
+  entries of two tenants (within one tenant the first entry wins, as before).
 - **Per-token state** (console record coalescing, the triage and case rate limits) is
   keyed by the whole token entry (name, roles, tenant), so a name moved to another
   tenant starts afresh.
@@ -39,9 +39,14 @@ or ledger through any API.
 - **Default tenant only**: the broker and event-router feeds, containment at the
   broker, the memory rollback, and verdicts from the broker feed. A business unit
   ingests over HTTP; since containment and rollback act only on steps from those
-  feeds, a business unit is alert-and-case only in this release. The event-router feed
-  never ingests this node's own `agentxdr.*` events, so an alert webhook pointed at
-  that event-router cannot carry a business unit's alert into the default ledger.
+  feeds, a business unit is alert-and-case only in this release. In enforce mode its
+  `POST /v1/check` and inline ingest still answer and record `hold`, but nothing
+  resolves those holds (verdicts come only from the broker feed), so run a business
+  unit's agents in shadow mode or treat its holds as alerts. The event-router feed skips
+  this node's own `agentxdr.alert` events without moving any counter, so an alert
+  webhook pointed at that event-router cannot carry a business unit's alert, or a count
+  of them, into the default tenant's ledger or stats (the router cursor still passes
+  them: it numbers the router's rows, not a tenant's).
 
 ## Storage
 
@@ -50,12 +55,14 @@ or ledger through any API.
 | `default` | `<data dir>/ledger.db` (unchanged) | `<data dir>/privacy.key` | `<data dir>/feeds.json` |
 | `t` | `<data dir>/tenants/t/ledger.db` | `<data dir>/tenants/t/privacy.key` | none |
 
-`<data dir>/tenants` and each tenant folder are 0700, created when the node starts
-(for each tenant the tokens file names). A tenant folder, ledger or privacy key that is
-a symbolic link, resolves outside `<data dir>/tenants/<id>`, or (with
-`AGENTXDR_STATE_ROOT`) lies off the state root is refused at start and by
-`verify-ledger --tenant`; so is a tenant ledger that is the same file as another
-tenant's (a hard link). A shared Memgraph
+`<data dir>/tenants` and each tenant folder are made 0700 when the node starts (for
+each tenant the tokens file names), whether new or already there. A tenant folder,
+ledger or privacy key that is a symbolic link, resolves outside
+`<data dir>/tenants/<id>`, or (with `AGENTXDR_STATE_ROOT`) lies off the state root is
+refused at start and by `verify-ledger --tenant`. At start, a tenant's ledger or
+privacy key that is the same file (a hard link) as the default tenant's or as any
+folder's under `tenants/` (a tenant with no tokens left included) is refused before
+anything is opened. A shared Memgraph
 keeps the default tenant's labels (`AgentDRAgent`, …) and gives tenant `t` the prefix
 `AgentDRT_<t with - as _>_`, so no query of one tenant matches, merges into or
 traverses another's nodes.
@@ -112,25 +119,29 @@ token. Then it sweeps EVERY route as each tenant:
 5. aggregates: no plain GET answer to one tenant changes while the other tenants
    ingest and open cases (a count or size carries no marker).
 
-A GET route without path parameters whose only query parameters are `limit`,
-`include_console` or `status` is probed automatically; any other route needs a
-`PROBES` entry or the sweep fails. A second sweep runs with the default tenant's node
+A GET route without path parameters whose only query parameters (its dependencies'
+included) are `limit` and `include_console` is probed automatically; any other route
+needs a `PROBES` entry or the sweep fails (the alerts and cases lists are probed with
+each status filter). A second sweep runs with the default tenant's node
 links on and holding a contained class, a memory rollback and a verdict, and checks
 that no business unit can release that class or undo that rollback. Other tests cover
 per-tenant correlation over HTTP ingest (a flagged agent in one tenant is no cascade
 parent in another), each plane's Memgraph prefix, per-tenant SIEM counters, the
-router-feed loop guard, duplicate token hashes, symlinked and hard-linked tenant state,
-counts-free health, and a browser test that signs one tenant out and another in on the
-same page and finds nothing of the first.
+router-feed loop guard, duplicate token hashes, symlinked and hard-linked tenant state
+(a retired tenant's included), 0700 on existing folders, and counts-free health. Browser
+tests sign one tenant out and another in on the same page and find nothing of the first,
+in the page or hidden in it, and check that a case export answering after sign-out is
+not saved (with a positive control that the same export answering in time is).
 
 In-suite negative controls: one shared plane (scoping reverted) fails on the feed,
 alerts, cases, records, case export and ledger export routes; a new route that reads
 the default plane fails; a new route without a probe fails; a GET route taking an id
 in its query needs a probe; a route that leaks only the default ledger's size fails
 the structural and aggregate checks; a mount fails the structural check; a refusal
-that records something fails; a route that answers 403 for a foreign id and 404 for an
-unknown one fails the existence oracle. The browser test fails against the console
-without its sign-out reset.
+that records something fails; a GET whose id filter comes from a dependency needs a
+probe; a route that answers 403 for a foreign id and 404 for an unknown one fails the
+existence oracle. The browser tests fail against the console without its sign-out
+reset and export guard.
 
 ## Not in this release
 

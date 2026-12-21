@@ -264,8 +264,11 @@ class Plane:
         node_links = tenant == DEFAULT_TENANT
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if not node_links:
-            config.tenants_dir.mkdir(mode=0o700, exist_ok=True)
-            config.tenant_dir(tenant).mkdir(mode=0o700, exist_ok=True)
+            # 0700 whether new or already there: one tenant's folder names and files are
+            # nobody else's on the host.
+            for d in (config.tenants_dir, config.tenant_dir(tenant)):
+                d.mkdir(mode=0o700, exist_ok=True)
+                os.chmod(d, 0o700)
         if key is not None:
             self.key = key
         elif config.key_path.exists():
@@ -493,7 +496,8 @@ class Plane:
                            "detail": "last call failed; tier 3 is skipped until it answers"})
         else:
             checks.append({"name": "judge", "status": "ok",
-                           "detail": f"{judge.model}" + ("" if self.engine.judge_ok else ", not called yet")})
+                           "detail": f"{judge.model}" + ("" if self.engine.judge_ok or not counts
+                                                         else ", not called yet")})
         feeds = self.feeds.stats()
         for name, label in (("broker", "broker_feed"), ("event_router", "router_feed")):
             f = feeds.get(name)
@@ -784,15 +788,33 @@ class Tenants:
         with self._lock:
             plane = self._planes.get(tenant)
             if plane is None:
-                # Its folder and files must be its own: no link, no other tenant's file.
+                # Its folder and files must be its own: no link, no other tenant's file
+                # (checked before anything is opened).
                 self.config.check_tenant_paths(tenant)
+                self._check_not_shared(tenant)
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
-                ledger = os.stat(self.config.tenant_ledger_path(tenant))
-                for other in self._planes.values():
-                    if os.path.samestat(ledger, os.stat(self.config.tenant_ledger_path(other.tenant))):
-                        raise ValueError(f"tenant {tenant}'s ledger is the same file as tenant {other.tenant}'s")
                 self._planes[tenant] = plane
             return plane
+
+    def _check_not_shared(self, tenant: str) -> None:
+        """Refuse a tenant whose ledger or privacy key is the same file (a hard link) as
+        any other tenant's on this node: the default tenant's, or any folder under
+        ``tenants/``, whether or not that tenant still has tokens."""
+        mine = self.config.tenant_dir(tenant)
+        others = [(DEFAULT_TENANT, self.config.data_dir)]
+        if self.config.tenants_dir.is_dir():
+            others += [(d.name, d) for d in self.config.tenants_dir.iterdir() if d.name != tenant]
+        for name in ("ledger.db", "privacy.key"):
+            try:
+                st = os.stat(mine / name)
+            except FileNotFoundError:
+                continue  # created fresh: it cannot be anyone else's
+            for other, d in others:
+                try:
+                    if os.path.samestat(st, os.stat(d / name)):
+                        raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s")
+                except FileNotFoundError:
+                    continue
 
     def plane_for(self, caller: TokenEntry) -> Plane:
         """The plane a request signed with ``caller`` reads and writes: its token's tenant's."""

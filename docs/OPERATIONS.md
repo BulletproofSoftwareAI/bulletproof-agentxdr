@@ -320,15 +320,16 @@ tokens:
 ```
 
 - A tenant id is 1 to 32 lower-case letters, digits and inner hyphens (`finance`,
-  `bu-emea`). Token names and token hashes stay unique across tenants. Restart
-  `agentxdr serve` after adding a tenant's first token.
+  `bu-emea`). Token names stay unique across tenants, and one token may not be listed
+  under two tenants. Restart `agentxdr serve` after adding a tenant's first token.
 - The tenant comes only from the token. No header, query or body field picks one.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
-  (`tenants/` and each tenant folder 0700). A tenant folder, ledger or key that is a
-  symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or is the same file
-  as another tenant's is refused at start. Every ledger is
+  (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
+  that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or is the
+  same file as another tenant's (a tenant with no tokens left included) is refused at
+  start. Every ledger is
   signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
   Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
   the default tenant keeps `AgentDR…`.
@@ -337,9 +338,10 @@ tokens:
   nowhere (404, or 409 for release and undo), and nothing is recorded.
 - The broker and event-router feeds, containment, the memory rollback and broker
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
-  HTTP and is alert-and-case only. The event-router feed skips this node's own
-  `agentxdr.*` events, so a webhook pointed at that event-router does not loop a
-  business unit's alerts into the default ledger.
+  HTTP and is alert-and-case only: in enforce mode its holds are recorded but nothing
+  resolves them, so run its agents in shadow mode. The event-router feed skips this
+  node's own `agentxdr.alert` events without counting them, so a webhook pointed at that
+  event-router does not loop a business unit's alerts into the default ledger or stats.
 - A business unit's alerts carry `tenant` (in the record, the webhook payload, the
   OTLP attribute `agentxdr.tenant` and the syslog `tenant=` parameter), and its
   `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows

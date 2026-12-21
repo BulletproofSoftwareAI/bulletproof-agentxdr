@@ -1026,6 +1026,7 @@ async function submitCaseNote() {
 async function exportCase() {
   const id = state.caseShown;
   if (!id) return;
+  const gen = state.gen;  // a sign-out (or another sign-in) while it downloads drops it
   $('case-export').disabled = true;
   $('case-msg').textContent = '';
   try {
@@ -1043,6 +1044,7 @@ async function exportCase() {
       try { j = JSON.parse(text); } catch { j = null; }
       throw new ActionError(detailText(j) || `HTTP ${resp.status}`);
     }
+    if (gen !== state.gen) return;
     const doc = JSON.parse(text);
     const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
     const a = el('a');
@@ -1057,6 +1059,7 @@ async function exportCase() {
       + (state.me && state.me.tenant ? ' --ledger <this tenant\'s ledger export>.' : '.');
     loadCase();
   } catch (err) {
+    if (gen !== state.gen) return;
     if (err instanceof AuthError) { signOut(err.message); return; }
     $('case-msg').textContent = 'Not exported: ' + err.message;
   } finally {
@@ -1097,11 +1100,24 @@ function resetSession() {
   state.caseNoteFor = null;
   state.caseId = null;
   state.traceWanted = null;
-  // Nothing the last token was shown stays on the page (it may have been another tenant's).
+  // Nothing the last token was shown stays on the page, not even hidden (it may have been
+  // another tenant's): every data panel, message, dialog field and the header.
   renderCaseDetail(null, 'Select a case.');
   clearStepUp();
   for (const id of ['triage-dialog', 'release-dialog', 'case-dialog', 'case-note-dialog']) if ($(id).open) $(id).close();
+  for (const id of SESSION_PANELS) $(id).replaceChildren();
+  for (const id of SESSION_TEXTS) $(id).textContent = '';
+  for (const id of ['triage-form', 'case-form', 'case-note-form', 'release-form']) $(id).reset();
 }
+
+// Panels and texts filled from a signed-in token's answers (the catalog and playbooks are
+// the node's, the same for every tenant). Each render function rebuilds its panel whole.
+const SESSION_PANELS = ['meta', 'tiles', 'sev-filter', 'status-filter', 'bulk-bar', 'alert-rows', 'case-filter',
+                        'case-list', 'session-list', 'session-head', 'timeline', 'hold-rows', 'contained', 'rollbacks',
+                        'response-rows', 'health-head', 'health-rows'];
+const SESSION_TEXTS = ['updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'triage-target',
+                       'triage-err', 'case-target', 'case-err', 'case-note-err', 'release-what', 'release-target',
+                       'release-err'];
 
 function showSignin(message) {
   if (state.timer) { clearInterval(state.timer); state.timer = null; }

@@ -16,6 +16,43 @@ jobs:
         run: |
           pip wheel --no-deps -w dist .
           python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); missing = [f for f in ('agentxdr/detect/catalog.yaml', 'agentxdr/respond/playbooks.yaml') if f not in names]; sys.exit(f'missing from wheel: {missing}' if missing else 0)"
+  # C3.5: the whole suite with AgentXDR alone. scripts/zero-siblings.sh runs it in a
+  # network namespace that has only loopback, with AGENTXDR_ZERO_SIBLINGS=1, so
+  # tests/conftest.py refuses to start if a broker, event-router, memory stack, Memgraph
+  # or judge could be reached (a setting, a package, a route off the host, a default
+  # port), and fails the run unless each module that needs one was skipped with a
+  # reason. The last two steps are negative controls: the same check must stop a run
+  # that has a sibling setting, and one that has a route off the host.
+  zero-siblings:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e . pytest
+      - name: the suite with zero siblings
+        run: bash scripts/zero-siblings.sh -q -rs
+      - name: "negative control: a sibling setting stops the run"
+        env:
+          AGENTXDR_BROKER_URL: http://127.0.0.1:8440
+        run: |
+          set +e
+          bash scripts/zero-siblings.sh -q > nc.log 2>&1; rc=$?
+          cat nc.log
+          [ "$rc" -eq 4 ] && grep -q "zero-siblings: AGENTXDR_BROKER_URL is set" nc.log
+      - name: "negative control: a route off the host stops the run"
+        env:
+          AGENTXDR_ZERO_SIBLINGS: "1"
+        run: |
+          set +e
+          python -m pytest -q > nc.log 2>&1; rc=$?
+          cat nc.log
+          [ "$rc" -eq 4 ] && grep -q "zero-siblings: a route out exists" nc.log
   # C2.6 done check: Playwright drives /console/cases at 1440 and 400 px against a node
   # run as a plain process, and the downloaded case export verifies against its ledger.
   # The test job above has no Playwright and skips this module; here a missing browser
@@ -43,8 +80,8 @@ jobs:
   # C2.2/C2.5: containment and verdicts end to end against the broker, pinned by
   # commit: the released v0.3.1, and main at the commit that adds the responder
   # role and instance ownership (tests that need those skip on v0.3.1). The test
-  # job above has no broker and skips that module, which is how standalone
-  # (alert-only) is proved; here a missing broker is a failure.
+  # zero-siblings job above has no broker and must skip that module, which is how
+  # standalone (alert-only) is proved; here a missing broker is a failure.
   contain-e2e:
     runs-on: ubuntu-latest
     strategy:

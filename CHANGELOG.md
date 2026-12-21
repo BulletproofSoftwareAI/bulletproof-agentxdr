@@ -6,6 +6,34 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3 done: the zero-sibling CI job, C3.5)
+
+- **CI job `zero-siblings`** runs the whole suite with AgentXDR alone, through
+  `scripts/zero-siblings.sh`: in a new network namespace that has only loopback, as the
+  calling user, with `AGENTXDR_ZERO_SIBLINGS=1`. With that switch, `tests/conftest.py`
+  stops the run before any test when a sibling could be reached: a broker, event-router,
+  memory, Memgraph, judge, webhook or SIEM setting is set (under `AGENTXDR_` or
+  `AGENTDR_`), or a sibling test gate is; the broker's `aab` package or the Memgraph
+  driver is importable; the kernel has a route off the host; or a sibling's default
+  loopback port answers. At the end it fails the run unless each module that needs a
+  sibling (`test_contain_e2e.py`, `test_memory_rollback_e2e.py`, `test_memgraph.py`) was
+  run, skipped with a reason, and passed no test. The job's last two steps are negative
+  controls: a run with `AGENTXDR_BROKER_URL` set, and one outside the namespace, must
+  each stop with the check's message. `tests/test_zero_siblings.py` checks the conftest on
+  small suites (each check, and that the list of sibling modules matches the tests that
+  read a sibling gate or import a sibling's package).
+- **CodeQL** (actions, JavaScript, Python) runs on pushes to main, pull requests and weekly.
+
+### Changed (docs, C3.5)
+
+- `docs/OPERATIONS.md`: the Rollout section says what shadow mode records (`would_hold`
+  holds, `not_acted` responses with `why: shadow`) and how to read it before switching,
+  and no longer suggests a per-consequence enforce switch, which does not exist (the
+  mode is node-wide). A new Siblings section lists each optional sibling, its settings
+  and what it adds, in place of a list of services AgentXDR does not use (Postgres,
+  Qdrant, n8n). The Tenants section has a table of each tenant's files.
+- README: business units, shadow mode, the Phase 3 status and the CI jobs.
+
 ### Added (Phase 3: multi-tenant business units, C3.3)
 
 - **Tenants.** A `tokens.yaml` entry may name a `tenant` (`agentxdr token create

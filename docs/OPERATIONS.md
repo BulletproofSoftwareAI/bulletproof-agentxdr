@@ -319,6 +319,16 @@ tokens:
   - {name: fin-alice, sha256: 9f86d0…, roles: [analyst], tenant: finance}
 ```
 
+Each tenant's files, under the data dir (`AGENTXDR_DATA_DIR`, `/data` in the image):
+
+| Tenant | Ledger | Privacy key | Feed cursors |
+| --- | --- | --- | --- |
+| `default` | `ledger.db` (as on a single-tenant node) | `privacy.key` | `feeds.json` |
+| `t` | `tenants/t/ledger.db` | `tenants/t/privacy.key` | none (the feeds are the default tenant's) |
+
+The node key and `tokens.yaml` stay in the data dir and serve every tenant: one node key
+signs every tenant's ledger.
+
 - A tenant id is 1 to 32 lower-case letters, digits and inner hyphens (`finance`,
   `bu-emea`). Token names stay unique across tenants, and one token may not be listed
   under two tenants. Restart `agentxdr serve` after adding a tenant's first token.
@@ -1101,11 +1111,44 @@ malformed one is skipped, counted and logged with its broker seq. `GET /v1/stats
 
 ## Rollout
 
-Start in `shadow`. Detections are written to the ledger but nothing acts. Turn
-on `enforce` per consequence class only after the shadow record shows the
-false-positive rate is acceptable — the same posture as the orchestrator hooks.
+Start in `shadow`, the default. Shadow mode records what enforce mode would do and
+does none of it:
 
-## Infra (integrated)
+- Detections and alerts are the same in both modes.
+- Every ingest answer is `allow`. `would_hold` and `reasons` show what enforce mode would
+  have held; each such inline step gets a signed `hold` record (`GET /v1/holds`), counted
+  as `would_hold` in `GET /v1/stats` (`feed_would_hold` for steps pulled from a feed).
+- A playbook's freeze or memory rollback records `outcome: not_acted` with `why`
+  including `shadow` (`GET /v1/responses`), and nothing is sent to the broker or the
+  memory bridge.
 
-Reuses the suite's service stack: Postgres (trace store at volume), Memgraph
-(graph), Qdrant (baselines), Ollama (local judge), n8n (response playbooks).
+Before switching, read that record: go through `GET /v1/holds` by reason and the
+`not_acted` steps in `GET /v1/responses`, and check each against what the agent was
+doing. Set `AGENTXDR_MODE=enforce` once the false positives are acceptable for every
+reason that would hold. The mode is node-wide (there is no per-reason or per-consequence
+switch), so a reason you are not ready to enforce means staying in shadow. After the
+change, check the `mode` that `/health` reports. Keep a node with business units in
+shadow (see [Tenants](#tenants-business-units)): their holds are recorded, but nothing
+resolves them.
+
+## Siblings
+
+AgentXDR runs alone: with none of the settings below set it ingests over its own API,
+keeps its graph in memory, and alerts on its API and console. Each sibling is optional
+and adds one thing:
+
+| Sibling | Setting | Adds |
+| --- | --- | --- |
+| authz-broker | `AGENTXDR_BROKER_URL`, `_TOKEN`, `_CONTAIN_TOKEN` | the decision feed, the hold check, containment, verdicts |
+| event-router | `AGENTXDR_ROUTER_URL`, `_TOKEN` | the routing-log feed |
+| bulletproof-memory | `AGENTXDR_MEMORY_URL`, `_KEY`, `_ROLLBACK` | memory rollback |
+| Memgraph | `AGENTXDR_MEMGRAPH_URI` (the `memgraph` extra) | a shared correlation graph |
+| Ollama | `AGENTXDR_JUDGE_URL` | the tier-3 judge |
+
+CI proves the alone case: the `zero-siblings` job runs the whole suite through
+`scripts/zero-siblings.sh`, in a network namespace with only loopback and with none of
+these settings, packages or ports present (`tests/conftest.py` checks, and stops the run
+if one is). The tests that need a sibling (`test_contain_e2e.py`,
+`test_memory_rollback_e2e.py`, `test_memgraph.py`) must be skipped with a reason; one that
+passes without its sibling fails the job. The `contain-e2e` and `memory-rollback-e2e` jobs
+then run those tests against a real broker and memory stack.

@@ -37,7 +37,6 @@ import socket
 import sys
 
 import pytest
-from _pytest.pathlib import fnmatch_ex  # pytest's own matcher for python_files and norecursedirs
 
 SWITCH = "AGENTXDR_ZERO_SIBLINGS"
 
@@ -92,6 +91,10 @@ SIBLING_MODULES = {
     "tests/test_memory_rollback_e2e.py": "bulletproof-memory stack",
     "tests/test_memgraph.py": "Memgraph",
 }
+
+# This check's own tests: they pass with or without AgentXDR working, so a pass of
+# theirs is not the "another test passed" the check asks for.
+SELF_TESTS = "tests/test_zero_siblings.py"
 
 # The name each module's skip reason must hold (any case, as words of their own), so
 # that a skip for some other reason (an empty parameter set, out of memory) is not
@@ -238,7 +241,7 @@ class _Tally:
             self.problems.append(f"{len(never)} collected tests never ran ({', '.join(never[:5])}): "
                                  "run the whole suite")
         if not self.others_passed:
-            self.problems.append("no test passed")
+            self.problems.append(f"no test passed (outside the sibling modules and {SELF_TESTS})")
 
 
 # The skip pytest makes for a parametrize with no cases, whatever its argument names.
@@ -251,10 +254,19 @@ def _names(reason: str, word: str) -> bool:
     return re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", text) is not None
 
 
+def _is_venv(path) -> bool:
+    return (path / "pyvenv.cfg").is_file() or (path / "conda-meta" / "history").is_file()
+
+
 def _test_modules(config) -> list[str]:
     """Every file under the test paths that pytest would collect as a test module: test
     paths may be globs; a file named directly is collected whatever its name; folders
-    matching ``norecursedirs`` are not entered (patterns matched as pytest matches them)."""
+    matching ``norecursedirs`` (patterns matched as pytest matches them) or holding a
+    virtual environment (``pyvenv.cfg``, ``conda-meta/history``) are not entered."""
+    # pytest's own matcher for python_files and norecursedirs; imported here, so a pytest
+    # that moves it breaks only the zero-siblings run, not every run of the suite.
+    from _pytest.pathlib import fnmatch_ex
+
     patterns = config.getini("python_files")
     skip_dirs = config.getini("norecursedirs")
     root = config.rootpath
@@ -268,7 +280,8 @@ def _test_modules(config) -> list[str]:
             for path in base.rglob("*.py") if base.is_dir() else ():
                 rel = path.relative_to(root)
                 dirs = [p for p in path.parents if p != base and base in p.parents]
-                if any(d.name == "__pycache__" or any(fnmatch_ex(p, d) for p in skip_dirs) for d in dirs):
+                if any(d.name == "__pycache__" or any(fnmatch_ex(p, d) for p in skip_dirs) or _is_venv(d)
+                       for d in dirs):
                     continue
                 if any(fnmatch_ex(p, path) for p in patterns):
                     found.add(rel.as_posix())
@@ -324,7 +337,7 @@ def pytest_runtest_logreport(report):
     if report.when == "call" or (report.when == "setup" and not report.passed):
         tally.finished.add(report.nodeid)  # reached its call, or stopped at setup
     if module not in SIBLING_MODULES:
-        if report.when == "call" and report.passed and not xfail:
+        if report.when == "call" and report.passed and not xfail and module != SELF_TESTS:
             tally.others_passed += 1
         return
     if report.when == "setup" and report.skipped and not xfail:

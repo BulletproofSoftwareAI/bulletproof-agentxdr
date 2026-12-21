@@ -2,10 +2,11 @@
 # Run the test suite with AgentXDR alone: no broker, event-router, memory stack,
 # Memgraph or judge (the CI job `zero-siblings`). The suite runs in a new network
 # namespace that has only loopback, with AGENTXDR_ZERO_SIBLINGS=1 and the caller's
-# environment, as the calling user (run by root, it stays root),
-# so tests/conftest.py refuses to start if any sibling could be reached and fails the
-# run unless every test that needs one was skipped with a reason. A run that passes
-# without the conftest's summary line (the check did not run) exits 3.
+# environment, as the calling user (run by root, it stays root), so tests/conftest.py
+# refuses to start if any sibling could be reached and fails the run unless every test
+# that needs one was skipped with a reason. Exit status is pytest's, except: 70 when
+# pytest passes without the conftest's summary line (the check did not run), and 69
+# when there is no python, or neither root nor sudo (codes pytest does not use).
 #
 #   bash scripts/zero-siblings.sh -q -rs      # arguments go to pytest
 #
@@ -14,7 +15,7 @@
 # interpreter that has agentxdr installed (default: `python` on PATH).
 set -euo pipefail
 
-python=$(command -v "${PYTHON:-python}") || { echo "zero-siblings: no ${PYTHON:-python} on PATH" >&2; exit 2; }
+python=$(command -v "${PYTHON:-python}") || { echo "zero-siblings: no ${PYTHON:-python} on PATH" >&2; exit 69; }
 # The interpreter itself, not a shim: the launcher below starts with sudo's environment.
 python=$("$python" -c 'import sys; print(sys.executable)')
 cd "$(dirname "$0")/.."
@@ -44,7 +45,7 @@ run_as_root() {
 }
 
 run_with_sudo() {
-  command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; return 2; }
+  command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; return 69; }
   # The launcher starts under sudo's reset environment; an interpreter built with a
   # shared libpython (actions/setup-python's) needs LD_LIBRARY_PATH to start at all.
   local pre=()
@@ -68,6 +69,6 @@ set -e
 
 if [ "$rc" -eq 0 ] && ! grep -qxF "$SUMMARY" "$log"; then
   echo "zero-siblings: pytest passed, but the zero-siblings check did not report (was tests/conftest.py loaded?)" >&2
-  rc=3
+  rc=70
 fi
 exit "$rc"

@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e . pytest
-      # The script exits 3 if the suite passes without the conftest's summary line.
+      # The script exits 70 if the suite passes without the conftest's summary line.
       - name: the suite with zero siblings
         run: bash scripts/zero-siblings.sh -q -rs
       - name: "negative control: a sibling setting stops the run"

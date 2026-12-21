@@ -180,7 +180,8 @@ def test_each_real_sibling_module_skips_with_a_reason_that_names_its_sibling():
 
 def test_the_module_inventory_follows_globs_files_and_norecursedirs(tmp_path):
     for name in ("tests/test_a.py", "tests/sub/test_b.py", "tests/build/test_c.py", "tests/helper.py",
-                 "tests/.hidden/test_d.py", "extra/check_e.py", "solo.py"):
+                 "tests/.hidden/test_d.py", "extra/check_e.py", "solo.py", "tests/env/pyvenv.cfg",
+                 "tests/env/lib/test_f.py", "tests/conda/conda-meta/history", "tests/conda/test_g.py"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("", encoding="utf-8")
     ini = {"python_files": ["test_*.py", "*_test.py"], "norecursedirs": ["build", ".*"],
@@ -263,7 +264,13 @@ def test_a_sibling_module_that_is_not_skipped_fails_the_run(tmp_path, files):
 def test_a_run_where_no_test_passes_fails(tmp_path):
     rc, out = run(tmp_path, SKIPPING)
     assert rc != 0, out
-    assert "zero-siblings: no test passed" in out
+    assert "zero-siblings: no test passed (outside the sibling modules and tests/test_zero_siblings.py)" in out
+
+
+def test_a_pass_of_the_checks_own_tests_does_not_count(tmp_path):
+    rc, out = run(tmp_path, {**SKIPPING, "tests/test_zero_siblings.py": "def test_guard():\n    pass\n"})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: no test passed (outside the sibling modules" in out
 
 
 SKIP_CALL = '''import pytest

@@ -70,7 +70,14 @@ cosign verify ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:0.4.9 \
 
 Alone, AgentXDR ingests over its own API. Point it at a broker, event-router, an Ollama
 judge or an alert webhook in `~/agentxdr/.env` (see [docs/OPERATIONS.md](docs/OPERATIONS.md));
-each is optional, and `/health` reports it as `off`, `ok` or `degraded`.
+each is optional, and `/health` reports it as `off`, `ok` or `degraded`. CI's
+`zero-siblings` job runs the whole suite with no sibling reachable
+([Siblings](docs/OPERATIONS.md#siblings)).
+
+It starts in `shadow` mode: it detects, alerts and records what it would hold or contain,
+and never holds a step, freezes an agent or rolls back memory on its own until you set
+`AGENTXDR_MODE=enforce` (memory rollback also needs `AGENTXDR_MEMORY_ROLLBACK=experimental`
+and a memory link). Read the shadow record first ([Rollout](docs/OPERATIONS.md#rollout)).
 
 ## Quick start (from source)
 
@@ -96,6 +103,21 @@ curl -s localhost:8701/v1/ingest/router -H "Authorization: Bearer $INGEST_TOKEN"
 curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 ```
 
+## Business units (unreleased)
+
+One node can serve several business units. A token names its tenant, and every `/v1`
+request reads and writes only that tenant's ledger, alerts, triage, holds and cases:
+
+```bash
+.venv/bin/agentxdr token create --name fin-alice --role analyst --tenant finance
+```
+
+Tenant `finance` keeps its ledger and privacy key in `<data dir>/tenants/finance/`; a
+token without a tenant belongs to `default`, so a node whose tokens name none is
+unchanged. Feeds, containment and memory rollback stay with the default tenant, so run a
+node with business units in shadow mode. Details: [Tenants](docs/OPERATIONS.md#tenants-business-units)
+and the design, [docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md](docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md).
+
 ## Status
 
 | Phase | What | Where |
@@ -103,7 +125,7 @@ curl -s localhost:8701/v1/ledger/verify -H "Authorization: Bearer $READ_TOKEN"
 | 0 | Collector, canonical schema, signed ledger, read-only console, token auth, content minimization — **shipped** | `src/agentxdr/` |
 | 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow-only** | `graph/`, `detect/`, `alerts.py`, `console/` |
 | 2 | Response via broker freeze/escalations, memory rollback through the memory bridge (unreleased) | `respond/` |
-| 3 | A2A/delegation detections (six catalog rows, unreleased), SIEM federation (OTLP and syslog alert export, unreleased), forensic replay (`agentxdr replay`, unreleased), multi-tenant business units (per-tenant ledgers and planes, unreleased) | `detect/`, `siem.py`, `replay.py`, `tenancy.py` |
+| 3 | **Done on main, unreleased:** A2A/delegation detections (six catalog rows), SIEM federation (OTLP and syslog alert export), forensic replay (`agentxdr replay`), multi-tenant business units (per-tenant ledgers and planes), and the `zero-siblings` CI job | `detect/`, `siem.py`, `replay.py`, `tenancy.py`, `tests/conftest.py` |
 
 Released: **0.4.9** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume; 0.4.9: `install.sh --tokens-out FILE` writes new tokens to a 0600 file instead of printing them, and the installer and the node check the data volume more strictly) — see [CHANGELOG.md](CHANGELOG.md).
 
@@ -114,3 +136,15 @@ Design rationale and the full PRD: the AgentXDR PRD doc (see `docs/PRD.md`).
 ```bash
 .venv/bin/python -m pytest -q
 ```
+
+Tests that need a sibling (a broker, the memory stack, Memgraph) or Playwright skip, with
+the reason, when it is missing. CI runs:
+
+| Job | What |
+| --- | --- |
+| `test` | the suite, and that the wheel ships the detection catalog and playbooks |
+| `zero-siblings` | the whole suite with AgentXDR alone (`bash scripts/zero-siblings.sh -q -rs`, Linux with sudo): no sibling setting, package, interface, route off the host or default port, and every sibling test skipped with a reason; then two negative controls that must stop it |
+| `console-browser` | the console in Chromium at 1440 and 400 px |
+| `contain-e2e` | containment against two pinned authz-broker commits |
+| `memory-rollback-e2e` | memory rollback against a throwaway bulletproof-memory stack |
+| CodeQL (own workflow) | code scanning for actions, JavaScript/TypeScript and Python |

@@ -6,6 +6,52 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3 done: the zero-sibling CI job, C3.5)
+
+- **CI job `zero-siblings`** runs the whole suite with AgentXDR alone, through
+  `scripts/zero-siblings.sh`: in a new network namespace that has only loopback, as the
+  calling user and with the caller's environment, with `AGENTXDR_ZERO_SIBLINGS=1`. With
+  that switch, `tests/conftest.py` stops the run before any test when a partial run is
+  asked for (paths, `-k`, `-m`, `--deselect`, `--ignore`, `--ignore-glob`, `--lf`,
+  `--ff`, `--sw`, `--sw-skip`, `--sw-reset`, `--collect-only`, `--setup-only`,
+  `--setup-plan`, `-o`, `-c`, `--rootdir`, `--confcutdir`, a run from a subfolder, a
+  config file other than `pyproject.toml`, or pytest's discovery settings narrowed), or
+  when a sibling could be reached: any setting the node reads for a broker,
+  event-router, memory bridge, Memgraph, judge, webhook, SIEM or feed is present, even
+  empty (under `AGENTXDR_` or `AGENTDR_`), or a sibling test gate is; the broker's `aab`
+  package or the Memgraph driver is importable; an interface besides loopback is up or
+  the kernel has a route off the host; or a sibling's default port answers on IPv4 or
+  IPv6 loopback. At the end it fails the run unless each module that needs a sibling
+  (`tests/test_contain_e2e.py`, `tests/test_memory_rollback_e2e.py`,
+  `tests/test_memgraph.py`) was skipped at collection or setup with its own
+  missing-dependency message (`authz-broker not installed`, `no memory stack`, `set
+  AGENTXDR_TEST_MEMGRAPH_URI`; not pytest's empty-parameter-set skip), and ran no test
+  (one that reaches its body, fails in setup, or is an xfail, counts as run); every test
+  module under the test paths was collected; every collected test reached its call or
+  stopped at setup, none deselected; and another test, not one of the check's own,
+  passed. The script exits 70 if pytest passes without the check's summary line. The
+  job's last two steps are negative controls: a run with `AGENTXDR_BROKER_URL` set, and
+  one outside the namespace, must each stop with the check's message.
+  `tests/test_zero_siblings.py` checks the rules on small suites, that every setting the
+  node reads is sorted as a sibling's or the node's own, and that the list of sibling
+  modules matches the tests that read a sibling gate or import a sibling's package.
+
+### Added (CI)
+
+- **CodeQL** (actions, JavaScript/TypeScript, Python) on pushes to main, pull requests
+  to main and weekly. On a private repository the analysis is skipped unless the
+  repository variable `CODEQL_ON_PRIVATE` is `true` (it needs Advanced Security there).
+
+### Changed (docs, C3.5)
+
+- `docs/OPERATIONS.md`: the Rollout section says what shadow mode records (`would_hold`
+  holds, `not_acted` responses with `why: shadow`) and how to read it before switching,
+  and no longer suggests a per-consequence enforce switch, which does not exist (the
+  mode is node-wide). A new Siblings section lists each optional sibling, its settings
+  and what it adds, in place of a list of services AgentXDR does not use (Postgres,
+  Qdrant, n8n). The Tenants section has a table of each tenant's files.
+- README: business units, shadow mode, the Phase 3 status and the CI jobs.
+
 ### Added (Phase 3: multi-tenant business units, C3.3)
 
 - **Tenants.** A `tokens.yaml` entry may name a `tenant` (`agentxdr token create

@@ -30,8 +30,9 @@ log = logging.getLogger("agentxdr.feeds")
 
 MAX_PAGES_PER_TICK = 50
 MAX_KNOWN_DECISIONS = 50_000
-#: The event types this node emits (its alert webhook's ``agentxdr.alert``); the router
-#: feed skips them without counting them.
+#: The event types this node emits (its alert webhook's ``agentxdr.alert``). A row of one
+#: of these types is skipped only when ``own_alert`` recognises it as an exact copy of an
+#: alert this node sent; any other row is mapped as a step, whatever its type.
 OWN_EVENT_TYPES = frozenset({"agentxdr.alert"})
 #: A mapper's answer for a row to pass over silently (not ingested, not "ignored").
 SKIP = object()
@@ -80,12 +81,13 @@ class FeedPuller:
 
         self._feeds.append(Feed("broker", "seq", lambda c: fetch_broker_feed(client, base_url, token, c), mapper))
 
-    def add_router(self, client: httpx.Client, base_url: str, token: str | None) -> None:
+    def add_router(self, client: httpx.Client, base_url: str, token: str | None,
+                   own_alert: Callable[[dict[str, Any]], bool] | None = None) -> None:
         def mapper(row: dict[str, Any]) -> AgentEvent | None:
             # This node's own output relayed back (its alert webhook pointed at the same
             # event-router): never a step. With tenants (C3.3), ingesting it would put a
             # business unit's alert into the default tenant's ledger.
-            if row.get("type") in OWN_EVENT_TYPES:
+            if row.get("type") in OWN_EVENT_TYPES and own_alert is not None and own_alert(row):
                 return SKIP
             return from_routing_row(row)
 

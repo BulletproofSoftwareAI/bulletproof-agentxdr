@@ -47,7 +47,7 @@ const CASES_PATH = /\/cases\/?$/;
 
 const state = { sevFilter: 'all', statusFilter: 'all', trace: null, tab: 'alerts', data: null, timer: null, gen: 0,
                 me: null, selected: new Set(), triageIds: null, releaseClass: null, undoId: null,
-                signinSeq: 0, caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
+                signinSeq: 0, session: 0, caseFilter: 'open', caseId: null, caseShown: null, caseShownStatus: null, caseFrom: null, caseNoteMode: null, caseNoteFor: null,
                 traceWanted: null };
 
 const $ = (id) => document.getElementById(id);
@@ -72,6 +72,9 @@ function shortTime(ts) {
 }
 
 class AuthError extends Error {}
+// An answer to a request made before the last sign-out: dropped unseen (it may be another
+// tenant's, and its 401 must not sign out whoever is signed in now).
+class StaleSession extends Error {}
 // A request the node refused (4xx/5xx) while signed in; its detail is shown, the session stays.
 class ActionError extends Error {}
 
@@ -93,15 +96,19 @@ function detailText(j) {
 // A write the console makes on a person's behalf (triage, release). Only a 401
 // ends the session; any other refusal is shown where the person acted.
 async function act(path, body) {
+  const sess = state.session;
   let resp;
   try {
     resp = await KIT.send('POST', path, { token: SESSION.token(), body });
   } catch (err) {
+    if (sess !== state.session) throw new StaleSession();
     if (err instanceof KIT.NetworkError) throw new ActionError('the node did not answer');
     throw err;
   }
+  if (sess !== state.session) throw new StaleSession();
   if (resp.status === 401) throw new AuthError('Token rejected.');
   const j = await resp.json().catch(() => null);
+  if (sess !== state.session) throw new StaleSession();
   if (!resp.ok) throw new ActionError(detailText(j) || `HTTP ${resp.status}`);
   return j;
 }
@@ -373,14 +380,17 @@ function renderBulk(shown) {
 async function bulkAcknowledge() {
   const ids = [...state.selected];
   if (!ids.length || ids.length > BULK_MAX) return;
+  const sess = state.session;
   try {
     const r = await act('/v1/alerts/triage', { alert_ids: ids, status: 'acknowledged' });
     state.selected.clear();
     const n = (r.triaged || []).filter((x) => x.recorded).length;
     await load();
+    if (sess !== state.session) return;
     const m = $('bulk-msg');
     if (m) m.textContent = `Acknowledged ${ids.length} (${n} recorded).`;
   } catch (err) {
+    if (err instanceof StaleSession) return;
     if (err instanceof AuthError) { signOut(err.message); return; }
     const m = $('bulk-msg');
     if (m) m.textContent = 'Not recorded: ' + err.message;
@@ -414,6 +424,7 @@ async function submitTriage() {
     $('triage-dialog').close();
     load();
   } catch (err) {
+    if (err instanceof StaleSession) return;
     if (err instanceof AuthError) { $('triage-dialog').close(); signOut(err.message); return; }
     $('triage-err').textContent = 'Not recorded: ' + err.message;
   } finally {
@@ -734,6 +745,7 @@ async function submitRelease() {
     $(rollbackId ? 'rollbacks-msg' : 'responses-msg').textContent = `${rollbackId || r.agent_class}: ${r.outcome}.`;
     load();
   } catch (err) {
+    if (err instanceof StaleSession) return;
     if (err instanceof AuthError) { clearStepUp(); $('release-dialog').close(); signOut(err.message); return; }
     $('release-err').textContent = (rollbackId ? 'Not undone: ' : 'Not released: ') + err.message;
   } finally {
@@ -959,6 +971,7 @@ async function submitCase() {
   if (!title || title.length > CASE_TITLE_MAX) { $('case-err').textContent = `Give the case a title of up to ${CASE_TITLE_MAX} characters.`; return; }
   if (note.length > CASE_NOTE_MAX) { $('case-err').textContent = `The note is at most ${CASE_NOTE_MAX} characters.`; return; }
   $('case-save').disabled = true;
+  const sess = state.session;
   try {
     const r = await act('/v1/cases', { title, alert_ids: from.alert_ids, trace_ids: from.trace_ids, ...(note ? { note } : {}) });
     $('case-dialog').close();
@@ -967,8 +980,10 @@ async function submitCase() {
     state.caseId = r.case.case_id;
     selectTab('cases');
     await load();
+    if (sess !== state.session) return;
     $('case-msg').textContent = 'Case opened.';
   } catch (err) {
+    if (err instanceof StaleSession) return;
     if (err instanceof AuthError) { $('case-dialog').close(); signOut(err.message); return; }
     $('case-err').textContent = 'Not opened: ' + err.message;
   } finally {
@@ -1003,6 +1018,7 @@ async function submitCaseNote() {
   if (mode === 'note' && !text) { $('case-note-err').textContent = 'Write a note first.'; return; }
   if (text.length > CASE_NOTE_MAX) { $('case-note-err').textContent = `At most ${CASE_NOTE_MAX} characters.`; return; }
   $('case-note-save').disabled = true;
+  const sess = state.session;
   try {
     if (mode === 'note') {
       await act(`/v1/cases/${encodeURIComponent(id)}/notes`, { text });
@@ -1013,8 +1029,10 @@ async function submitCaseNote() {
     // Keep the case in view whatever the filter, so the message is about the case shown.
     if (mode !== 'note' && state.caseFilter !== 'all') state.caseFilter = 'all';
     await load();
+    if (sess !== state.session) return;
     $('case-msg').textContent = mode === 'note' ? 'Note added.' : mode === 'close' ? 'Case closed.' : 'Case reopened.';
   } catch (err) {
+    if (err instanceof StaleSession) return;
     if (err instanceof AuthError) { $('case-note-dialog').close(); signOut(err.message); return; }
     $('case-note-err').textContent = 'Not recorded: ' + err.message;
   } finally {
@@ -1026,7 +1044,7 @@ async function submitCaseNote() {
 async function exportCase() {
   const id = state.caseShown;
   if (!id) return;
-  const gen = state.gen;  // a sign-out (or another sign-in) while it downloads drops it
+  const sess = state.session;  // a sign-out while it downloads drops it (a refresh does not)
   $('case-export').disabled = true;
   $('case-msg').textContent = '';
   try {
@@ -1044,7 +1062,7 @@ async function exportCase() {
       try { j = JSON.parse(text); } catch { j = null; }
       throw new ActionError(detailText(j) || `HTTP ${resp.status}`);
     }
-    if (gen !== state.gen) return;
+    if (sess !== state.session) return;
     const doc = JSON.parse(text);
     const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
     const a = el('a');
@@ -1059,7 +1077,7 @@ async function exportCase() {
       + (state.me && state.me.tenant ? ' --ledger <this tenant\'s ledger export>.' : '.');
     loadCase();
   } catch (err) {
-    if (gen !== state.gen) return;
+    if (sess !== state.session) return;
     if (err instanceof AuthError) { signOut(err.message); return; }
     $('case-msg').textContent = 'Not exported: ' + err.message;
   } finally {
@@ -1089,6 +1107,8 @@ function openSession(trace) {
 }
 
 function resetSession() {
+  state.session += 1;  // answers to anything asked before this are dropped
+  state.signinSeq += 1;  // and a sign-in still in flight does not finish
   state.data = null;
   state.me = null;
   state.selected.clear();
@@ -1113,9 +1133,10 @@ function resetSession() {
 // Panels and texts filled from a signed-in token's answers (the catalog and playbooks are
 // the node's, the same for every tenant). Each render function rebuilds its panel whole.
 const SESSION_PANELS = ['meta', 'tiles', 'sev-filter', 'status-filter', 'bulk-bar', 'alert-rows', 'case-filter',
-                        'case-list', 'session-list', 'session-head', 'timeline', 'hold-rows', 'contained', 'rollbacks',
+                        'case-list', 'session-list', 'session-head', 'timeline', 'holds-head', 'hold-rows', 'contained',
+                        'rollbacks',
                         'response-rows', 'health-head', 'health-rows'];
-const SESSION_TEXTS = ['updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'triage-target',
+const SESSION_TEXTS = ['catalog-head', 'playbooks-head', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'triage-target',
                        'triage-err', 'case-target', 'case-err', 'case-note-err', 'release-what', 'release-target',
                        'release-err'];
 
@@ -1152,14 +1173,10 @@ async function load() {
               cases: (cases.cases || []).map((c) => ({ ...c, alert_ids: c.alert_ids || [], trace_ids: c.trace_ids || [] })) };
   } catch (err) {
     if (gen !== state.gen) return;
-    if (err instanceof AuthError) { SESSION.end(); showSignin(err.message); return; }
+    if (err instanceof AuthError) { signOut(err.message); return; }
     $('updated').textContent = 'refresh failed: ' + err.message;
-    if (!state.data) {
-      // Signed in but the first load failed: end the session and record why.
-      recordSignout(SESSION.token(), 'error');
-      SESSION.end();
-      showSignin('Could not reach the node: ' + err.message);
-    }
+    // Signed in but the first load failed: end the session (recording why) and clear it.
+    if (!state.data) signOut('Could not reach the node: ' + err.message, 'error');
     return;
   }
   if (gen !== state.gen) return;

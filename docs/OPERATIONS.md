@@ -338,10 +338,12 @@ tokens:
   nowhere (404, or 409 for release and undo), and nothing is recorded.
 - The broker and event-router feeds, containment, the memory rollback and broker
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
-  HTTP and is alert-and-case only: in enforce mode its holds are recorded but nothing
-  resolves them, so run its agents in shadow mode. The event-router feed skips this
-  node's own `agentxdr.alert` events without counting them, so a webhook pointed at that
-  event-router does not loop a business unit's alerts into the default ledger or stats.
+  HTTP and is alert-and-case only. The mode is node-wide, and on an enforce-mode node a
+  business unit's holds are recorded but nothing resolves them, so run a node with
+  business units in shadow mode. The event-router feed skips an `agentxdr.alert` row only
+  when it is an exact copy of an alert this node sent, without counting it, so a webhook
+  pointed at that event-router does not loop a business unit's alerts into the default
+  ledger or stats; with tenants, `/v1/stats` leaves out the feed cursors.
 - A business unit's alerts carry `tenant` (in the record, the webhook payload, the
   OTLP attribute `agentxdr.tenant` and the syslog `tenant=` parameter), and its
   `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows

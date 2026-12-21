@@ -309,6 +309,28 @@ class Config:
             check_state_root(root, {"tenant folder": d, "tenant ledger": d / "ledger.db",
                                     "tenant privacy key": d / "privacy.key"})
 
+    def check_tenant_files_unshared(self, tenant: str) -> None:
+        """Refuse a tenant (the default one included) whose ledger or privacy key is the
+        same file (a hard link) as another tenant's on this node: the default tenant's, or
+        any folder's under the tenants folder, whether or not that tenant still has tokens.
+        ``ValueError``. Run before anything is opened."""
+        mine = self.tenant_dir(tenant)
+        others = [] if tenant == DEFAULT_TENANT else [(DEFAULT_TENANT, self.data_dir)]
+        if self.tenants_dir.is_dir():
+            others += [(d.name, d) for d in sorted(self.tenants_dir.iterdir()) if d.name != tenant and d.is_dir()]
+        for name in ("ledger.db", "privacy.key"):
+            try:
+                st = os.stat(mine / name)
+            except FileNotFoundError:
+                continue  # created fresh: it cannot be anyone else's
+            for other, d in others:
+                try:
+                    same = os.path.samestat(st, os.stat(d / name))
+                except FileNotFoundError:
+                    continue
+                if same:
+                    raise ValueError(f"tenant {tenant}'s {name} is the same file as tenant {other}'s")
+
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"
 

@@ -127,7 +127,15 @@ def test_the_next_tenant_signed_in_sees_nothing_of_the_last(browser, node):
 
     page.click("#signout")
     page.wait_for_selector("#signin:not([hidden])")
-    # Signed out: nothing of acme's is left in the page, not even in the hidden app.
+    # Signed out: nothing of acme's is left in the page, not even in the hidden app, and no
+    # panel keeps a count (a number carries no acme string).
+    filled = page.evaluate("""() => ['meta', 'tiles', 'alert-rows', 'case-list', 'session-list', 'session-head',
+        'timeline', 'holds-head', 'hold-rows', 'contained', 'rollbacks', 'response-rows', 'health-head',
+        'health-rows', 'updated', 'session-count', 'case-msg', 'responses-msg', 'rollbacks-msg', 'case-facts',
+        'case-notes', 'case-timeline']
+        .filter((id) => document.getElementById(id).textContent.trim() !== ''
+                        && !(id === 'case-notes' && document.getElementById(id).textContent.trim() === 'Select a case.'))""")
+    assert filled == [], filled
     html = page.content()
     for secret in (ACME_TITLE, ACME_TRACE, ACME_AGENT, "zqacmezq", "tenant: acme"):
         assert secret not in html, secret
@@ -187,4 +195,34 @@ def test_control_an_export_that_answers_in_time_is_downloaded(browser, node):
     page.wait_for_function("() => document.querySelector('#case-msg').textContent.startsWith('Exported')")
     page.wait_for_timeout(1000)
     assert len(downloads) == 1 and downloads[0].startswith("agentxdr-case-"), downloads
+    ctx.close()
+
+
+def test_a_late_refusal_of_the_last_tenants_triage_does_not_sign_out_the_next(browser, node):
+    """acme submits a triage; before it answers, acme signs out and globex signs in. The
+    late answer (here a 401) belongs to acme's session: globex stays signed in and sees no
+    message of acme's."""
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = ctx.new_page()
+    page.goto(node["base"] + "/console")
+    _sign_in(page, node, "acme")
+    page.wait_for_selector("#alert-rows button:has-text('Triage')")
+    held = []
+    page.route("**/v1/alerts/*/triage", lambda route: held.append(route))
+    page.click("#alert-rows button:has-text('Triage')")
+    page.wait_for_selector("#triage-dialog[open]")
+    page.fill("#triage-note", "acme triage note zqacmezq")
+    page.click("#triage-save")
+    page.wait_for_function("() => document.querySelector('#triage-save').disabled")
+    assert held, "the triage request was not made"
+    page.keyboard.press("Escape")  # the dialog closes; the request is still in flight
+    page.wait_for_selector("#triage-dialog:not([open])", state="attached")
+    page.click("#signout")
+    page.wait_for_selector("#signin:not([hidden])")
+    _sign_in(page, node, "globex")
+    held[0].fulfill(status=401, json={"detail": "token rejected"})
+    page.wait_for_timeout(1000)
+    assert page.is_visible("#app") and not page.is_visible("#signin")
+    assert "zqacmezq" not in page.content()
+    assert page.inner_text("#triage-err") == ""
     ctx.close()

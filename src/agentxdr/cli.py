@@ -71,6 +71,7 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         return 2
     try:
         config.check_tenant_paths(tenant)
+        config.check_tenant_files_unshared(tenant)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

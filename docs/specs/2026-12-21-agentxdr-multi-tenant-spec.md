@@ -39,14 +39,19 @@ or ledger through any API.
 - **Default tenant only**: the broker and event-router feeds, containment at the
   broker, the memory rollback, and verdicts from the broker feed. A business unit
   ingests over HTTP; since containment and rollback act only on steps from those
-  feeds, a business unit is alert-and-case only in this release. In enforce mode its
-  `POST /v1/check` and inline ingest still answer and record `hold`, but nothing
-  resolves those holds (verdicts come only from the broker feed), so run a business
-  unit's agents in shadow mode or treat its holds as alerts. The event-router feed skips
-  this node's own `agentxdr.alert` events without moving any counter, so an alert
-  webhook pointed at that event-router cannot carry a business unit's alert, or a count
-  of them, into the default tenant's ledger or stats (the router cursor still passes
-  them: it numbers the router's rows, not a tenant's).
+  feeds, a business unit is alert-and-case only in this release. The mode is
+  node-wide: on an enforce-mode node a business unit's `POST /v1/check` and inline ingest
+  still answer and record `hold`, but nothing resolves those holds (verdicts come only
+  from the broker feed), so a node with business units should run in shadow mode, or
+  treat their holds as alerts.
+- **Router loop guard**: the node remembers (by digest, bounded, rebuilt from the
+  ledgers at start) every alert it sent to its webhook, every tenant's. The event-router
+  feed skips a row of type `agentxdr.alert` only when its payload is an exact copy of
+  one of those, and moves no counter for it; any other row, whatever its type, is mapped
+  as a step as before. So a webhook pointed at that event-router cannot carry a
+  business unit's alert, or a count of them, into the default tenant's ledger or stats.
+  With tenants, `/v1/stats` leaves out the feed cursors (the router cursor passes those
+  rows too).
 
 ## Storage
 
@@ -62,7 +67,8 @@ ledger or privacy key that is a symbolic link, resolves outside
 refused at start and by `verify-ledger --tenant`. At start, a tenant's ledger or
 privacy key that is the same file (a hard link) as the default tenant's or as any
 folder's under `tenants/` (a tenant with no tokens left included) is refused before
-anything is opened. A shared Memgraph
+anything is opened, the default tenant's own files checked first; `verify-ledger
+--tenant` runs the same check. (SQLite's `-wal`/`-journal` side files are not checked.) A shared Memgraph
 keeps the default tenant's labels (`AgentDRAgent`, …) and gives tenant `t` the prefix
 `AgentDRT_<t with - as _>_`, so no query of one tenant matches, merges into or
 traverses another's nodes.
@@ -122,16 +128,22 @@ token. Then it sweeps EVERY route as each tenant:
 A GET route without path parameters whose only query parameters (its dependencies'
 included) are `limit` and `include_console` is probed automatically; any other route
 needs a `PROBES` entry or the sweep fails (the alerts and cases lists are probed with
-each status filter). A second sweep runs with the default tenant's node
+each status filter), and a registered probe set must send every extra query parameter
+its route reads. The unknown-id comparison swaps ids in paths, bodies and queries. A second sweep runs with the default tenant's node
 links on and holding a contained class, a memory rollback and a verdict, and checks
 that no business unit can release that class or undo that rollback. Other tests cover
 per-tenant correlation over HTTP ingest (a flagged agent in one tenant is no cascade
 parent in another), each plane's Memgraph prefix, per-tenant SIEM counters, the
-router-feed loop guard, duplicate token hashes, symlinked and hard-linked tenant state
-(a retired tenant's included), 0700 on existing folders, and counts-free health. Browser
+router-feed loop guard (an exact copy of a sent alert is skipped, also after a restart;
+a forged or doctored row typed as an alert is still a step; without a webhook nothing is
+skipped), duplicate token hashes, symlinked and hard-linked tenant state (the default
+tenant's and a retired tenant's included, and in `verify-ledger`), 0700 on existing
+folders, feed cursors left out of stats with tenants, and counts-free health. Browser
 tests sign one tenant out and another in on the same page and find nothing of the first,
-in the page or hidden in it, and check that a case export answering after sign-out is
-not saved (with a positive control that the same export answering in time is).
+in the page or hidden in it (no panel keeps even a count); check that a case export
+answering after sign-out is not saved (with a positive control that the same export
+answering in time is); and that a late 401 to the first tenant's triage neither signs out
+the second nor shows them anything.
 
 In-suite negative controls: one shared plane (scoping reverted) fails on the feed,
 alerts, cases, records, case export and ledger export routes; a new route that reads
@@ -140,8 +152,9 @@ in its query needs a probe; a route that leaks only the default ledger's size fa
 the structural and aggregate checks; a mount fails the structural check; a refusal
 that records something fails; a GET whose id filter comes from a dependency needs a
 probe; a route that answers 403 for a foreign id and 404 for an unknown one fails the
-existence oracle. The browser tests fail against the console without its sign-out
-reset and export guard.
+existence oracle; a registered probe set that never sends a route's id query parameter
+fails. The browser tests fail against the previous rounds' consoles (without the full
+sign-out reset, the export guard, or the session guard on late answers).
 
 ## Not in this release
 

@@ -266,9 +266,7 @@ class Plane:
         if not node_links:
             # 0700 whether new or already there: one tenant's folder names and files are
             # nobody else's on the host.
-            for d in (config.tenants_dir, config.tenant_dir(tenant)):
-                d.mkdir(mode=0o700, exist_ok=True)
-                os.chmod(d, 0o700)
+            config.secure_tenant_dir(tenant)
         if key is not None:
             self.key = key
         elif config.key_path.exists():
@@ -1181,7 +1179,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # A human's call, with step-up: unfreeze at the broker, recorded as a signed response
         # naming the caller and the step-up reason.
         if "reason" in body:
-            # Through 0.4.5 the reason was a top-level field; it is now the step-up's.
+            # Through 0.4.9 the reason was a top-level field; it is now the step-up's.
             if body.get("step_up") is None:
                 stepped_up(caller, None)  # 403 step-up required
             raise HTTPException(422, "the reason is step_up.reason; drop the top-level reason field")

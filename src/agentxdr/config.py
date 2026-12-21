@@ -315,10 +315,34 @@ class Config:
     def secure_tenant_dir(self, tenant: str) -> None:
         """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
         other account can swap an entry between the checks and the opening. Run after
-        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow."""
-        for d in (self.tenants_dir, self.tenant_dir(tenant)):
-            d.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
+        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow.
+
+        Each folder is opened first (never through a symbolic link, the tenant's from its
+        open parent) and must belong to the account this node runs as; the mode is then set
+        on what was opened, so a folder swapped in since the checks is never changed.
+        ``ValueError`` otherwise."""
+        parent: int | None = None
+        try:
+            for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                except OSError as err:
+                    raise ValueError(f"{d} cannot be opened as a folder of this node's own: "
+                                     f"{type(err).__name__}: {err.strerror}") from None
+                if parent is not None:
+                    os.close(parent)
+                parent = fd
+                if os.fstat(fd).st_uid != os.geteuid():
+                    raise ValueError(f"{d} belongs to another account; a tenant's folder must belong to "
+                                     f"the account the node runs as")
+                os.fchmod(fd, 0o700)
+        finally:
+            if parent is not None:
+                os.close(parent)
 
     def check_tenant_files_unshared(self, tenant: str, multi_tenant: bool = True) -> None:
         """Refuse a tenant whose folder or state (ledger, SQLite side files, privacy key)

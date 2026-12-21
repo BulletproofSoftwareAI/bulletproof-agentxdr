@@ -36,6 +36,7 @@ from typing import Any, Callable
 import httpx
 import pytest
 import yaml
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 import agentxdr.server as server_mod
@@ -177,6 +178,8 @@ class Probe:
     params: dict[str, str] = field(default_factory=dict)
     body: Any = None
     query: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
     #: Ids of the OTHER tenant this probe names; the existence oracle swaps each for an id
     #: that exists nowhere and expects the same answer.
     foreign: tuple[str, ...] = ()
@@ -251,9 +254,16 @@ def _query_params(app, method: str, path: str) -> set[str]:
                 stack.extend(d.dependencies)
     return names
 
+
+#: How an input read past FastAPI's parameters (a raw ``Request``) is named: no probe can be
+#: shown to send it, so a route or dependency that takes one fails the sweep.
+RAW_REQUEST = "raw request"
+
+
 def _other_inputs(app, method: str, path: str) -> set[str]:
     """Every body, header (but the bearer token) and cookie input the route reads, its
-    dependencies' included: a route with any needs a probe that sends them."""
+    dependencies' included: a route with any needs a probe that sends them. A raw
+    ``Request`` counts too, except in scoped() and role(), which read only the bearer."""
     names = set()
     for r in app.routes:
         if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
@@ -264,8 +274,17 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
                 names |= {f"header {p.alias or p.name}" for p in d.header_params
                           if (p.alias or p.name).lower() != "authorization"}
                 names |= {f"cookie {p.alias or p.name}" for p in d.cookie_params}
+                if ((d.request_param_name or d.http_connection_param_name)
+                        and not getattr(d.call, "__qualname__", "").startswith(("scoped.<locals>.", "role.<locals>."))):
+                    names.add(RAW_REQUEST)
                 stack.extend(d.dependencies)
     return names
+
+
+def _sent_inputs(probe: Probe) -> set[str]:
+    """The header and cookie inputs ``probe`` sends, named as :func:`_other_inputs` names them
+    (header names in lower case: they match in any case)."""
+    return {f"header {h.lower()}" for h in probe.headers} | {f"cookie {c}" for c in probe.cookies}
 
 
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
@@ -368,7 +387,10 @@ def _call(client: TestClient, me: Seed, method: str, path: str, probe: Probe):
     url = path.format(**probe.params)
     if probe.query:
         url += "?" + probe.query
-    kw: dict[str, Any] = {"headers": H(me.token)}
+    headers = {**probe.headers, **H(me.token)}
+    if probe.cookies:  # on this request only: the client keeps no jar between probes
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in probe.cookies.items())
+    kw: dict[str, Any] = {"headers": headers}
     if probe.body is not None:
         kw["json"] = probe.body
     return client.request(method, url, **kw)
@@ -433,6 +455,13 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                 covered = {kv.split("=", 1)[0] for pr in probes for kv in pr.query.split("&") if kv}
                 for q in sorted(extra - covered):
                     failures.append(f"the probes for {method} {path} never send its query parameter {q!r}")
+                sent_inputs = {name for pr in probes for name in _sent_inputs(pr)}
+                for name in sorted(_other_inputs(app, method, path)):
+                    if name == RAW_REQUEST:
+                        failures.append(f"{method} {path} reads the raw request: declare its inputs as parameters")
+                    elif name.startswith("header ") and name.lower() not in sent_inputs or (
+                            name.startswith("cookie ") and name not in sent_inputs):
+                        failures.append(f"the probes for {method} {path} never send its {name} input")
                 for probe in probes:
                     own_before = tenants.get(me.tenant).ledger.head()
                     resp = _call(client, me, method, path, probe)
@@ -443,7 +472,8 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         if tenants.get(me.tenant).ledger.head() != own_before:
                             failures.append(f"{method} {path} as {me.tenant} recorded something for "
                                             f"{other.tenant}'s id")
-                    sent = _strings(probe.body) + list(probe.params.values()) + [me.token]
+                    sent = (_strings(probe.body) + list(probe.params.values()) + list(probe.headers.values())
+                            + list(probe.cookies.values()) + [me.token])
                     text = _scrubbed(resp, sent)
                     for secret in sorted(hidden[other.tenant]):
                         if secret in text:
@@ -464,7 +494,8 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                     if probe.foreign:
                         mapping = {f: _absent_like(f) for f in probe.foreign}
                         absent = Probe(params=_swap(probe.params, mapping), body=_swap(probe.body, mapping),
-                                       query=_swap(probe.query, mapping))
+                                       query=_swap(probe.query, mapping), headers=_swap(probe.headers, mapping),
+                                       cookies=_swap(probe.cookies, mapping))
                         r2 = _call(client, me, method, path, absent)
                         a = _masked(resp, list(mapping))
                         b = _masked(r2, list(mapping.values()))
@@ -1531,3 +1562,97 @@ def test_negative_control_a_get_route_with_a_header_input_needs_a_probe(tmp_path
     _sweep(client, seeds, app.state.tenants, app, failures)
     assert "no cross-tenant probe for GET /v1/picked: add one to PROBES" in failures
     assert _other_inputs(app, "GET", "/v1/alerts") == set()  # positive control: query-only
+
+
+# --- open findings from round 10 (PR #30) -------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["header", "cookie"])
+def test_negative_control_a_probed_route_whose_header_or_cookie_is_never_sent_fails(tmp_path, kind):
+    """A registered probe that leaves out a header or cookie its route reads proves nothing
+    about it; one that sends it passes the check and catches the leak behind it."""
+    from fastapi import Cookie, Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    def leak(pick):  # looks a record up in every tenant's ledger, whoever asks
+        rows = [r for p in app.state.tenants.planes() for r in p.ledger if pick and r["record_id"] == pick]
+        return {"picked": [r["hash"] for r in rows]}
+
+    if kind == "header":
+        @app.get("/v1/picked")
+        def picked(s=reader, x_pick: str | None = Header(default=None)):
+            return leak(x_pick)
+        name, given = "header x-pick", lambda o: Probe(headers={"X-Pick": o.alert_id})
+    else:
+        @app.get("/v1/picked")
+        def picked(s=reader, pick: str | None = Cookie(default=None)):
+            return leak(pick)
+        name, given = "cookie pick", lambda o: Probe(cookies={"pick": o.alert_id})
+
+    missing = f"the probes for GET /v1/picked never send its {name} input"
+    seeds = seed_all(client, tokens)
+    try:
+        PROBES[("GET", "/v1/picked")] = lambda me, o: [Probe()]
+        assert missing in sweep(client, seeds, app)
+        PROBES[("GET", "/v1/picked")] = lambda me, o: [given(o)]
+        failures = sweep(client, seeds, app)
+        assert missing not in failures
+        assert any(f.startswith("GET /v1/picked as acme shows ") for f in failures), failures[:5]
+    finally:
+        del PROBES[("GET", "/v1/picked")]
+
+
+def test_negative_control_a_route_that_reads_the_raw_request_fails_the_sweep(tmp_path):
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    @app.get("/v1/raw")
+    def raw(request: Request, s=reader):
+        return {"picked": request.headers.get("x-pick")}
+
+    PROBES[("GET", "/v1/raw")] = lambda me, o: [Probe()]
+    try:
+        assert "GET /v1/raw reads the raw request: declare its inputs as parameters" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/raw")]
+
+
+@pytest.mark.parametrize("which", ["tenants", "acme"])
+def test_a_tenant_folder_another_account_owns_is_refused_and_left_as_it_was(tmp_path, monkeypatch, which):
+    cfg = _two_tenants(tmp_path)
+    folders = {"tenants": cfg.data_dir / "tenants", "acme": cfg.data_dir / "tenants" / "acme"}
+    os.chmod(folders[which], 0o500)
+    foreign, real = folders[which].stat().st_ino, os.fstat
+
+    def fstat(fd):  # this one folder belongs to another account
+        st = real(fd)
+        return os.stat_result([*st[:4], st.st_uid + 1, *st[5:10]]) if st.st_ino == foreign else st
+
+    monkeypatch.setattr("agentxdr.config.os.fstat", fstat)
+    with pytest.raises(ValueError, match="belongs to another account"):
+        build_app(cfg)
+    assert folders[which].stat().st_mode & 0o777 == 0o500
+    monkeypatch.undo()
+    TestClient(build_app(cfg))  # negative control: with its real owner the node starts
+    assert folders[which].stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("which", ["tenants", "acme"])
+def test_a_folder_swapped_for_a_link_after_the_checks_changes_nothing_elsewhere(tmp_path, which):
+    """The permission change acts on the folder that was opened, never on what a link names."""
+    cfg = _two_tenants(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    folder = cfg.data_dir / "tenants" if which == "tenants" else cfg.data_dir / "tenants" / "acme"
+    os.rename(folder, tmp_path / "moved")
+    os.symlink(victim, folder)
+    with pytest.raises(ValueError, match="cannot be opened as a folder"):
+        cfg.secure_tenant_dir("acme")
+    assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []

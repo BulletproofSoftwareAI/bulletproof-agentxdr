@@ -521,9 +521,9 @@ class PlaybookRunner:
         """One bridge retire, under the memory lock. Never raises: a failure is recorded, and owed
         (retried later with the same request_id) unless the bridge refused it for good.
 
-        ``probe``: ``order`` is a SENT retire narrowed to the ids not restored, sent under its own
-        request_id to learn whether the bridge bound that request_id before (see
-        :meth:`_retry_rollbacks`)."""
+        ``probe``: ``order`` is a SENT retire, sent again under its own request_id with only the ids
+        not restored; a RequestConflict naming a rollback says the bridge had bound that request_id
+        to a wider id set (see :meth:`_retry_rollbacks`)."""
         out: dict[str, Any] = {"request_id": req_id}
         m = self.memory
         state = order.get("state") or INTENDED
@@ -725,13 +725,16 @@ class PlaybookRunner:
                     self._counters["rollback_skipped"] += 1
                     outcome = {"request_id": req_id, "outcome": "skipped", "why": ["restored_by_operator"],
                                "pending": False}
-                elif extra and (order.get("state") or SENT) == SENT:
+                elif (order.get("state") or SENT) == SENT:
                     # Sent with no answer: the bridge may have bound req_id and retired some ids
                     # under a rollback this node does not know. It is never replaced before that
                     # is learned: the same request_id goes again with only the ids not restored
                     # (a restored id was held elsewhere when it was sent, so the bridge cannot
                     # hold it for req_id). A bound request_id answers RequestConflict naming its
                     # rollback, held from then on, and retires nothing; an unbound one is this retire.
+                    # Every resend of a SENT retire is such a probe, narrowed now or not: one whose
+                    # own answer was lost is owed with the narrowed ids, and the bridge may still
+                    # hold the wider set (issue #19, item 2).
                     outcome = self._retire(req_id, {**order, "ids": kept}, retry=True, probe=True)
                     if outcome["outcome"] == "reconciled":
                         # Known now: what is left goes under a request_id of its own, as below.

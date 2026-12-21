@@ -1456,6 +1456,62 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
     assert fake.memories[y] is None
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])
+def test_a_reconciling_probe_that_times_out_is_sent_again_as_a_probe(restart):
+    # Issue #19, item 2: as above, but the probe's own answer is lost too. The owed retire now
+    # names only [Y], so the next retry narrows nothing. It must still learn the rollback holding
+    # Y, not take the bridge's RequestConflict as final and leave Y hidden with no undo.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    rb(poison(r, record_id="rec_b", ids=[x, y]))
+    hidden = fake.memories[y]
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    fake.lose_answer = {"retire"}
+    [lost] = r.retry_pending("enforce")
+    assert lost["steps"][0]["error"] == "ReadTimeout" and lost["steps"][0]["pending"] is True
+    assert r.memory.pending["agentxdr:rec_b"]["ids"] == [y] and hidden not in r.memory.rolled_back
+    if restart:  # rebuilt from the records alone, as an upgraded node reads an older ledger
+        r, _, _ = mrunner(fake, clock)
+        r.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    assert retry["steps"][0]["outcome"] == "reconciled", retry["steps"]
+    probe, rest = retry["steps"]
+    assert probe["request_id"] == "agentxdr:rec_b" and probe["rollback_id"] == hidden and probe["retired"] == [y]
+    assert rest["replaces"] == "agentxdr:rec_b" and rest["outcome"] == "no_match"
+    assert r.memory.pending == {} and fake.memories[x] is None
+    assert r.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
+    assert fake.memories[y] is None
+
+
+def test_a_probe_that_was_the_first_to_reach_the_bridge_and_lost_its_answer_is_replayed():
+    # The original retire never arrived, the probe did and its answer was lost: the next probe
+    # carries the same predicate, so the bridge replays that rollback and nothing is re-issued.
+    fake = FakeBridge()
+    clock = Clock()
+    r, _, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.down = True
+    assert rb(poison(r, record_id="rec_b", ids=[x, y]))["state"] == "sent"
+    fake.down = False
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    fake.lose_answer = {"retire"}
+    r.retry_pending("enforce")
+    hidden = fake.memories[y]
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "rolled_back" and step["replayed"] is True and step["rollback_id"] == hidden
+    assert "replaces" not in step and r.memory.pending == {} and fake.memories[x] is None
+
+
 def _reconciled_unconfirmed(get_fails):
     # As above, but the bridge does not confirm the reconciled rollback's ids: its get fails, or
     # answers no usable `retired` list. The probe names [y] as candidates.

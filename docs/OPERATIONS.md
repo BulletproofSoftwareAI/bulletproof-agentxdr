@@ -336,7 +336,8 @@ tenant: one node key signs every tenant's ledger.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
-  (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
+  (`tenants/` and each tenant folder made 0700 at start; one that belongs to another
+  account than the node's is refused and left as it is). A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is
@@ -384,7 +385,7 @@ is refused. The reason is stripped and must be 8 to 500 characters. Without
 `response` record (`actor`, `reason`, `step_up: true`) and into the broker unfreeze
 reason; the re-entered token is only hashed for the comparison, never stored,
 logged or echoed (a malformed body, on this or any route, answers 422 with each
-error's location, type and message only, never the input). The top-level `reason` field of 0.4.5 is gone: a body that
+error's location, type and message only, never the input). The top-level `reason` field of 0.4.x is gone: a body that
 still sends it answers 403 `step-up required` without `step_up`, and 422 with it.
 
 A script or other non-console caller sends the same body, re-entering the token it
@@ -903,7 +904,8 @@ under its own request_id with only the ids not restored: a request_id the bridge
 had bound answers `RequestConflict` naming that rollback, which the step records as
 `reconciled` (with `rollback_id` and the ids it holds, now undoable here; the probe
 retires nothing), and the rest is then re-issued as above; a request_id the bridge
-never bound is simply that retire. It also covers an undo answered `already_undone`,
+never bound is simply that retire. A probe whose own answer is lost stays owed and
+`sent`, and is sent again as a probe. It also covers an undo answered `already_undone`,
 including one whose earlier answer was lost (the ids that rollback held count as
 restored). The step's `target.ids` is the id set sent to the bridge, so a retry
 after a restart sends the same request. Ids are compared in the bridge's spelling
@@ -1050,13 +1052,10 @@ poisoned), so a retire of one that was waiting is sent: it can hide again a memo
 that undo restored. It is recorded like any rollback and can be undone again. This
 node fails toward retiring there; "restored ids stay restored" holds for the ids
 an undo or the bridge confirmed.
-Two such cases leave a rollback the bridge made for a first attempt neither held
+One such case leaves a rollback the bridge made for a first attempt neither held
 nor owed here; find it with the bridge's `list` operation (its `retired_by` names
-the playbook) and undo it there. First, a retire whose answer was lost and whose
-retry is then refused for good (the key lost its grant, a 401 or 403) is dropped,
-not owed. Second, a reconciling probe that itself times out leaves the retire owed
-with the narrowed ids, and a later retry that needs no more narrowing sends it as a
-plain retire, which does not learn that rollback.
+the playbook) and undo it there: a retire whose answer was lost and whose retry is
+then refused for good (the key lost its grant, a 401 or 403) is dropped, not owed.
 
 ### The broker's check (`POST /v1/check`)
 

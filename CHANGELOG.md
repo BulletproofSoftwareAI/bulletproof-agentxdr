@@ -6,6 +6,49 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
+
+A script or tool that calls `POST /v1/release` must change its request body before the
+node is upgraded; the console already sends the new one. A step-up is now required, and
+the top-level `reason` moves to `step_up.reason`:
+
+```jsonc
+// 0.4.x
+{"agent_class": "research", "reason": "cleared after review"}
+// from this release
+{"agent_class": "research",
+ "step_up": {"token": "<the caller's own bearer token, again>", "reason": "cleared after review"}}
+```
+
+- `step_up.token` must be the same token as the request's `Authorization` bearer.
+  `step_up.reason` is 8 to 500 characters once stripped; 0.4.x also accepted a shorter one or none.
+- An old body is refused and nothing is released: 403 `step-up required` without
+  `step_up`, 422 when `reason` is sent beside it. The class stays frozen, so change
+  callers first. No setting restores the old body.
+- The role (`operator`) and the success answer are unchanged.
+
+Details: `docs/OPERATIONS.md`, "Step-up on destructive requests". Brokers after 0.4.0 also
+need a contain token with the `responder` role only (see Changed, below).
+
+### Fixed (review findings left open on #29, #30 and #32)
+
+- **A memory-rollback probe that times out is sent again as a probe** (#19, item 2). A
+  retire whose answer was lost, narrowed after an undo, is resent under its own request_id
+  to learn what the bridge did. When that probe's answer was lost too, the next retry went
+  out as a plain retire: the bridge's `RequestConflict` was taken as final, and the
+  rollback it named was neither held nor undoable here. Every resend of an unanswered
+  retire now reads that answer. Ledgers written before this fix are read the same way.
+- **Tenant folders are made 0700 by handle, and only when they are the node's own.**
+  `tenants/` and each tenant folder are opened without following a symbolic link, must
+  belong to the account the node runs as, and the mode is set on the folder opened. A
+  folder of another account stops the start and is left as it was.
+- **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
+  unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
+  `pyproject.toml` cannot shrink the suite the job checks.
+- **The tenant route sweep requires header and cookie inputs to be probed.** A registered
+  probe that never sends a header or cookie its route reads fails the sweep, as does a
+  route that takes the raw request.
+
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 
 - **CI job `zero-siblings`** runs the whole suite with AgentXDR alone, through

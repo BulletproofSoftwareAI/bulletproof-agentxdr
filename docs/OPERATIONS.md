@@ -326,8 +326,8 @@ Each tenant's files, under the data dir (`AGENTXDR_DATA_DIR`, `/data` in the ima
 | `default` | `ledger.db` (as on a single-tenant node) | `privacy.key` | `feeds.json` |
 | `t` | `tenants/t/ledger.db` | `tenants/t/privacy.key` | none (the feeds are the default tenant's) |
 
-The node key and `tokens.yaml` stay in the data dir and serve every tenant: one node key
-signs every tenant's ledger.
+The node key and the tokens file (`tokens.yaml` in the data dir by default) serve every
+tenant: one node key signs every tenant's ledger.
 
 - A tenant id is 1 to 32 lower-case letters, digits and inner hyphens (`finance`,
   `bu-emea`). Token names stay unique across tenants, and one token may not be listed
@@ -1118,9 +1118,9 @@ does none of it:
 - Every ingest answer is `allow`. `would_hold` and `reasons` show what enforce mode would
   have held; each such inline step gets a signed `hold` record (`GET /v1/holds`), counted
   as `would_hold` in `GET /v1/stats` (`feed_would_hold` for steps pulled from a feed).
-- A playbook's freeze or memory rollback records `outcome: not_acted` with `why`
-  including `shadow` (`GET /v1/responses`), and nothing is sent to the broker or the
-  memory bridge.
+- A freeze or memory rollback that enforce mode would have sent records `outcome:
+  not_acted` with `why` including `shadow` (`GET /v1/responses`), and nothing is sent to
+  the broker or the memory bridge.
 
 Before switching, read that record: go through `GET /v1/holds` by reason and the
 `not_acted` steps in `GET /v1/responses`, and check each against what the agent was
@@ -1139,16 +1139,23 @@ and adds one thing:
 
 | Sibling | Setting | Adds |
 | --- | --- | --- |
-| authz-broker | `AGENTXDR_BROKER_URL`, `_TOKEN`, `_CONTAIN_TOKEN` | the decision feed, the hold check, containment, verdicts |
+| authz-broker | `AGENTXDR_BROKER_URL`, `_TOKEN`, `_CONTAIN_TOKEN` | the decision feed, containment, verdicts (the broker's hold check calls `POST /v1/check` with an ingest token, and needs none of these) |
 | event-router | `AGENTXDR_ROUTER_URL`, `_TOKEN` | the routing-log feed |
 | bulletproof-memory | `AGENTXDR_MEMORY_URL`, `_KEY`, `_ROLLBACK` | memory rollback |
-| Memgraph | `AGENTXDR_MEMGRAPH_URI` (the `memgraph` extra) | a shared correlation graph |
-| Ollama | `AGENTXDR_JUDGE_URL` | the tier-3 judge |
+| Memgraph | `AGENTXDR_MEMGRAPH_URI`, `_USER`, `_PASSWORD` (the `memgraph` extra) | a shared correlation graph |
+| Ollama | `AGENTXDR_JUDGE_URL`, `_MODEL`, `_TIMEOUT_S` | the tier-3 judge |
+
+The alert webhook (`AGENTXDR_ALERT_WEBHOOK`, `_TOKEN`) and the SIEM export
+(`AGENTXDR_SIEM_*`) are outbound settings of the same kind.
 
 CI proves the alone case: the `zero-siblings` job runs the whole suite through
-`scripts/zero-siblings.sh`, in a network namespace with only loopback and with none of
-these settings, packages or ports present (`tests/conftest.py` checks, and stops the run
-if one is). The tests that need a sibling (`test_contain_e2e.py`,
-`test_memory_rollback_e2e.py`, `test_memgraph.py`) must be skipped with a reason; one that
-passes without its sibling fails the job. The `contain-e2e` and `memory-rollback-e2e` jobs
-then run those tests against a real broker and memory stack.
+`scripts/zero-siblings.sh`, in a network namespace with only loopback.
+`tests/conftest.py` stops the run if any of these settings (or the webhook, SIEM or feed
+interval setting, or a sibling test gate) is present, if the broker's or Memgraph's
+Python package is importable, if an interface besides loopback is up or the kernel has a
+route off the host, or if a sibling's default port answers on loopback. The tests that
+need a sibling (`test_contain_e2e.py`, `test_memory_rollback_e2e.py`, `test_memgraph.py`)
+must be skipped with a reason; one that runs without its sibling fails the job. The
+`contain-e2e` and `memory-rollback-e2e` jobs run the first two against a real broker and
+memory stack; `test_memgraph.py` needs a disposable Memgraph you supply
+(`AGENTXDR_TEST_MEMGRAPH_URI`, see the module's docstring).

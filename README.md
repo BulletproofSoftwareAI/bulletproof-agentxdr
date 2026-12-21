@@ -75,8 +75,9 @@ each is optional, and `/health` reports it as `off`, `ok` or `degraded`. CI's
 ([Siblings](docs/OPERATIONS.md#siblings)).
 
 It starts in `shadow` mode: it detects, alerts and records what it would hold or contain,
-and acts on nothing until you set `AGENTXDR_MODE=enforce`. Read the shadow record first
-([Rollout](docs/OPERATIONS.md#rollout)).
+and never holds a step, freezes an agent or rolls back memory on its own until you set
+`AGENTXDR_MODE=enforce` (memory rollback also needs `AGENTXDR_MEMORY_ROLLBACK=experimental`
+and a memory link). Read the shadow record first ([Rollout](docs/OPERATIONS.md#rollout)).
 
 ## Quick start (from source)
 
@@ -142,8 +143,8 @@ the reason, when it is missing. CI runs:
 | Job | What |
 | --- | --- |
 | `test` | the suite, and that the wheel ships the detection catalog and playbooks |
-| `zero-siblings` | the suite with AgentXDR alone (`bash scripts/zero-siblings.sh -q -rs`, Linux with sudo): no sibling setting, package, route off the host or default port, and every sibling test skipped with a reason; then two negative controls that must stop it |
+| `zero-siblings` | the whole suite with AgentXDR alone (`bash scripts/zero-siblings.sh -q -rs`, Linux with sudo): no sibling setting, package, interface, route off the host or default port, and every sibling test skipped with a reason; then two negative controls that must stop it |
 | `console-browser` | the console in Chromium at 1440 and 400 px |
 | `contain-e2e` | containment against two pinned authz-broker commits |
 | `memory-rollback-e2e` | memory rollback against a throwaway bulletproof-memory stack |
-| CodeQL (own workflow) | code scanning for actions, JavaScript and Python |
+| CodeQL (own workflow) | code scanning for actions, JavaScript/TypeScript and Python |

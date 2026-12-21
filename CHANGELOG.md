@@ -10,19 +10,30 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 - **CI job `zero-siblings`** runs the whole suite with AgentXDR alone, through
   `scripts/zero-siblings.sh`: in a new network namespace that has only loopback, as the
-  calling user, with `AGENTXDR_ZERO_SIBLINGS=1`. With that switch, `tests/conftest.py`
-  stops the run before any test when a sibling could be reached: a broker, event-router,
-  memory, Memgraph, judge, webhook or SIEM setting is set (under `AGENTXDR_` or
+  calling user and with the caller's environment, with `AGENTXDR_ZERO_SIBLINGS=1`. With
+  that switch, `tests/conftest.py` stops the run before any test when it is not the whole
+  suite (paths, `-k`, `-m`, `--deselect`, `--ignore`, `--lf`, `--ff`, `--sw`, `-o`, `-c`
+  or `--rootdir`), or when a sibling
+  could be reached: any setting the node reads for a broker, event-router, memory bridge,
+  Memgraph, judge, webhook, SIEM or feed is present, even empty (under `AGENTXDR_` or
   `AGENTDR_`), or a sibling test gate is; the broker's `aab` package or the Memgraph
-  driver is importable; the kernel has a route off the host; or a sibling's default
-  loopback port answers. At the end it fails the run unless each module that needs a
-  sibling (`test_contain_e2e.py`, `test_memory_rollback_e2e.py`, `test_memgraph.py`) was
-  run, skipped with a reason, and passed no test. The job's last two steps are negative
-  controls: a run with `AGENTXDR_BROKER_URL` set, and one outside the namespace, must
-  each stop with the check's message. `tests/test_zero_siblings.py` checks the conftest on
-  small suites (each check, and that the list of sibling modules matches the tests that
-  read a sibling gate or import a sibling's package).
-- **CodeQL** (actions, JavaScript, Python) runs on pushes to main, pull requests and weekly.
+  driver is importable; an interface besides loopback is up or the kernel has a route off
+  the host; or a sibling's default port answers on IPv4 or IPv6 loopback. At the end it
+  fails the run unless each module that needs a sibling (`tests/test_contain_e2e.py`,
+  `tests/test_memory_rollback_e2e.py`, `tests/test_memgraph.py`) was skipped with a reason
+  (not a bare `skip`) and ran no test (an xfail counts as run), nothing was deselected,
+  and another test passed. The job's last two steps are negative controls: a run with
+  `AGENTXDR_BROKER_URL` set, and one outside the namespace, must each stop with the
+  check's message. `tests/test_zero_siblings.py` checks each rule on small suites, that
+  every setting `config.py` reads is sorted as a sibling's or the node's own, and that the
+  list of sibling modules matches the tests that read a sibling gate or import a
+  sibling's package.
+
+### Added (CI)
+
+- **CodeQL** (actions, JavaScript/TypeScript, Python) on pushes to main, pull requests and weekly,
+  where code scanning is available (the analysis is skipped on a private repository
+  without it).
 
 ### Changed (docs, C3.5)
 

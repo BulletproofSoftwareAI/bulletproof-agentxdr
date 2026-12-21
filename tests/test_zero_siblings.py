@@ -1,11 +1,13 @@
 """C3.5: the zero-sibling checks in ``tests/conftest.py``.
 
-Each test runs a small suite in a temp folder with a copy of the conftest, in a
-fresh ``python -m pytest`` with every ``AGENTXDR_``/``AGENTDR_`` variable removed
-from its environment. The copy reports no route off the host and checks only the
-ports a test names: the route check is proved by the CI job ``zero-siblings`` (its
-negative-control step runs the suite outside the namespace and must fail), and a
-developer's machine may have siblings running on their default ports.
+Each test runs a small suite laid out as this repo is (a ``pyproject.toml`` with
+``testpaths = ["tests"]``, a copy of the conftest in ``tests/``) in a temp folder, in a
+fresh ``python -m pytest``, with every
+``AGENTXDR_``/``AGENTDR_`` variable and ``PYTEST_ADDOPTS`` removed from its environment
+and plugin autoload off. The copy reports no network problem, checks only the ports and
+packages a test names, so the result does not depend on the machine: the network check
+is proved by the CI job ``zero-siblings`` (its negative-control step runs the suite
+outside the namespace and must fail) and by the unit tests at the end.
 """
 
 import os
@@ -20,52 +22,70 @@ import pytest
 import conftest as zs
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 CONFTEST = (HERE / "conftest.py").read_text(encoding="utf-8")
+FAKE_PACKAGE = "zs_fake_sibling"
 # Overrides appended to the copy; they replace the module's own definitions.
-OFFLINE = "\n\ndef _route_problems():\n    return []\n\n\nSIBLING_PORTS = {}\n"
+DETERMINISTIC = ("\n\ndef _network_problems():\n    return []\n\n\nSIBLING_PORTS = {}\n"
+                 f"SIBLING_PACKAGES = {{{FAKE_PACKAGE!r}: 'a test sibling'}}\n")
 
 SKIPPING = {
-    "test_contain_e2e.py": 'import pytest\npytest.skip("no broker here", allow_module_level=True)\n',
-    "test_memory_rollback_e2e.py": 'import pytest\npytest.skip("no memory stack here", allow_module_level=True)\n',
-    "test_memgraph.py": ('import pytest\npytestmark = pytest.mark.skipif(True, reason="no Memgraph here")\n\n\n'
-                         'def test_graph():\n    pass\n'),
+    "tests/test_contain_e2e.py": 'import pytest\npytest.skip("no broker here", allow_module_level=True)\n',
+    "tests/test_memory_rollback_e2e.py": 'import pytest\npytest.skip("no memory stack here", allow_module_level=True)\n',
+    "tests/test_memgraph.py": ('import pytest\npytestmark = pytest.mark.skipif(True, reason="no Memgraph here")\n\n\n'
+                               'def test_graph():\n    pass\n'),
 }
-PLAIN = {"test_plain.py": "def test_alone():\n    pass\n"}
+PLAIN = {"tests/test_plain.py": "def test_alone():\n    pass\n"}
+PASSING_MEMGRAPH = "def test_graph():\n    pass\n"
 
 
-def run(tmp_path, files, env=None, switch=True, extra=""):
-    (tmp_path / "conftest.py").write_text(CONFTEST + OFFLINE + extra, encoding="utf-8")
+def run(tmp_path, files, env=None, switch=True, extra="", args=()):
+    (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "conftest.py").write_text(CONFTEST + DETERMINISTIC + extra, encoding="utf-8")
     for name, text in files.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text, encoding="utf-8")
-    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
+    e = {k: v for k, v in os.environ.items()
+         if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k != "PYTEST_ADDOPTS"}
+    e["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     if switch:
         e[zs.SWITCH] = "1"
     e.update(env or {})
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path, env=e,
-                       capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args], cwd=tmp_path,
+                       env=e, capture_output=True, text=True, timeout=120)
     return r.returncode, r.stdout + r.stderr
 
 
 def test_a_clean_run_passes_and_names_each_skip(tmp_path):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN})
     assert rc == 0, out
-    assert "zero-siblings: no sibling setting, package, route off the host or port" in out
+    assert "zero-siblings: no sibling setting, package, interface, route or port; whole suite" in out
     for module, sibling in zs.SIBLING_MODULES.items():
         assert re.search(rf"zero-siblings: {re.escape(module)} skipped \(needs {re.escape(sibling)}\): no .+ here", out), out
 
 
 def test_off_without_the_switch(tmp_path):
-    passing = {**SKIPPING, "test_memgraph.py": "def test_graph():\n    pass\n", **PLAIN}
-    rc, out = run(tmp_path, passing, switch=False, env={"AGENTXDR_BROKER_URL": "http://broker:8440"})
+    rc, out = run(tmp_path, {**SKIPPING, "tests/test_memgraph.py": PASSING_MEMGRAPH, **PLAIN}, switch=False,
+                  env={"AGENTXDR_BROKER_URL": "http://broker:8440"})
     assert rc == 0, out
     assert "zero-siblings" not in out
 
 
-@pytest.mark.parametrize("name", ["AGENTXDR_BROKER_URL", "AGENTDR_BROKER_URL", "AGENTXDR_ROUTER_URL",
-                                  "AGENTXDR_MEMORY_URL", "AGENTXDR_MEMGRAPH_URI", "AGENTDR_MEMGRAPH_URI",
-                                  "AGENTXDR_JUDGE_URL", "AGENTXDR_TEST_MEMGRAPH_URI", "AGENTXDR_E2E_REQUIRED",
-                                  "AGENTXDR_MEMORY_E2E_URL"])
+ALL_NAMES = [f"{p}{s}" for s in zs.SIBLING_SETTINGS for p in ("AGENTXDR_", "AGENTDR_")] + list(zs.SIBLING_TEST_GATES)
+
+
+def test_every_sibling_setting_and_gate_is_reported(monkeypatch):
+    for name in [n for n in os.environ if n.startswith(("AGENTXDR_", "AGENTDR_"))]:
+        monkeypatch.delenv(name)
+    assert zs._setting_problems() == []
+    for name in ALL_NAMES:
+        monkeypatch.setenv(name, "http://sibling.invalid:1")
+        assert zs._setting_problems() == [f"{name} is set"], name
+        monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("name", ["AGENTXDR_BROKER_URL", "AGENTDR_ROUTER_URL", "AGENTXDR_TEST_MEMGRAPH_URI"])
 def test_a_sibling_setting_stops_the_run_before_any_test(tmp_path, name):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, env={name: "http://sibling.invalid:1"})
     assert rc == pytest.ExitCode.USAGE_ERROR, out
@@ -73,58 +93,176 @@ def test_a_sibling_setting_stops_the_run_before_any_test(tmp_path, name):
     assert "passed" not in out
 
 
-def test_every_setting_the_node_reads_for_a_sibling_is_checked():
-    config = (HERE.parent / "src" / "agentxdr" / "config.py").read_text(encoding="utf-8")
-    for setting in ("BROKER_URL", "ROUTER_URL", "MEMORY_URL", "MEMGRAPH_URI", "JUDGE_URL",
-                    "ALERT_WEBHOOK", "SIEM_OTLP_URL", "SIEM_SYSLOG_URL"):
-        assert f'_env("{setting}")' in config, setting
-        assert setting in zs.SIBLING_SETTINGS, setting
+@pytest.mark.parametrize("name,value", [("AGENTXDR_BROKER_URL", ""), ("AGENTDR_MEMORY_ROLLBACK", "experimental")])
+def test_a_sibling_setting_counts_even_empty_or_under_the_old_name(tmp_path, name, value):
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, env={name: value})
+    assert rc == pytest.ExitCode.USAGE_ERROR, out
+    assert f"zero-siblings: {name} is set" in out
+
+
+# Config.from_env settings that are the node's own and reach no other service.
+NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "ALERT_THRESHOLD",
+              "CONSOLE_IDLE_MINUTES", "CONSOLE_ORIGINS"}
+
+
+def test_every_setting_the_node_reads_is_sorted_into_sibling_or_node_local():
+    read = set(re.findall(r'_env\("([A-Z0-9_]+)"', (ROOT / "src" / "agentxdr" / "config.py").read_text(encoding="utf-8")))
+    assert read == NODE_LOCAL | set(zs.SIBLING_SETTINGS), "sort the new setting into SIBLING_SETTINGS or NODE_LOCAL"
+    assert not NODE_LOCAL & set(zs.SIBLING_SETTINGS)
+
+
+@pytest.mark.parametrize("args,flag", [(("tests/test_plain.py",), "paths given"), (("-k", "alone"), "-k given"),
+                                       (("-m", "slow"), "-m given"), (("--ignore", "tests/test_memgraph.py"), "--ignore given"),
+                                       (("--deselect", "tests/test_plain.py::test_alone"), "--deselect given"),
+                                       (("-o", "testpaths=tests/test_plain.py"), "-o given"),
+                                       (("-c", "pyproject.toml"), "-c given"), (("--rootdir", "tests"), "--rootdir given")])
+def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, args=args)
+    assert rc == pytest.ExitCode.USAGE_ERROR, out
+    assert "zero-siblings: " in out and flag in out
+
+
+def test_a_test_deselected_by_a_plugin_fails_the_run(tmp_path):
+    hook = ("\n\ndef pytest_collection_modifyitems(config, items):\n"
+            "    gone = [i for i in items if i.name == 'test_alone']\n"
+            "    items[:] = [i for i in items if i not in gone]\n"
+            "    config.hook.pytest_deselected(items=gone)\n")
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_more.py": "def test_more():\n    pass\n"}, extra=hook)
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: 1 tests were deselected: run the whole suite" in out
 
 
 def test_a_sibling_package_stops_the_run(tmp_path):
-    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "aab/__init__.py": ""})
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, f"{FAKE_PACKAGE}/__init__.py": ""})
     assert rc == pytest.ExitCode.USAGE_ERROR, out
-    assert "zero-siblings: aab is importable (the authz-broker" in out
+    assert f"zero-siblings: {FAKE_PACKAGE} is importable (a test sibling)" in out
 
 
-def test_a_sibling_port_that_answers_stops_the_run(tmp_path):
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
+def test_the_sibling_packages_are_the_broker_and_the_memgraph_driver():
+    assert set(zs.SIBLING_PACKAGES) == {"aab", "neo4j"}
+
+
+def _listener(family, host):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.bind((host, 0))
+    s.listen()
+    return s
+
+
+@pytest.mark.parametrize("family,host", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
+def test_a_sibling_port_that_answers_stops_the_run(tmp_path, family, host):
+    try:
+        listener = _listener(family, host)
+    except OSError as e:
+        pytest.skip(f"no {host} here: {e}")
+    with listener:
         port = listener.getsockname()[1]
         rc, out = run(tmp_path, {**SKIPPING, **PLAIN}, extra=f"\nSIBLING_PORTS = {{{port}: 'a test sibling'}}\n")
     assert rc == pytest.ExitCode.USAGE_ERROR, out
-    assert f"zero-siblings: 127.0.0.1:{port} answers (a test sibling)" in out
+    assert f"zero-siblings: {host} port {port} answers (a test sibling)" in out
 
 
 def test_a_sibling_test_that_passes_fails_the_run(tmp_path):
-    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "test_memgraph.py": "def test_graph():\n    pass\n"})
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": PASSING_MEMGRAPH})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
-    assert "zero-siblings: test_memgraph.py::test_graph passed with no Memgraph: it must skip, with a reason" in out
-    assert "1 passed" in out or "2 passed" in out  # the tests themselves passed; the check failed the run
+    assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph: it must skip, with a reason" in out
+    assert "2 passed" in out  # the tests themselves passed; the check failed the run
 
 
-def test_a_sibling_module_left_out_fails_the_run(tmp_path):
-    files = {k: v for k, v in SKIPPING.items() if k != "test_contain_e2e.py"}
+XFAILS = [
+    "@pytest.mark.xfail(reason='needs Memgraph')\ndef test_graph():\n    assert False\n",
+    "@pytest.mark.xfail(reason='needs Memgraph')\ndef test_graph():\n    pass\n",
+    "@pytest.mark.xfail(run=False, reason='needs Memgraph')\ndef test_graph():\n    pass\n",
+    ("@pytest.fixture\ndef g():\n    raise ConnectionError('no Memgraph')\n\n\n"
+     "@pytest.mark.xfail(reason='needs Memgraph')\ndef test_graph(g):\n    pass\n"),
+]
+
+
+@pytest.mark.parametrize("body", XFAILS)
+def test_a_sibling_test_that_runs_as_an_xfail_fails_the_run(tmp_path, body):
+    # Beside a test that skips with a reason, so the module has a skip.
+    skipped = "\n\n@pytest.mark.skip(reason='no Memgraph here')\ndef test_other():\n    pass\n"
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": "import pytest\n\n\n" + body + skipped})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph" in out
+
+
+@pytest.mark.parametrize("body", ['import pytest\npytest.skip("", allow_module_level=True)\n',
+                                  "import pytest\n\n\n@pytest.mark.skip\ndef test_rollback():\n    pass\n"])
+def test_a_skip_with_no_reason_fails_the_run(tmp_path, body):
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memory_rollback_e2e.py": body})
+    assert rc == pytest.ExitCode.TESTS_FAILED, out
+    assert "zero-siblings: tests/test_memory_rollback_e2e.py was skipped with no reason" in out
+
+
+@pytest.mark.parametrize("files", [
+    {k: v for k, v in SKIPPING.items() if k != "tests/test_contain_e2e.py"},           # left out
+    {**SKIPPING, "tests/test_contain_e2e.py": "# no tests\n"},                          # collected, nothing in it
+    {**{k: v for k, v in SKIPPING.items() if k != "tests/test_contain_e2e.py"},
+     "tests/other/test_contain_e2e.py": SKIPPING["tests/test_contain_e2e.py"]},              # same name elsewhere
+])
+def test_a_sibling_module_that_is_not_skipped_fails_the_run(tmp_path, files):
     rc, out = run(tmp_path, {**files, **PLAIN})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
-    assert "zero-siblings: test_contain_e2e.py (needs authz-broker) was not run: run the whole suite" in out
+    assert ("zero-siblings: tests/test_contain_e2e.py (needs authz-broker) was not skipped: "
+            "it must be in the run and skip") in out
 
 
-def test_a_skip_with_no_reason_fails_the_run(tmp_path):
-    files = {**SKIPPING, "test_memory_rollback_e2e.py": 'import pytest\npytest.skip("", allow_module_level=True)\n'}
-    rc, out = run(tmp_path, {**files, **PLAIN})
-    assert rc == pytest.ExitCode.TESTS_FAILED, out
-    assert "zero-siblings: test_memory_rollback_e2e.py was skipped with no reason" in out
+def test_a_run_where_no_test_passes_fails(tmp_path):
+    rc, out = run(tmp_path, SKIPPING)
+    assert rc != 0, out
+    assert "zero-siblings: no test passed" in out
+
+
+def test_the_network_check_needs_linux(monkeypatch):
+    monkeypatch.setattr(zs.sys, "platform", "darwin")
+    assert zs._network_problems() == [
+        "the network check needs Linux, not darwin: run it through scripts/zero-siblings.sh"]
+
+
+def _interfaces(monkeypatch, flags):
+    """The network check as on Linux, seeing interfaces lo and zs0 with ``flags`` (SIOCGIFFLAGS)."""
+    import fcntl
+    import struct
+
+    def ioctl(fd, request, arg):
+        assert request == 0x8913 and len(arg) >= 18
+        name = arg[:16].rstrip(b"\0")
+        return arg[:16] + struct.pack("H", 0x1 if name == b"lo" else flags) + arg[18:]
+
+    monkeypatch.setattr(zs.sys, "platform", "linux")
+    monkeypatch.setattr(zs.socket, "if_nameindex", lambda: [(1, "lo"), (2, "zs0")])
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    return [p for p in zs._network_problems() if "interface" in p]
+
+
+def test_the_network_check_reports_an_interface_that_is_up(monkeypatch):
+    assert _interfaces(monkeypatch, 0x1 | 0x40) == [
+        "network interface zs0 is up: run it through scripts/zero-siblings.sh"]
+
+
+def test_the_network_check_passes_an_interface_that_is_down(monkeypatch):
+    assert _interfaces(monkeypatch, 0x0) == []  # a fresh namespace has tunnel devices like this one
+
+
+def test_the_network_check_fails_when_it_cannot_read_the_interfaces(monkeypatch):
+    def broken():
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(zs.sys, "platform", "linux")
+    monkeypatch.setattr(zs.socket, "if_nameindex", broken)
+    assert "could not read the network interfaces: [Errno 1] Operation not permitted" in zs._network_problems()
 
 
 # What marks a test module as needing a sibling: it reads a sibling test gate, or
-# imports a sibling's package.
+# imports (or importorskips) a sibling's package.
 GATE = re.compile("|".join([*map(re.escape, zs.SIBLING_TEST_GATES),
-                            *(rf"^\s*(from|import)\s+{p}\b" for p in zs.SIBLING_PACKAGES)]), re.M)
+                            *(rf"^\s*(from|import)\s+{p}\b" for p in zs.SIBLING_PACKAGES),
+                            *(rf"importorskip\(\s*[\"']{p}\b" for p in zs.SIBLING_PACKAGES)]), re.M)
 
 
 def test_the_sibling_module_list_matches_the_suite():
-    gated = {p.name for p in HERE.rglob("test_*.py")
+    files = {*HERE.rglob("test_*.py"), *HERE.rglob("*_test.py")}
+    gated = {p.relative_to(ROOT).as_posix() for p in files
              if p.name != Path(__file__).name and GATE.search(p.read_text(encoding="utf-8"))}
     assert gated == set(zs.SIBLING_MODULES), "update SIBLING_MODULES in tests/conftest.py"

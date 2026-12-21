@@ -4,38 +4,46 @@ Off unless ``AGENTXDR_ZERO_SIBLINGS=1``. The CI job ``zero-siblings`` sets it an
 runs the suite through ``scripts/zero-siblings.sh``, inside a network namespace that
 has only loopback. With it on, this file:
 
-1. stops the run before any test is collected when a sibling could be reached: a
-   setting that points the node or a test at a broker, event-router, memory bridge,
-   Memgraph, judge, webhook or SIEM is set (under either prefix, ``AGENTXDR_`` or the
-   pre-0.4.0 ``AGENTDR_``); a sibling's Python package is importable; the kernel has a
-   route off the host; or something answers on a sibling's default loopback port;
+1. stops the run before any test is collected when it is not the whole suite (paths,
+   ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--lf``, ``--ff``, ``--sw``, ``-o``,
+   ``-c`` or ``--rootdir`` given), or when a
+   sibling could be reached: a setting the node reads for a broker, event-router, memory
+   bridge, Memgraph, judge, webhook, SIEM or feed is present (under either prefix,
+   ``AGENTXDR_`` or the pre-0.4.0 ``AGENTDR_``, even empty), or a sibling test gate is;
+   a sibling's Python package is importable; a network interface besides loopback is
+   up, or the kernel has a route off the host; or something answers on a sibling's
+   default loopback port (IPv4 or IPv6);
 2. fails the run at the end unless every module that needs a sibling
-   (:data:`SIBLING_MODULES`) was run, skipped with a reason, and passed no test.
+   (:data:`SIBLING_MODULES`) was skipped with a reason and ran no test (an xfail counts
+   as run), no test was deselected, and at least one other test passed.
 
 So the job proves AgentXDR's suite passes alone, and a test that needs a sibling is
 skipped by name rather than passing without one. ``tests/test_zero_siblings.py``
-checks this file and keeps :data:`SIBLING_MODULES` in step with the tests.
+checks this file and keeps its lists in step with the code and the tests.
 """
 
+import errno
 import importlib.util
 import os
 import socket
-from pathlib import Path
+import sys
 
 import pytest
 
 SWITCH = "AGENTXDR_ZERO_SIBLINGS"
 
-# Node settings that reach another service (docs/OPERATIONS.md); config.py reads each
-# under AGENTXDR_ and the pre-0.4.0 AGENTDR_ prefix.
+# Settings Config.from_env reads to reach another service (docs/OPERATIONS.md), each
+# under AGENTXDR_ and the pre-0.4.0 AGENTDR_ prefix. The rest are the node's own
+# (tests/test_zero_siblings.py keeps the two lists covering config.py).
 SIBLING_SETTINGS = (
     "BROKER_URL", "BROKER_TOKEN", "BROKER_CONTAIN_TOKEN",
-    "ROUTER_URL", "ROUTER_TOKEN",
-    "MEMORY_URL", "MEMORY_KEY",
+    "ROUTER_URL", "ROUTER_TOKEN", "FEED_INTERVAL_S",
+    "MEMORY_URL", "MEMORY_KEY", "MEMORY_ROLLBACK",
     "MEMGRAPH_URI", "MEMGRAPH_USER", "MEMGRAPH_PASSWORD",
-    "JUDGE_URL",
+    "JUDGE_URL", "JUDGE_MODEL", "JUDGE_TIMEOUT_S",
     "ALERT_WEBHOOK", "ALERT_WEBHOOK_TOKEN",
-    "SIEM_OTLP_URL", "SIEM_SYSLOG_URL",
+    "SIEM_OTLP_URL", "SIEM_OTLP_HEADERS",
+    "SIEM_SYSLOG_URL", "SIEM_SYSLOG_FACILITY", "SIEM_SYSLOG_CA_FILE",
 )
 
 # Variables that point a test at a sibling, or make a missing sibling a failure.
@@ -60,26 +68,47 @@ SIBLING_PACKAGES = {
 SIBLING_PORTS = {
     8440: "authz-broker",
     8085: "event-router",
+    5681: "memory bridge",
+    6333: "Qdrant (memory stack)",
     7687: "Memgraph (bolt)",
     11434: "Ollama judge",
-    6333: "Qdrant (memory stack)",
 }
 
-# Test modules that need a sibling, by file name, and the sibling each needs.
+# Test modules that need a sibling (path from the rootdir), and the sibling each needs.
 SIBLING_MODULES = {
-    "test_contain_e2e.py": "authz-broker",
-    "test_memory_rollback_e2e.py": "bulletproof-memory stack",
-    "test_memgraph.py": "Memgraph",
+    "tests/test_contain_e2e.py": "authz-broker",
+    "tests/test_memory_rollback_e2e.py": "bulletproof-memory stack",
+    "tests/test_memgraph.py": "Memgraph",
 }
+
+# Reasons that say nothing about a missing sibling.
+EMPTY_REASONS = {"", "unconditional skip"}
+
+# errno values that mean "no route" or "nothing there", as opposed to a failed probe.
+_NO_ROUTE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}
+_REFUSED = {errno.ECONNREFUSED, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.ENETUNREACH}
 
 
 def _enabled() -> bool:
     return os.environ.get(SWITCH) == "1"
 
 
+def _selection_problems(config) -> list[str]:
+    problems = []
+    if config.args_source == pytest.Config.ArgsSource.ARGS:
+        problems.append(f"paths given ({' '.join(config.args)}): run the whole suite")
+    for opt, flag in (("keyword", "-k"), ("markexpr", "-m"), ("deselect", "--deselect"),
+                      ("ignore", "--ignore"), ("ignore_glob", "--ignore-glob"), ("lf", "--lf"),
+                      ("failedfirst", "--ff"), ("stepwise", "--sw"), ("stepwise_skip", "--sw-skip"),
+                      ("override_ini", "-o"), ("inifilename", "-c"), ("rootdir", "--rootdir")):
+        if getattr(config.option, opt, None):
+            problems.append(f"{flag} given: run the whole suite")
+    return problems
+
+
 def _setting_problems() -> list[str]:
     names = [f"{p}{s}" for s in SIBLING_SETTINGS for p in ("AGENTXDR_", "AGENTDR_")]
-    return [f"{n} is set" for n in (*names, *SIBLING_TEST_GATES) if os.environ.get(n)]
+    return [f"{n} is set" for n in (*names, *SIBLING_TEST_GATES) if n in os.environ]
 
 
 def _package_problems() -> list[str]:
@@ -87,34 +116,53 @@ def _package_problems() -> list[str]:
             if importlib.util.find_spec(name) is not None]
 
 
-def _route_problems() -> list[str]:
-    # Connecting a UDP socket sends nothing; it only asks the kernel for a route. In a
-    # namespace with only loopback there is none (ENETUNREACH). The addresses are the
-    # documentation ranges, which nothing answers.
+def _network_problems() -> list[str]:
+    if not sys.platform.startswith("linux"):
+        return [f"the network check needs Linux, not {sys.platform}: run it through scripts/zero-siblings.sh"]
+    import fcntl
+    import struct
+
     problems = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for _, name in socket.if_nameindex():
+                # struct ifreq: the name in 16 bytes, then ifr_flags; zero-padded past its size.
+                req = struct.pack("64s", name.encode()[:15])
+                flags = struct.unpack_from("H", fcntl.ioctl(s, 0x8913, req), 16)[0]  # SIOCGIFFLAGS
+                if name != "lo" and flags & 0x1:  # IFF_UP
+                    problems.append(f"network interface {name} is up: run it through scripts/zero-siblings.sh")
+    except OSError as e:
+        problems.append(f"could not read the network interfaces: {e}")
+    # Connecting a UDP socket sends nothing; it only asks the kernel for a route. The
+    # addresses are the documentation ranges, which nothing answers.
     for family, addr in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:
                 s.connect((addr, 9))
-                problems.append(f"a route out exists (to {addr}): run it through scripts/zero-siblings.sh")
-        except OSError:
-            pass
+            problems.append(f"a route out exists (to {addr}): run it through scripts/zero-siblings.sh")
+        except OSError as e:
+            if e.errno not in _NO_ROUTE:
+                problems.append(f"the route probe to {addr} failed: {e}")
     return problems
 
 
 def _port_problems() -> list[str]:
     problems = []
     for port, what in SIBLING_PORTS.items():
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                problems.append(f"127.0.0.1:{port} answers ({what})")
-        except OSError:
-            pass
+        for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as s:
+                    s.settimeout(1)
+                    s.connect((host, port))
+                problems.append(f"{host} port {port} answers ({what})")
+            except OSError as e:
+                if e.errno not in _REFUSED:
+                    problems.append(f"{host} port {port} did not refuse ({what}): {e or type(e).__name__}")
     return problems
 
 
 def _module(nodeid: str) -> str:
-    return Path(nodeid.split("::", 1)[0]).name
+    return nodeid.split("::", 1)[0]
 
 
 def _reason(report) -> str:
@@ -127,22 +175,23 @@ def _reason(report) -> str:
 class _Tally:
     def __init__(self):
         self.skipped: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
-        self.passed: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
-        self.seen: set[str] = set()
+        self.ran: dict[str, list[str]] = {m: [] for m in SIBLING_MODULES}
+        self.others_passed = 0
+        self.deselected = 0
         self.problems: list[str] = []
-
-    def skip(self, module, reason):
-        self.seen.add(module)
-        self.skipped[module].append(reason)
 
     def finish(self):
         for module, sibling in SIBLING_MODULES.items():
-            if module not in self.seen:
-                self.problems.append(f"{module} (needs {sibling}) was not run: run the whole suite")
-            for nodeid in self.passed[module]:
-                self.problems.append(f"{nodeid} passed with no {sibling}: it must skip, with a reason")
-            if any(not r for r in self.skipped[module]):
+            for nodeid in self.ran[module]:
+                self.problems.append(f"{nodeid} ran with no {sibling}: it must skip, with a reason")
+            if not self.skipped[module] and not self.ran[module]:
+                self.problems.append(f"{module} (needs {sibling}) was not skipped: it must be in the run and skip")
+            if any(r in EMPTY_REASONS for r in self.skipped[module]):
                 self.problems.append(f"{module} was skipped with no reason")
+        if self.deselected:
+            self.problems.append(f"{self.deselected} tests were deselected: run the whole suite")
+        if not self.others_passed:
+            self.problems.append("no test passed")
 
 
 _TALLY = pytest.StashKey[_Tally]()
@@ -153,33 +202,43 @@ _CURRENT: dict = {}
 def pytest_configure(config):
     if not _enabled():
         return
-    problems = _setting_problems() + _package_problems() + _route_problems() + _port_problems()
+    problems = (_selection_problems(config) + _setting_problems() + _package_problems()
+                + _network_problems() + _port_problems())
     if problems:
         pytest.exit("zero-siblings: " + "; ".join(problems), returncode=pytest.ExitCode.USAGE_ERROR)
     _CURRENT["tally"] = _Tally()
 
 
+def pytest_deselected(items):
+    tally = _CURRENT.get("tally")
+    if tally is not None:
+        tally.deselected += len(items)
+
+
 def pytest_collectreport(report):
     tally = _CURRENT.get("tally")
     module = _module(report.nodeid)
-    if tally is None or module not in SIBLING_MODULES:
-        return
-    if report.skipped:
-        tally.skip(module, _reason(report))
-    elif report.passed:
-        tally.seen.add(module)
+    if tally is not None and module in SIBLING_MODULES and report.skipped:
+        tally.skipped[module].append(_reason(report))
 
 
 def pytest_runtest_logreport(report):
     tally = _CURRENT.get("tally")
-    module = _module(report.nodeid)
-    if tally is None or module not in SIBLING_MODULES:
+    if tally is None:
         return
-    tally.seen.add(module)
-    if report.skipped:
-        tally.skip(module, _reason(report))
-    elif report.when == "call" and report.passed:
-        tally.passed[module].append(report.nodeid)
+    module = _module(report.nodeid)
+    if module not in SIBLING_MODULES:
+        if report.when == "call" and report.passed:
+            tally.others_passed += 1
+        return
+    if hasattr(report, "wasxfail"):
+        # An xfail is not a skip: it ran the test (or its setup), or was set not to run.
+        if report.nodeid not in tally.ran[module]:
+            tally.ran[module].append(report.nodeid)
+    elif report.skipped:
+        tally.skipped[module].append(_reason(report))
+    elif report.when == "call":
+        tally.ran[module].append(report.nodeid)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -203,6 +262,6 @@ def pytest_terminal_summary(terminalreporter, config):
             terminalreporter.line(f"zero-siblings: {p}")
         return
     terminalreporter.section("zero-siblings")
-    terminalreporter.line("zero-siblings: no sibling setting, package, route off the host or port")
+    terminalreporter.line("zero-siblings: no sibling setting, package, interface, route or port; whole suite")
     for module, sibling in SIBLING_MODULES.items():
         terminalreporter.line(f"zero-siblings: {module} skipped (needs {sibling}): {tally.skipped[module][0]}")

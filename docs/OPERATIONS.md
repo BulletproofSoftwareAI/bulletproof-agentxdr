@@ -987,10 +987,13 @@ poisoned), so a retire of one that was waiting is sent: it can hide again a memo
 that undo restored. It is recorded like any rollback and can be undone again. This
 node fails toward retiring there; "restored ids stay restored" holds for the ids
 an undo or the bridge confirmed.
-One such case: a retire whose answer was lost and whose retry is then refused for
-good (the key lost its grant, a 401 or 403) is dropped, not owed, so a rollback the
-bridge made for the first attempt is neither held nor owed here; find it with the
-bridge's `list` operation (its `retired_by` names the playbook) and undo it there.
+Two such cases leave a rollback the bridge made for a first attempt neither held
+nor owed here; find it with the bridge's `list` operation (its `retired_by` names
+the playbook) and undo it there. First, a retire whose answer was lost and whose
+retry is then refused for good (the key lost its grant, a 401 or 403) is dropped,
+not owed. Second, a reconciling probe that itself times out leaves the retire owed
+with the narrowed ids, and a later retry that needs no more narrowing sends it as a
+plain retire, which does not learn that rollback.
 
 ### The broker's check (`POST /v1/check`)
 

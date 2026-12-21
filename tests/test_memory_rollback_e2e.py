@@ -237,7 +237,7 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
     c, t, sent = node(nodes, tmp_path, monkeypatch, router, who="agentxdr")
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
-    assert step["outcome"] == "rolled_back", step
+    assert step["outcome"] == "rolled_back", f"rollback step {step.get('outcome')} / {step.get('error')}"
     assert step["retired"] == [planted["poisoned"]] and step["target"] == {"ids": [planted["poisoned"]]}
     assert sent == ["retire"]
     rid = step["rollback_id"]
@@ -288,7 +288,8 @@ def test_a_key_the_bridge_denies_is_refused_and_the_memory_stays_recalled(nodes,
     c, t, sent = node(nodes, tmp_path, monkeypatch, router, who=who)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
-    assert step["outcome"] == "failed" and step["error"] == "AccessDenied", step
+    assert step["outcome"] == "failed" and step["error"] == "AccessDenied", \
+        f"rollback step {step.get('outcome')} / {step.get('error')}"  # names only, never step text
     assert step["refused"] == refusal and step["pending"] is False
     assert sent == ["retire"], "refused once, not retried"
     assert planted["poisoned"] in recalled(planted["project"]), "nothing was retired"
@@ -322,7 +323,7 @@ def test_shadow_or_rollback_off_sends_nothing_and_the_memory_stays_recalled(node
     c, t, sent = node(nodes, tmp_path, monkeypatch, router, who="agentxdr", mode=mode, rollback=rollback)
     pull(c, router, [planted["poisoned"]])
     step, = rollback_steps(c, t)
-    assert step["outcome"] == "not_acted" and step["why"] == why, step
+    assert step["outcome"] == "not_acted" and step["why"] == why, f"rollback step {step.get('outcome')}"
     assert sent == [], "no request reached the bridge"
     after = recalled(planted["project"])
     assert planted["poisoned"] in after and planted["control"] in after

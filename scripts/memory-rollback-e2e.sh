@@ -10,7 +10,8 @@
 #            published on a random loopback port, with an access policy of four
 #            bridge principals (keys generated here, never printed or put on a
 #            command line; the memory container gets them through an env file,
-#            and pytest gets the four it uses through its environment):
+#            so its `docker inspect` shows them while it exists, and pytest gets
+#            the four it uses through its environment):
 #              agentxdr          read + rollback (what AgentXDR's key needs)
 #              agentxdr-nogrant  read only (negative control)
 #              agentxdr-scoped   read + rollback, limited to projects (negative control)

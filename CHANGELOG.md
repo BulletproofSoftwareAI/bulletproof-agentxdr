@@ -15,7 +15,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   `rollback-memory-poisoning` playbook and no longer recalled, the memory beside it still
   is, and the operator's undo restores it. Negative controls: a key with `read` only, an
   `agent` key and a project-limited key are refused once and the memory stays recalled;
-  shadow mode and `AGENTXDR_MEMORY_ROLLBACK` unset send the bridge nothing. CI job
+  shadow mode and the rollback switched off send the bridge nothing. CI job
   `memory-rollback-e2e` builds the memory server from a pinned commit and runs it.
 
 ### Changed

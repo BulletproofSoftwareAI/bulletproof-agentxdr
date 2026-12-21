@@ -154,7 +154,9 @@ JSON
 chmod 755 "$WORK" "$WORK/policy"
 chmod 644 "$WORK/policy/access-policy.json"
 
-start QDRANT qdrant -p 127.0.0.1::5681 "$QDRANT_IMAGE"
+# Only the bridge port is published (on host loopback). Qdrant and the stub listen on the
+# shared namespace's loopback only, so no other container on Docker's bridge reaches them.
+start QDRANT qdrant -p 127.0.0.1::5681 -e QDRANT__SERVICE__HOST=127.0.0.1 "$QDRANT_IMAGE"
 NS="container:$QDRANT"
 start EMBED embed --network "$NS" \
   -v "$PWD/scripts/e2e/embed_stub.py:/stub/embed_stub.py:ro" "$STUB_IMAGE" python3 /stub/embed_stub.py
@@ -177,7 +179,8 @@ start MEMORY memory --network "$NS" --env-file "$WORK/secret/keys.env" \
   -e GOVERNANCE_HTTP_PORT=5681 -e GOVERNANCE_BIND_ADDR=0.0.0.0 -e RERANK_ENABLED=false \
   -e BPM_ACCESS_POLICY=/policy/access-policy.json -v "$WORK/policy:/policy:ro" "$MEMORY_IMAGE"
 rm -f "$WORK/secret/keys.env"  # read once, at create
-PORT="$(docker port "$QDRANT" 5681/tcp | head -1 | sed 's/.*://')"
+PORT="$(docker port "$QDRANT" 5681/tcp | sed -n '1s/.*://p')"
+[ -n "$PORT" ] || fail "the bridge port was not published"
 
 # Only now are the four keys the tests use exported, to the readiness probe and pytest.
 export AGENTXDR_MEMORY_E2E_URL="http://127.0.0.1:$PORT"

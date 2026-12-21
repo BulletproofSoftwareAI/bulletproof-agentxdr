@@ -861,7 +861,7 @@ predicate, so every retry of one incident continues the same rollback.
 | --- | --- | --- |
 | `rolled_back` | the bridge retired the ids | `rollback_id`, `retired`, `copies`, `still_superseded`, `audit_recorded`; `replayed` on a retry; `incomplete` (owed once more, same request_id) when the bridge found copies still live |
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
-| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds, read from the bridge); when that read fails or answers no usable list (not a list, empty, or with an entry that is not an id), `retired` is empty and `retired_unconfirmed: true` with `candidate_ids` (the ids the retire named; the held listing shows `retired_unconfirmed` too): they hold back an overlapping retire while an undo of it is unresolved. Only the bridge's own `restored` list marks one restored: if an undo finds the rollback already undone, its candidates are not counted as restored, so a waiting retire of one is sent then (and recorded, and can be undone again). A refusal of that read is not shown on health; the step's `refused` shows it. Held and undoable here |
+| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds, read from the bridge); when that read fails or answers no usable list (not a list; empty; an entry that is not an id or is listed twice; an id the retire did not name; a missing or other `rollback_id`; a `count` that is not the number of ids listed), `retired` is empty and `retired_unconfirmed: true` with `candidate_ids` (the ids the retire named; the held listing shows `retired_unconfirmed` too): they hold back an overlapping retire while an undo of it is unresolved. Only the bridge's own `restored` list marks one restored: if an undo finds the rollback already undone, its candidates are not counted as restored, so a waiting retire of one is sent then (and recorded, and can be undone again). A refusal of that read is not shown on health; the step's `refused` shows it. Held and undoable here |
 | `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
 | `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a 403 `AccessDenied` from the bridge's access policy (with `refused`; the 500 the bridge answers when its access check fails is `http_500` and owed) | permanent; the bridge retired nothing |
 
@@ -980,6 +980,13 @@ end to end, which is why the rollback is experimental and off by default. The
 write-ahead intent, the reconciling probe and the `undo_unresolved` hold narrow
 the window but do not close every interleaving of a node crash, a lost retire or
 undo reply, and an operator undo. See the exactly-once rollback design issue, #19.
+When a reconciled rollback's ids could not be read from the bridge (its candidates)
+and an undo of it is then answered already undone, the candidates are not counted
+as restored (the rollback may never have held them, and one may still be live and
+poisoned), so a retire of one that was waiting is sent: it can hide again a memory
+that undo restored. It is recorded like any rollback and can be undone again. This
+node fails toward retiring there; "restored ids stay restored" holds for the ids
+an undo or the bridge confirmed.
 One such case: a retire whose answer was lost and whose retry is then refused for
 good (the key lost its grant, a 401 or 403) is dropped, not owed, so a rollback the
 bridge made for the first attempt is neither held nor owed here; find it with the

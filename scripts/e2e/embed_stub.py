@@ -9,7 +9,8 @@ none score near 0. ``GET /api/tags`` names the one model so the server's startup
 digest log has something to read; ``/api/generate`` is 404, which the server treats
 as "no classifier answer".
 
-Standard library only; listens on 0.0.0.0:11434 (inside its throwaway container).
+Standard library only; listens on 127.0.0.1:11434 in the network namespace it shares with
+Qdrant and the memory server (inside its throwaway container).
 """
 
 import hashlib
@@ -64,6 +65,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(400, {"error": "invalid json"})
             return
+        if not isinstance(doc, dict):
+            self._send(400, {"error": "expected a json object"})
+            return
         if self.path == "/api/embeddings":
             self._send(200, {"embedding": embed(str(doc.get("prompt", "")))})
         elif self.path == "/api/embed":
@@ -78,4 +82,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", 11434), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", 11434), Handler).serve_forever()  # the shared namespace's loopback

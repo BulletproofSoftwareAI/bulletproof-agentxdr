@@ -46,8 +46,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   is not an id or an id the retire did not name, lacks or mismatches its `rollback_id`, or
   whose `count` is not the number of ids it lists is unconfirmed, and a refused `get` puts
   its fixed message in the step's `refused`. A reconciled step recorded with no ids
-  replays its target as candidates. An undo that fails without a refusal (a timeout) also
-  clears an earlier refusal from health.
+  replays its target ids, when it has them, as candidates. An undo that fails without a
+  refusal (a timeout) also clears an earlier refusal from health.
 
 - **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
   startup guard (#25) and 0.4.9's fixes.** The

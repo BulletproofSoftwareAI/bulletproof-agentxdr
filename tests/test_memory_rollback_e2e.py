@@ -248,6 +248,8 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
 
     got = bridge("/memory/rollback", {"operation": "get", "rollback_id": rid}, "agentxdr")
     assert got.status_code == 200 and got.json()["retired_by"] == f"agentxdr:playbook/{PB}"
+    # the shape the reconciling probe relies on: rollback_id, retired, count
+    assert got.json()["rollback_id"] == rid and got.json()["count"] == 1
     assert [canonical_id(i) for i in got.json()["retired"]] == [planted["poisoned"]]
     assert health(c)["status"] == "ok"
 
@@ -261,12 +263,14 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
     assert planted["poisoned"] in after and planted["control"] in after, "undo restores the memory to recall"
     assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"] == []
     assert c.get("/v1/ledger/verify", headers=H(t["auditor"])).json()["intact"] is True
-    steps = exported_steps(c, t)
+    export = c.get("/v1/ledger/export", headers=H(t["auditor"]))  # once: the export is rate limited
+    assert export.status_code == 200
+    steps = steps_in(export.text)
     assert any(s.get("action") == "rollback" and s.get("outcome") == "rolled_back" and s.get("rollback_id") == rid
                for s in steps), "the export holds the rollback"
     assert any(s.get("action") == "undo" and s.get("outcome") == "undone"
                and (s.get("target") or {}).get("rollback_id") == rid for s in steps), "and its undo"
-    clean = no_key_in(c.get("/v1/ledger/export", headers=H(t["auditor"])).text, c.get("/health").text,
+    clean = no_key_in(export.text, c.get("/health").text,
                       c.get("/v1/responses?limit=1000", headers=H(t["auditor"])).text, undo.text)
     assert clean, "no bridge key reaches the ledger, health, responses or the undo answer"
 

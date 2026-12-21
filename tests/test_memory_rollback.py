@@ -108,7 +108,8 @@ class FakeBridge:
         if not required <= set(body) or set(body) - required - optional:
             return self._json(400, {"success": False, "error": "Invalid rollback request: keys"})
         if body["operation"] in self.no_grant:  # per-principal access (memory AMG P2 item 16): after the body check
-            return self._json(403, {"success": False, "error": f'AccessDenied: principal "responder" has no "rollback" '
+            grant = "read" if body["operation"] in ("get", "list") else "rollback"
+            return self._json(403, {"success": False, "error": f'AccessDenied: principal "responder" has no "{grant}" '
                                                                f'grant (/memory/rollback {body["operation"]}) ({BRIDGE_TEXT})'})
         resp = getattr(self, "op_" + body["operation"])(body)
         if body["operation"] in self.lose_answer:  # committed above; the caller never hears
@@ -1509,16 +1510,29 @@ def _get_answers_a_short_list(fake):  # count says two, the list names one
     fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": 2})
 
 
+def _get_answers_a_bool_count(fake):  # JSON true is not a count of one
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": True})
+
+
+def _get_answers_a_duplicate(fake):  # one id twice, and a count that matches the list
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "count": 2,
+                                             "retired": json.loads(real(b).content)["retired"] * 2})
+
+
 @pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty,
                                        _get_answers_a_foreign_id, _get_answers_another_rollback,
-                                       _get_answers_no_rollback_id, _get_answers_a_short_list],
+                                       _get_answers_no_rollback_id, _get_answers_a_short_list,
+                                       _get_answers_a_bool_count, _get_answers_a_duplicate],
                          ids=["403", "malformed", "empty", "foreign-id", "other-rollback", "no-rollback-id",
-                              "short-list"])
+                              "short-list", "bool-count", "duplicate"])
 def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
     fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
     assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
-    assert probe.get("refused") == (MEMORY_NO_GRANT if get_fails is _no_grant_on_get else None)
+    # the bridge's get needs `read`: a principal without it is refused with the general message
+    assert probe.get("refused") == (MEMORY_ACCESS_DENIED if get_fails is _no_grant_on_get else None)
     assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
     listing = r.memory_snapshot()[0][hidden]
     assert listing["retired_count"] == 0 and listing["retired_unconfirmed"] is True

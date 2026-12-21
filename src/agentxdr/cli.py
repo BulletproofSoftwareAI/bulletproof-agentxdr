@@ -1,7 +1,7 @@
 """AgentXDR CLI. Mirrors the broker's `aab` command shape.
 
     agentxdr init node       create the node key, privacy key, ledger and first tokens
-    agentxdr token create    mint an API token (printed once, stored as a hash)
+    agentxdr token create    mint an API token (printed once, stored as a hash); --tenant for a business unit
     agentxdr serve           run the collector/control-plane HTTP node
     agentxdr verify-ledger   check the signed hash chain
     agentxdr verify-case     check a case export against the node's public key and ledger
@@ -20,9 +20,10 @@ from pathlib import Path
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger
-from .auth import ROLES, AuthConfigError, add_token
+from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import Config
 from .privacy import ContentHasher
+from .tenancy import DEFAULT_TENANT, TenantIdError, check_tenant_id
 
 
 def _init_node(config: Config) -> int:
@@ -49,21 +50,41 @@ def _init_node(config: Config) -> int:
     return 0
 
 
-def _token_create(config: Config, name: str, roles: list[str]) -> int:
+def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEFAULT_TENANT) -> int:
     try:
-        token = add_token(config.tokens_path, name, roles)
+        token = add_token(config.tokens_path, name, roles, tenant=tenant)
     except AuthConfigError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    print(f"token {name} {sorted(roles)} added to {config.tokens_path} (shown once):")
+    where = "" if tenant == DEFAULT_TENANT else f" for tenant {tenant}"
+    print(f"token {name} {sorted(roles)}{where} added to {config.tokens_path} (shown once):")
     print(token)
     print("restart `agentxdr serve` to load it")
     return 0
 
 
-def _verify_ledger(config: Config) -> int:
+def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
+    try:
+        path = config.tenant_ledger_path(tenant)
+    except TenantIdError as err:
+        print(f"error: --tenant: {err}", file=sys.stderr)
+        return 2
+    try:
+        config.check_tenant_paths(tenant)
+        try:  # as `serve` decides it: from the tokens
+            multi = any(e.tenant != DEFAULT_TENANT for e in TokenStore.load_or_empty(config.tokens_path).entries)
+        except Exception:  # noqa: BLE001 - unreadable or malformed: `serve` would refuse it
+            multi = True  # cannot tell: the stricter rule
+        config.check_tenant_files_unshared(tenant, multi_tenant=multi)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if tenant != DEFAULT_TENANT and not path.exists():
+        # Opening it would create an empty ledger and call it intact.
+        print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)
+        return 2
     key = SigningKey.load(config.key_path)
-    ledger = Ledger(config.ledger_path, key)
+    ledger = Ledger(path, key)
     broken = ledger.verify(key.public_hex())
     if broken is None:
         print("ledger intact")
@@ -210,8 +231,24 @@ def _serve(config: Config, host: str, port: int) -> int:
     if not config.tokens_path.exists():
         print(f"warning: no tokens file at {config.tokens_path}; every protected endpoint "
               "will answer 401 (run `agentxdr init node`)", file=sys.stderr)
+    elif config.mode == "enforce":
+        try:
+            units = sorted({e.tenant for e in TokenStore.load(config.tokens_path).entries} - {DEFAULT_TENANT})
+        except AuthConfigError:
+            units = []  # build_app reports the tokens file
+        if units:
+            print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
+                  "the default tenant's broker feed, so a business unit's held steps are never "
+                  "released (run a node with business units in shadow mode)", file=sys.stderr)
     uvicorn.run(build_app(config), host=host, port=port)
     return 0
+
+
+def _tenant_arg(value: str) -> str:
+    try:
+        return check_tenant_id(value)
+    except TenantIdError as err:
+        raise argparse.ArgumentTypeError(str(err)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -229,12 +266,17 @@ def main(argv: list[str] | None = None) -> int:
     p_create.add_argument("--role", action="append", required=True, choices=sorted(ROLES),
                           help="repeat for several roles: ingest (collectors), auditor (read), "
                                "analyst (read + alert triage), operator (read, triage, release)")
+    p_create.add_argument("--tenant", default=DEFAULT_TENANT, type=_tenant_arg,
+                          help="the business unit whose sessions, alerts, cases and ledger the token reads and "
+                               "writes (default: the default tenant)")
 
     p_serve = sub.add_parser("serve", help="run the HTTP node")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8701)
 
-    sub.add_parser("verify-ledger", help="verify the signed hash chain")
+    p_verify = sub.add_parser("verify-ledger", help="verify the signed hash chain")
+    p_verify.add_argument("--tenant", default=DEFAULT_TENANT, type=_tenant_arg,
+                          help="verify this business unit's ledger (default: the default tenant's)")
 
     p_case = sub.add_parser("verify-case", help="verify a case export (GET /v1/cases/{id}/export)")
     p_case.add_argument("export", help="the exported case JSON file")
@@ -270,11 +312,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "init":
         return _init_node(config)
     if args.cmd == "token":
-        return _token_create(config, args.name, args.role)
+        return _token_create(config, args.name, args.role, args.tenant)
     if args.cmd == "serve":
         return _serve(config, args.host, args.port)
     if args.cmd == "verify-ledger":
-        return _verify_ledger(config)
+        return _verify_ledger(config, args.tenant)
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
     if args.cmd == "replay":

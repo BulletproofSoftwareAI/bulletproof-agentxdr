@@ -21,6 +21,10 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
   (`delegated_by`), provenance, consequence, sink trust, data sensitivity and
   the agent/model fingerprint.
 - **ledger** — signed, hash-chained, append-only (`_core/ledger.py`).
+- **tenants** — one plane (ledger, privacy key, graph, engine, alerts, cases) per
+  business unit, picked from the caller's token by the `scoped()` dependency every
+  `/v1` route takes; the default tenant's plane is the single-tenant node and holds the
+  node-wide links (`server.Tenants`, `tenancy.py`; C3.3).
 - **graph** — session, provenance and delegation correlation behind one
   `GraphStore` interface: in-memory by default, shared Memgraph when
   `AGENTXDR_MEMGRAPH_URI` is set. Holds ids, step keys and digests only.

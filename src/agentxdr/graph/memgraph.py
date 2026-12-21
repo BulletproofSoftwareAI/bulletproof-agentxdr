@@ -5,7 +5,9 @@ Optional: install with ``pip install 'bulletproof-agentxdr[memgraph]'`` and set
 ``AGENTXDR_MEMGRAPH_USER`` / ``AGENTXDR_MEMGRAPH_PASSWORD`` if auth is on.
 
 Every node label is prefixed ``AgentDR`` so the plane can share a Memgraph with
-other components without touching their data. Only ids, step keys and content
+other components without touching their data. A tenant other than the default
+(C3.3) uses its own prefix, ``AgentDRT_<id>_`` (:func:`agentxdr.tenancy.graph_label_prefix`),
+so no query of one tenant can match, merge into or traverse another's nodes. Only ids, step keys and content
 digests are written — never plaintext.
 """
 
@@ -14,11 +16,16 @@ from __future__ import annotations
 from typing import Iterable
 
 from ..models import AgentEvent
+from ..tenancy import DEFAULT_TENANT, graph_label_prefix
 from .correlate import MAX_DELEGATION_DEPTH
 
 
 class MemgraphGraph:
-    def __init__(self, uri: str, user: str | None = None, password: str | None = None):
+    def __init__(self, uri: str, user: str | None = None, password: str | None = None,
+                 tenant: str = DEFAULT_TENANT):
+        # Labels cannot be query parameters; the prefix comes from a validated tenant id only.
+        p = self.prefix = graph_label_prefix(tenant)
+        self._agent, self._step, self._tainted, self._event = (f"{p}Agent", f"{p}Step", f"{p}Tainted", f"{p}Event")
         try:
             from neo4j import GraphDatabase
         except ImportError as err:  # pragma: no cover - exercised only without the extra
@@ -27,10 +34,10 @@ class MemgraphGraph:
         self._driver = GraphDatabase.driver(uri, auth=auth)
         self._driver.verify_connectivity()
         for stmt in (
-            "CREATE INDEX ON :AgentDRAgent(id)",
-            "CREATE INDEX ON :AgentDRStep(key)",
-            "CREATE INDEX ON :AgentDRTainted(digest)",
-            "CREATE INDEX ON :AgentDREvent(trace_id)",
+            f"CREATE INDEX ON :{self._agent}(id)",
+            f"CREATE INDEX ON :{self._step}(key)",
+            f"CREATE INDEX ON :{self._tainted}(digest)",
+            f"CREATE INDEX ON :{self._event}(trace_id)",
         ):
             try:
                 self._run(stmt)
@@ -46,8 +53,8 @@ class MemgraphGraph:
 
     def add_event(self, event: AgentEvent) -> None:
         self._run(
-            "MERGE (a:AgentDRAgent {id: $agent}) "
-            "CREATE (e:AgentDREvent {trace_id: $trace, span_id: $span, kind: $kind, ts: $ts}) "
+            f"MERGE (a:{self._agent} {{id: $agent}}) "
+            f"CREATE (e:{self._event} {{trace_id: $trace, span_id: $span, kind: $kind, ts: $ts}}) "
             "CREATE (a)-[:EMITTED]->(e)",
             agent=event.identity.agent_id, trace=event.trace_id, span=event.span_id,
             kind=event.kind.value, ts=event.ts,
@@ -55,14 +62,14 @@ class MemgraphGraph:
         parent = event.identity.delegated_by
         if parent and parent != event.identity.agent_id:
             self._run(
-                "MERGE (p:AgentDRAgent {id: $parent}) MERGE (a:AgentDRAgent {id: $agent}) "
+                f"MERGE (p:{self._agent} {{id: $parent}}) MERGE (a:{self._agent} {{id: $agent}}) "
                 "MERGE (p)-[:DELEGATED_TO]->(a)",
                 parent=parent, agent=event.identity.agent_id,
             )
 
     def bump_step(self, trace_id: str, step_key: str) -> int:
         rows = self._run(
-            "MERGE (s:AgentDRStep {key: $key}) "
+            f"MERGE (s:{self._step} {{key: $key}}) "
             "ON CREATE SET s.n = 1 ON MATCH SET s.n = s.n + 1 RETURN s.n AS n",
             key=f"{trace_id}|{step_key}",
         )
@@ -70,21 +77,21 @@ class MemgraphGraph:
 
     def mark_tainted(self, digests: Iterable[str]) -> None:
         for d in digests:
-            self._run("MERGE (:AgentDRTainted {digest: $d})", d=d)
+            self._run(f"MERGE (:{self._tainted} {{digest: $d}})", d=d)
 
     def any_tainted(self, digests: Iterable[str]) -> bool:
         ds = list(digests)
         if not ds:
             return False
-        rows = self._run("MATCH (t:AgentDRTainted) WHERE t.digest IN $ds RETURN count(t) AS n", ds=ds)
+        rows = self._run(f"MATCH (t:{self._tainted}) WHERE t.digest IN $ds RETURN count(t) AS n", ds=ds)
         return int(rows[0]["n"]) > 0
 
     def flag_agent(self, agent_id: str) -> None:
-        self._run("MERGE (a:AgentDRAgent {id: $id}) SET a.flagged = true", id=agent_id)
+        self._run(f"MERGE (a:{self._agent} {{id: $id}}) SET a.flagged = true", id=agent_id)
 
     def flagged_ancestors(self, agent_id: str) -> list[str]:
         rows = self._run(
-            f"MATCH (f:AgentDRAgent)-[:DELEGATED_TO *1..{MAX_DELEGATION_DEPTH}]->(a:AgentDRAgent {{id: $id}}) "
+            f"MATCH (f:{self._agent})-[:DELEGATED_TO *1..{MAX_DELEGATION_DEPTH}]->(a:{self._agent} {{id: $id}}) "
             "WHERE f.flagged = true AND f.id <> $id RETURN DISTINCT f.id AS id",
             id=agent_id,
         )

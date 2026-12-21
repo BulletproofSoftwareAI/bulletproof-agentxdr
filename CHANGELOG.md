@@ -6,6 +6,41 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Added (Phase 3: multi-tenant business units, C3.3)
+
+- **Tenants.** A `tokens.yaml` entry may name a `tenant` (`agentxdr token create
+  --tenant finance`); a token without one belongs to the `default` tenant, so a node
+  whose tokens name no tenant is unchanged. Each tenant has its own ledger, privacy key,
+  correlation graph, detection state, alerts, triage, holds and cases, under
+  `<data dir>/tenants/<id>/` (the default tenant keeps the data dir's own files). Every
+  `/v1` route reads and writes only the caller's tenant, taken from its token and never
+  from the request; another tenant's id answers as an unknown id does, and nothing is
+  recorded. On a shared Memgraph each tenant has its own label prefix. A business
+  unit's alerts, `/v1/whoami`, console sign-in and `/v1/stats` name its tenant, and the
+  console shows it. Feeds, containment, the memory rollback and broker verdicts stay
+  with the default tenant. `agentxdr verify-ledger --tenant` checks a tenant's ledger.
+  Each tenant has its own SIEM exporter (queues and counters). With tenants, `GET
+  /health` shows no counts, takes each dependency's worst tenant, and adds a
+  `tenant_ledgers` line. Tenant state that is a symbolic link, lies off the state root
+  or has another hard link or another tenant's identity (a bind mount) is refused; so is one token hash under two
+  tenants' entries. Tenant folders are made 0700. The alert webhook stays the default
+  tenant's: a business unit's alerts go to the SIEM export and its API, not the
+  webhook. On sign-out, or a new sign-in, the console clears everything the last token
+  was shown and drops any answer to a request made before it (an export, a release, a
+  triage).
+- **`tests/test_tenancy.py`** checks every route the app serves is public or a `/v1`
+  route that takes the tenant scope and answers 401 without a token, then sweeps every
+  route as each of three tenants: no answer shows another tenant's markers, record ids
+  or hashes; another tenant's id answers 403, 404 or 409 exactly as an unknown one and
+  records nothing; no call writes to another tenant's ledger; no answer changes while
+  other tenants work. A route with path parameters, a body, or query parameters beyond
+  `limit` and `include_console` must have a probe, or the test fails. Negative
+  controls: one shared plane, a route reading the default plane, a route with no probe,
+  an id in a query, a size-only leak, a mount, a refusal that records, and a route that
+  answers a foreign id differently each fail. `tests/browser/test_console_tenants.py`
+  signs one tenant out and another in on the same page and holds a case export past
+  sign-out.
+
 ### Added (Phase 2: memory rollback end to end, C2.4)
 
 - **`scripts/memory-rollback-e2e.sh` and `tests/test_memory_rollback_e2e.py`** run the

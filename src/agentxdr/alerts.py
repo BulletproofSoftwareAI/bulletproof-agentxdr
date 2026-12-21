@@ -41,11 +41,16 @@ class Alerter:
         return [d for d in detections if RANK.get(d.get("severity", "low"), 0) >= floor]
 
     def build(self, *, record_id: str, trace_id: str, agent_id: str, mode: str,
-              detections: list[dict[str, Any]]) -> dict[str, Any]:
-        return {"record_id": record_id, "trace_id": trace_id, "agent_id": agent_id,
-                "mode": mode, "signals": sorted({d["signal"] for d in detections}),
-                "severity": max((d["severity"] for d in detections), key=lambda s: RANK[s]),
-                "detections": detections}
+              detections: list[dict[str, Any]], tenant: Optional[str] = None) -> dict[str, Any]:
+        alert = {"record_id": record_id, "trace_id": trace_id, "agent_id": agent_id,
+                 "mode": mode, "signals": sorted({d["signal"] for d in detections}),
+                 "severity": max((d["severity"] for d in detections), key=lambda s: RANK[s]),
+                 "detections": detections}
+        # C3.3: a business unit's alert names its tenant, so the webhook and SIEM can route
+        # it; the default tenant's alerts keep their single-tenant shape.
+        if tenant is not None:
+            alert["tenant"] = tenant
+        return alert
 
     def emit(self, alert: dict[str, Any]) -> None:
         self.counters["alerts"] += 1

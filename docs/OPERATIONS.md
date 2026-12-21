@@ -70,7 +70,7 @@ reports after a change.
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `AGENTXDR_DATA_DIR` | `.agentxdr` | node key, privacy key, tokens + ledger location |
-| `AGENTXDR_TOKENS_FILE` | `<data dir>/tokens.yaml` | this node's API tokens: `{tokens: [{name, sha256, roles}]}` |
+| `AGENTXDR_TOKENS_FILE` | `<data dir>/tokens.yaml` | this node's API tokens: `{tokens: [{name, sha256, roles, tenant?}]}` (see [Tenants](#tenants-business-units)) |
 | `AGENTXDR_MODE` | `shadow` | `shadow` records, `enforce` acts: inline ingests that must wait for a verdict come back `hold` (see [Holds](#holds)) |
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
@@ -302,6 +302,59 @@ compared in constant time. With no tokens file every protected endpoint answers
 agentxdr token create --name orchestrator-hooks --role ingest   # printed once
 agentxdr token create --name alice --role analyst                # a person who triages alerts
 ```
+
+### Tenants (business units)
+
+One node can serve several business units. A token's `tenant` decides whose data every
+request it signs reads and writes; a token without one belongs to the `default` tenant,
+so a node whose tokens name no tenant is the single-tenant node it always was.
+
+```bash
+agentxdr token create --name fin-hooks --role ingest --tenant finance
+agentxdr token create --name fin-alice --role analyst --tenant finance
+```
+
+```yaml
+tokens:
+  - {name: fin-alice, sha256: 9f86d0…, roles: [analyst], tenant: finance}
+```
+
+- A tenant id is 1 to 32 lower-case letters, digits and inner hyphens (`finance`,
+  `bu-emea`). Token names stay unique across tenants, and one token may not be listed
+  under two tenants. Restart `agentxdr serve` after adding a tenant's first token.
+- The tenant comes only from the token. No header, query or body field picks one.
+- Each tenant has its own ledger, privacy key, correlation graph, detection state,
+  alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
+  default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
+  (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
+  that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
+  more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
+  ledger or key that is a symbolic link or has another hard link. Every ledger is
+  signed with the one node key from `/.well-known/agentxdr-node.json`. On a shared
+  Memgraph, tenant `t`'s labels are prefixed `AgentDRT_<t>_` (hyphens as underscores);
+  the default tenant keeps `AgentDR…`.
+- Every `/v1` route answers from the caller's tenant only (the detection catalog and playbook list are node-wide and hold no tenant data). Another tenant's record,
+  alert, case, session, rollback or agent class answers exactly as an id that exists
+  nowhere (404, or 409 for release and undo), and nothing is recorded.
+- The broker and event-router feeds, containment, the memory rollback and broker
+  verdicts are node-wide and belong to the default tenant. A business unit ingests over
+  HTTP and is alert-and-case only. The mode is node-wide, and on an enforce-mode node a
+  business unit's holds are recorded but nothing resolves them, so run a node with
+  business units in shadow mode (`serve` warns when it starts in enforce mode with one).
+- `AGENTXDR_ALERT_WEBHOOK` is the default tenant's: a business unit's alerts are not
+  posted there (the webhook may be an event-router this node pulls, which would carry
+  them into the default ledger). They reach the SIEM export and the tenant's API.
+- A business unit's alerts carry `tenant` (in the record, the OTLP attribute
+  `agentxdr.tenant` and the syslog `tenant=` parameter), and its
+  `/v1/whoami`, console sign-in and `/v1/stats` name it; the console shows
+  `tenant: <id>`. Its `/v1/stats` shows its own SIEM counters and an empty `feeds` block.
+- `GET /health` stays node-wide. With tenants it shows no counts, reports each
+  per-tenant dependency (judge, SIEM) as its worst tenant's, and adds `tenant_ledgers`
+  (`all readable` or how many are not), naming no tenant.
+- A business unit's case export prints `verify-case` with its `--ledger`.
+- Verify a tenant's ledger on the host with `agentxdr verify-ledger --tenant finance`;
+  replay it with `agentxdr replay --ledger <data dir>/tenants/finance/ledger.db`. There
+  is no cross-tenant read API. The design: `docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md`.
 
 ### Step-up on destructive requests
 

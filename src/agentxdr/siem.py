@@ -201,6 +201,8 @@ def otlp_body(doc: dict[str, Any], host: str) -> dict[str, Any]:
         {"key": "agentxdr.ledger.seq", "value": {"intValue": str(doc["ledger_seq"])}},
         {"key": "agentxdr.ledger.hash", "value": s(doc["ledger_hash"])},
     ]
+    if "tenant" in doc:  # C3.3: a business unit's alert
+        attrs.append({"key": "agentxdr.tenant", "value": s(doc["tenant"])})
     record: dict[str, Any] = {
         "timeUnixNano": str(_record_ns(doc["ts"])), "observedTimeUnixNano": str(time.time_ns()),
         "severityNumber": OTLP_SEVERITY.get(doc["severity"], 9), "severityText": str(doc["severity"]).upper(),
@@ -229,6 +231,8 @@ def syslog_message(doc: dict[str, Any], host: str, facility: int, max_bytes: Opt
         params = {"alert_id": d["alert_id"], "record_id": d["record_id"], "trace_id": d["trace_id"],
                   "agent_id": d["agent_id"], "severity": d["severity"], "mode": d["mode"],
                   "signals": ",".join(d["signals"]), "seq": d["ledger_seq"], "hash": d["ledger_hash"]}
+        if "tenant" in d:  # C3.3: a business unit's alert
+            params["tenant"] = d["tenant"]
         if truncated:
             params["truncated"] = truncated
         sd = "[" + SD_ID + "".join(f' {k}="{_sd_escape(v)}"' for k, v in params.items()) + "]"

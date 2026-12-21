@@ -7,6 +7,10 @@ hashes in ``AGENTXDR_TOKENS_FILE`` (default ``<data dir>/tokens.yaml``)::
       - name: orchestrator-hooks   # recorded as the ingest caller
         sha256: 9f86d0…            # sha256 hex of the token
         roles: [ingest]
+        tenant: finance            # optional; omitted = the default tenant (C3.3)
+
+A token's ``tenant`` decides which business unit's sessions, alerts, cases and
+ledger every request it signs reads and writes (:mod:`agentxdr.tenancy`).
 
 Roles
 -----
@@ -33,6 +37,8 @@ from typing import Optional
 
 import yaml
 
+from .tenancy import DEFAULT_TENANT, TenantIdError, check_tenant_id
+
 ROLES = frozenset({"ingest", "auditor", "analyst", "operator"})
 
 
@@ -45,6 +51,8 @@ class TokenEntry:
     name: str
     sha256: bytes
     roles: frozenset[str]
+    #: The tenant this token reads and writes; only ever from the tokens file.
+    tenant: str = DEFAULT_TENANT
 
 
 class TokenStore:
@@ -52,6 +60,13 @@ class TokenStore:
         names = [e.name for e in entries]
         if len(names) != len(set(names)):
             raise AuthConfigError("token names must be unique")
+        # One credential, one tenant (C3.3): the same token under entries of two tenants
+        # would be resolved by file order, so it is refused. Within one tenant the file
+        # loads as before (the last matching entry supplies the roles).
+        tenant_of: dict[str, str] = {}
+        for e in entries:
+            if tenant_of.setdefault(e.sha256, e.tenant) != e.tenant:
+                raise AuthConfigError("the same token (sha256) appears under entries of two tenants")
         self.entries = entries
 
     @classmethod
@@ -65,8 +80,8 @@ class TokenStore:
             raise AuthConfigError("tokens file must contain a 'tokens' list")
         entries = []
         for t in doc.get("tokens", []):
-            if not isinstance(t, dict) or set(t) - {"name", "sha256", "roles"}:
-                raise AuthConfigError("each token is {name, sha256, roles}")
+            if not isinstance(t, dict) or set(t) - {"name", "sha256", "roles", "tenant"}:
+                raise AuthConfigError("each token is {name, sha256, roles[, tenant]}")
             name, h, roles = t.get("name"), t.get("sha256"), t.get("roles")
             if not isinstance(name, str) or not name or len(name) > 100:
                 raise AuthConfigError("token name must be a non-empty string")
@@ -74,7 +89,12 @@ class TokenStore:
                 raise AuthConfigError(f"token {name}: sha256 must be 64 lower-case hex characters")
             if not isinstance(roles, list) or not roles or not set(roles) <= ROLES:
                 raise AuthConfigError(f"token {name}: roles must be a non-empty subset of {sorted(ROLES)}")
-            entries.append(TokenEntry(name, bytes.fromhex(h), frozenset(roles)))
+            tenant = t.get("tenant", DEFAULT_TENANT)
+            try:
+                check_tenant_id(tenant)
+            except TenantIdError as err:
+                raise AuthConfigError(f"token {name}: {err}") from None
+            entries.append(TokenEntry(name, bytes.fromhex(h), frozenset(roles), tenant))
         return cls(entries)
 
     @classmethod
@@ -99,18 +119,30 @@ def mint_token() -> tuple[str, str]:
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
-def add_token(path: str | os.PathLike, name: str, roles: list[str]) -> str:
-    """Mint a token, append its hash to the tokens file (created 0600), return the token."""
+def _entry_doc(name: str, digest: str, roles, tenant: str) -> dict:
+    # The default tenant is left out, so a single-tenant tokens file keeps its old shape.
+    doc = {"name": name, "sha256": digest, "roles": sorted(roles)}
+    if tenant != DEFAULT_TENANT:
+        doc["tenant"] = tenant
+    return doc
+
+
+def add_token(path: str | os.PathLike, name: str, roles: list[str], tenant: str = DEFAULT_TENANT) -> str:
+    """Mint a token, append its hash to the tokens file (created 0600), return the token.
+    ``tenant`` is the business unit the token reads and writes (default: the default tenant)."""
     p = Path(path)
     if not set(roles) <= ROLES or not roles:
         raise AuthConfigError(f"roles must be a non-empty subset of {sorted(ROLES)}")
+    try:
+        check_tenant_id(tenant)
+    except TenantIdError as err:
+        raise AuthConfigError(str(err)) from None
     existing = TokenStore.load_or_empty(p)
     if any(e.name == name for e in existing.entries):
         raise AuthConfigError(f"a token named {name!r} already exists")
     token, digest = mint_token()
-    doc = {"tokens": [{"name": e.name, "sha256": e.sha256.hex(), "roles": sorted(e.roles)}
-                      for e in existing.entries]}
-    doc["tokens"].append({"name": name, "sha256": digest, "roles": sorted(roles)})
+    doc = {"tokens": [_entry_doc(e.name, e.sha256.hex(), e.roles, e.tenant) for e in existing.entries]}
+    doc["tokens"].append(_entry_doc(name, digest, roles, tenant))
     p.parent.mkdir(parents=True, exist_ok=True)
     # A fresh, exclusive temp file beside the store (created 0600): a stale or planted
     # "<name>.tmp" link can't redirect the write, and the rename stays on the store's folder.

@@ -23,7 +23,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   answers on IPv4 or IPv6 loopback. At the end it fails the run unless each module that
   needs a sibling (`tests/test_contain_e2e.py`, `tests/test_memory_rollback_e2e.py`,
   `tests/test_memgraph.py`) was skipped at collection or setup with a reason that names
-  the sibling (not pytest's empty-parameter-set skip), and ran no test (one that reaches its body, fails in setup, or is an
+  the sibling (`authz-broker`, `memory stack`, `Memgraph`; not pytest's empty-parameter-set
+  skip), and ran no test (one that reaches its body, fails in setup, or is an
   xfail, counts as run); every test module under the test paths was collected; every
   collected test reached its call or stopped at setup, none deselected; and another test
   passed. The script

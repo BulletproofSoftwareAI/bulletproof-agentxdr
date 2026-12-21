@@ -30,7 +30,6 @@ checks this file and keeps its lists in step with the code and the tests.
 """
 
 import errno
-import fnmatch
 import importlib.util
 import os
 import re
@@ -38,6 +37,7 @@ import socket
 import sys
 
 import pytest
+from _pytest.pathlib import fnmatch_ex  # pytest's own matcher for python_files and norecursedirs
 
 SWITCH = "AGENTXDR_ZERO_SIBLINGS"
 
@@ -93,11 +93,12 @@ SIBLING_MODULES = {
     "tests/test_memgraph.py": "Memgraph",
 }
 
-# A word each module's skip reason must hold (any case), so that a skip for some other
-# reason (an empty parameter set, say) is not taken for a missing sibling.
+# The name each module's skip reason must hold (any case, as words of their own), so
+# that a skip for some other reason (an empty parameter set, out of memory) is not
+# taken for a missing sibling.
 SIBLING_REASON_WORDS = {
-    "tests/test_contain_e2e.py": "broker",
-    "tests/test_memory_rollback_e2e.py": "memory",
+    "tests/test_contain_e2e.py": "authz-broker",
+    "tests/test_memory_rollback_e2e.py": "memory stack",
     "tests/test_memgraph.py": "memgraph",
 }
 
@@ -253,7 +254,7 @@ def _names(reason: str, word: str) -> bool:
 def _test_modules(config) -> list[str]:
     """Every file under the test paths that pytest would collect as a test module: test
     paths may be globs; a file named directly is collected whatever its name; folders
-    matching ``norecursedirs`` are not entered."""
+    matching ``norecursedirs`` are not entered (patterns matched as pytest matches them)."""
     patterns = config.getini("python_files")
     skip_dirs = config.getini("norecursedirs")
     root = config.rootpath
@@ -266,10 +267,10 @@ def _test_modules(config) -> list[str]:
                 continue
             for path in base.rglob("*.py") if base.is_dir() else ():
                 rel = path.relative_to(root)
-                below = rel.relative_to(base.relative_to(root)).parts[:-1]
-                if any(d == "__pycache__" or any(fnmatch.fnmatch(d, p) for p in skip_dirs) for d in below):
+                dirs = [p for p in path.parents if p != base and base in p.parents]
+                if any(d.name == "__pycache__" or any(fnmatch_ex(p, d) for p in skip_dirs) for d in dirs):
                     continue
-                if any(fnmatch.fnmatch(path.name, p) for p in patterns):
+                if any(fnmatch_ex(p, path) for p in patterns):
                     found.add(rel.as_posix())
     return sorted(found)
 

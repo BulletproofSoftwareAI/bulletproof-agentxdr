@@ -37,7 +37,7 @@ DETERMINISTIC = ("\n\ndef _network_problems():\n    return []\n\n\nSIBLING_PORTS
                  f"SIBLING_PACKAGES = {{{FAKE_PACKAGE!r}: 'a test sibling'}}\n")
 
 SKIPPING = {
-    "tests/test_contain_e2e.py": 'import pytest\npytest.skip("no broker here", allow_module_level=True)\n',
+    "tests/test_contain_e2e.py": 'import pytest\npytest.skip("no authz-broker here", allow_module_level=True)\n',
     "tests/test_memory_rollback_e2e.py": 'import pytest\npytest.skip("no memory stack here", allow_module_level=True)\n',
     "tests/test_memgraph.py": ('import pytest\npytestmark = pytest.mark.skipif(True, reason="no Memgraph here")\n\n\n'
                                'def test_graph():\n    pass\n'),
@@ -168,11 +168,13 @@ def test_each_real_sibling_module_skips_with_a_reason_that_names_its_sibling():
         pytest.skip("a sibling's package is installed here, so its module would not skip")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *zs.SIBLING_MODULES],
-                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-    reasons = dict(re.findall(r"^SKIPPED \[\d+\] (tests/[\w/]+\.py):\d+: (.*)$", r.stdout, re.M))
-    assert set(reasons) == set(zs.SIBLING_MODULES), r.stdout
-    for module, reason in reasons.items():
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "--color=no", "-p", "no:cacheprovider",
+                        *zs.SIBLING_MODULES], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert re.fullmatch(r"\d+ skipped(, \d+ warnings?)? in .*", r.stdout.splitlines()[-1]), r.stdout  # nothing else
+    skips = re.findall(r"^SKIPPED \[\d+\] (tests/[\w/]+\.py):\d+: (.*)$", r.stdout, re.M)
+    assert {m for m, _ in skips} == set(zs.SIBLING_MODULES), r.stdout
+    for module, reason in skips:
         assert zs._names(reason, zs.SIBLING_REASON_WORDS[module]), (module, reason)
 
 
@@ -185,6 +187,9 @@ def test_the_module_inventory_follows_globs_files_and_norecursedirs(tmp_path):
            "testpaths": ["tests", "ext*", "solo.py"]}
     config = types.SimpleNamespace(getini=ini.__getitem__, rootpath=tmp_path)
     assert zs._test_modules(config) == ["solo.py", "tests/sub/test_b.py", "tests/test_a.py"]
+    # Patterns that name a path, as pytest matches them.
+    ini.update(python_files=["test_*.py", "extra/check_*.py"], norecursedirs=["tests/sub", ".*"])
+    assert zs._test_modules(config) == ["extra/check_e.py", "solo.py", "tests/build/test_c.py", "tests/test_a.py"]
 
 
 def _listener(family, host):
@@ -304,6 +309,7 @@ def test_a_module_left_out_of_collection_fails_the_run(tmp_path):
     "import pytest\n\n\n@pytest.mark.parametrize('x', [])\ndef test_graph(x):\n    pass\n",
     "import pytest\n\n\n@pytest.mark.parametrize('memgraph', [])\ndef test_graph(memgraph):\n    pass\n",
     "import pytest\n\npytest.skip('too slow for CI', allow_module_level=True)\n",
+    "import pytest\n\npytest.skip('out of memory', allow_module_level=True)\n",
 ])
 def test_a_sibling_skip_for_another_reason_fails_the_run(tmp_path, body):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
@@ -336,10 +342,10 @@ def test_a_bare_unittest_skip_has_no_reason(tmp_path, raise_):
 
 
 def test_a_unittest_skip_with_a_reason_counts(tmp_path):
-    files = {**SKIPPING, "tests/test_contain_e2e.py": "import unittest\nraise unittest.SkipTest('no broker here')\n"}
+    files = {**SKIPPING, "tests/test_contain_e2e.py": "import unittest\nraise unittest.SkipTest('no authz-broker here')\n"}
     rc, out = run(tmp_path, {**files, **PLAIN})
     assert rc == 0, out
-    assert "zero-siblings: tests/test_contain_e2e.py skipped (needs authz-broker): no broker here" in out
+    assert "zero-siblings: tests/test_contain_e2e.py skipped (needs authz-broker): no authz-broker here" in out
 
 
 def test_an_xpass_is_not_a_passing_test(tmp_path):
@@ -433,11 +439,14 @@ def test_the_sibling_module_list_matches_the_suite():
 
 
 @pytest.mark.parametrize("reason,word,names", [
-    ("authz-broker not installed (set AGENTXDR_E2E_REQUIRED=1 to fail instead)", "broker", True),
-    ("no memory stack (run scripts/memory-rollback-e2e.sh)", "memory", True),
+    ("authz-broker not installed (set AGENTXDR_E2E_REQUIRED=1 to fail instead)", "authz-broker", True),
+    ("no memory stack (run scripts/memory-rollback-e2e.sh)", "memory stack", True),
     ("set AGENTXDR_TEST_MEMGRAPH_URI to a disposable Memgraph", "memgraph", True),
     ("got empty parameter set ['x'], function test_memgraph_steps at /src/tests/test_memgraph.py:4", "memgraph", False),
     ("set AGENTXDR_TEST_MEMGRAPH_URI", "memgraph", False),
+    ("out of memory", "memory stack", False),
+    ("memory stacks exhausted", "memory stack", False),
+    ("broker busy", "authz-broker", False),
 ])
 def test_a_reason_names_its_sibling_only_as_a_word_of_its_own(reason, word, names):
     assert zs._names(reason, word) is names

@@ -1483,27 +1483,58 @@ def _get_answers_garbage(fake):
                                              "retired": [*json.loads(real(b).content)["retired"], 42]})
 
 
-@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage], ids=["403", "malformed"])
-def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_but_never_restores_them(get_fails):
+def _get_answers_empty(fake):
+    real = fake.op_get
+    fake.op_get = lambda b: fake._json(200, {**json.loads(real(b).content), "retired": []})
+
+
+@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty],
+                         ids=["403", "malformed", "empty"])
+def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
     fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
     assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
     assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
+    listing = r.memory_snapshot()[0][hidden]
+    assert listing["retired_count"] == 0 and listing["retired_unconfirmed"] is True
     fresh, _, _ = mrunner(fake, clock)  # rebuilt from the records: the candidates come back as candidates
     fresh.restore(p for kind, p in records if kind in ("response", "memory_intent"))
     assert fresh.memory.held_ids[hidden] == [] and fresh.memory.candidate_ids[hidden] == [y]
-    # an undo whose answer is lost: the candidates join the guard
+    # an undo whose answer is lost (the bridge did restore y): the candidates join the guard ...
     fake.no_grant, fake.lose_answer = set(), {"undo"}
     fake.op_get = type(fake).op_get.__get__(fake)
     with pytest.raises(httpx.ReadTimeout):
         r.undo(hidden, actor="oncall", reason="restore it")
-    assert r.memory.undo_unresolved[hidden] == {canonical_id(y)}
-    # found undone elsewhere: the rollback may never have held them, so they are not marked restored
+    assert r.memory.undo_unresolved[hidden] == {canonical_id(y)} and fake.memories[y] is None
+    # ... so a retire of y from another step waits, unsent
     fake.lose_answer = set()
+    sent = len(fake.retires())
+    held_back = rb(poison(r, record_id="rec_c", ids=[y]))
+    assert held_back["outcome"] == "failed" and held_back["error"] == "undo_unresolved"
+    assert len(fake.retires()) == sent and fake.memories[y] is None
+    # the undo, answered NotFound (already done): y was restored, so it is never retired again
     out = r.undo(hidden, actor="oncall", reason="restore it")
     assert out["outcome"] == "already_undone"
-    assert canonical_id(y) not in r.memory.restored and hidden not in r.memory.candidate_ids
+    assert canonical_id(y) in r.memory.restored and hidden not in r.memory.candidate_ids
     assert hidden not in r.memory.undo_unresolved
+    clock.t += BACKOFF_S + 1
+    r.retry_pending("enforce")
+    assert fake.memories[y] is None, "the waiting retire does not hide what the operator restored"
+
+
+def test_a_reconciled_step_recorded_with_no_ids_replays_its_target_as_candidates():
+    # A reconciled step written with `retired: []` and no candidate fields (as an earlier build
+    # recorded one, reading the bridge's ids under the wrong name) still guards its target.
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    y = IDS[1]
+    rec = {"agent_id": "agent-m", "playbook": PB, "record_id": "rec_old",
+           "steps": [{"action": "rollback", "request_id": "agentxdr:rec_old", "outcome": "reconciled",
+                      "rollback_id": "rb_old", "retired": [], "target": {"ids": [y]}, "pending": False}]}
+    r.restore([rec])
+    assert r.memory.held_ids["rb_old"] == [] and r.memory.candidate_ids["rb_old"] == [y]
+    assert r.memory.guard_ids("rb_old") == {canonical_id(y)}
 
 
 # -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------

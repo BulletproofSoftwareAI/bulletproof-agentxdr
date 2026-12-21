@@ -7,8 +7,9 @@ has only loopback. With it on, this file:
 1. stops the run before any test is collected when it is not the whole suite (paths,
    ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--ignore-glob``, ``--lf``, ``--ff``,
    ``--sw``, ``--sw-skip``, ``--sw-reset``, ``--collect-only``, ``--setup-only``,
-   ``--setup-plan``, ``-o``, ``-c``, ``--rootdir`` or ``--confcutdir`` given, or a run
-   from a subfolder), or when a
+   ``--setup-plan``, ``-o``, ``-c``, ``--rootdir`` or ``--confcutdir`` given, a run
+   from a subfolder, a config file other than pyproject.toml, or pytest's discovery
+   settings narrowed), or when a
    sibling could be reached: a setting the node reads for a broker, event-router, memory
    bridge, Memgraph, judge, webhook, SIEM or feed is present (under either prefix,
    ``AGENTXDR_`` or the pre-0.4.0 ``AGENTDR_``, even empty), or a sibling test gate is;
@@ -96,14 +97,23 @@ SIBLING_MODULES = {
 # theirs is not the "another test passed" the check asks for.
 SELF_TESTS = "tests/test_zero_siblings.py"
 
-# The name each module's skip reason must hold (any case, as words of their own), so
-# that a skip for some other reason (an empty parameter set, out of memory) is not
-# taken for a missing sibling.
-SIBLING_REASON_WORDS = {
-    "tests/test_contain_e2e.py": "authz-broker",
-    "tests/test_memory_rollback_e2e.py": "memory stack",
-    "tests/test_memgraph.py": "memgraph",
+# What each module's skip reason must say (any case, as words of their own): its own
+# missing-dependency message, so that a skip for some other reason (an empty parameter
+# set, out of memory, a quarantine that names the sibling) is not taken for a missing
+# sibling. tests/test_zero_siblings.py checks the real modules still say it.
+SIBLING_REASONS = {
+    "tests/test_contain_e2e.py": "authz-broker not installed",
+    "tests/test_memory_rollback_e2e.py": "no memory stack",
+    "tests/test_memgraph.py": "set AGENTXDR_TEST_MEMGRAPH_URI",
 }
+
+# pytest's discovery defaults: narrowing them in a config file is a partial run too.
+DISCOVERY_DEFAULTS = {
+    "python_files": ["test_*.py", "*_test.py"],
+    "python_classes": ["Test"],
+    "python_functions": ["test"],
+}
+CONFIG_FILE = "pyproject.toml"
 
 # Reasons that say nothing about a missing sibling.
 EMPTY_REASONS = {"", "unconditional skip"}
@@ -132,6 +142,11 @@ def _selection_problems(config) -> list[str]:
                       ("confcutdir", "--confcutdir")):
         if getattr(config.option, opt, None):
             problems.append(f"{flag} given: run the whole suite")
+    if config.inipath != config.rootpath / CONFIG_FILE:
+        problems.append(f"configured by {config.inipath}, not {CONFIG_FILE}: run the whole suite")
+    for name, default in DISCOVERY_DEFAULTS.items():
+        if list(config.getini(name)) != default:
+            problems.append(f"{name} is {config.getini(name)}, not pytest's default: run the whole suite")
     return problems
 
 
@@ -225,11 +240,10 @@ class _Tally:
                 self.problems.append(f"{module} (needs {sibling}) was not skipped: it must be in the run and skip")
             if any(r in EMPTY_REASONS for r in self.skipped[module]):
                 self.problems.append(f"{module} was skipped with no reason")
-            word = SIBLING_REASON_WORDS[module]
-            other = {r for r in self.skipped[module] if r not in EMPTY_REASONS
-                     and (r.startswith(_PYTEST_EMPTY_PARAMS) or not _names(r, word))}
+            says = SIBLING_REASONS[module]
+            other = {r for r in self.skipped[module] if r not in EMPTY_REASONS and not _names(r, says)}
             for r in sorted(other):
-                self.problems.append(f"{module} was skipped for another reason ({r!r}): its skip must name {word}")
+                self.problems.append(f"{module} was skipped for another reason ({r!r}): its skip must say {says!r}")
         missing = sorted(set(_test_modules(config)) - self.modules)
         if missing:
             self.problems.append(f"{len(missing)} test modules were not collected ({', '.join(missing[:5])}): "
@@ -244,14 +258,10 @@ class _Tally:
             self.problems.append(f"no test passed (outside the sibling modules and {SELF_TESTS})")
 
 
-# The skip pytest makes for a parametrize with no cases, whatever its argument names.
-_PYTEST_EMPTY_PARAMS = "got empty parameter set"
-
-
-def _names(reason: str, word: str) -> bool:
-    """Whether ``reason`` holds ``word`` as a word of its own, not in a path or a name."""
+def _names(reason: str, words: str) -> bool:
+    """Whether ``reason`` holds ``words`` (any case) on their own, not in a path or a name."""
     text = re.sub(r"\S*[/\\]\S*|\S+\.py\S*", " ", reason.lower())
-    return re.search(rf"(?<![a-z0-9_]){re.escape(word)}(?![a-z0-9_])", text) is not None
+    return re.search(rf"(?<![a-z0-9_]){re.escape(words.lower())}(?![a-z0-9_])", text) is not None
 
 
 def _is_venv(path) -> bool:

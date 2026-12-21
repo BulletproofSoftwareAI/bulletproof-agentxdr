@@ -37,9 +37,9 @@ DETERMINISTIC = ("\n\ndef _network_problems():\n    return []\n\n\nSIBLING_PORTS
                  f"SIBLING_PACKAGES = {{{FAKE_PACKAGE!r}: 'a test sibling'}}\n")
 
 SKIPPING = {
-    "tests/test_contain_e2e.py": 'import pytest\npytest.skip("no authz-broker here", allow_module_level=True)\n',
+    "tests/test_contain_e2e.py": 'import pytest\npytest.skip("authz-broker not installed here", allow_module_level=True)\n',
     "tests/test_memory_rollback_e2e.py": 'import pytest\npytest.skip("no memory stack here", allow_module_level=True)\n',
-    "tests/test_memgraph.py": ('import pytest\npytestmark = pytest.mark.skipif(True, reason="no Memgraph here")\n\n\n'
+    "tests/test_memgraph.py": ('import pytest\npytestmark = pytest.mark.skipif(True, reason="set AGENTXDR_TEST_MEMGRAPH_URI for Memgraph")\n\n\n'
                                'def test_graph():\n    pass\n'),
 }
 PLAIN = {"tests/test_plain.py": "def test_alone():\n    pass\n"}
@@ -69,7 +69,8 @@ def test_a_clean_run_passes_and_names_each_skip(tmp_path):
     assert rc == 0, out
     assert "zero-siblings: no sibling setting, package, interface, route or port; whole suite" in out
     for module, sibling in zs.SIBLING_MODULES.items():
-        assert re.search(rf"zero-siblings: {re.escape(module)} skipped \(needs {re.escape(sibling)}\): no .+ here", out), out
+        reason = re.escape(zs.SIBLING_REASONS[module])
+        assert re.search(rf"zero-siblings: {re.escape(module)} skipped \(needs {re.escape(sibling)}\): .*{reason}", out), out
 
 
 def test_off_without_the_switch(tmp_path):
@@ -137,6 +138,19 @@ def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
     assert "zero-siblings: " in out and flag in out
 
 
+@pytest.mark.parametrize("files,problem", [
+    ({"pytest.ini": "[pytest]\ntestpaths = tests\n"}, "pytest.ini, not pyproject.toml"),
+    ({"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\npython_functions = ["test_steps*"]\n'},
+     "python_functions is ['test_steps*'], not pytest's default"),
+    ({"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\npython_files = ["test_plain.py"]\n'},
+     "python_files is ['test_plain.py'], not pytest's default"),
+])
+def test_a_narrowed_configuration_stops_the_run(tmp_path, files, problem):
+    rc, out = run(tmp_path, {**SKIPPING, **PLAIN, **files})
+    assert rc == pytest.ExitCode.USAGE_ERROR, out
+    assert problem in out
+
+
 def test_a_test_deselected_by_a_plugin_fails_the_run(tmp_path):
     plugin = ("def pytest_collection_modifyitems(config, items):\n"
               "    gone = [i for i in items if i.name == 'test_alone']\n"
@@ -163,19 +177,20 @@ def test_the_sibling_ports_include_each_siblings_default():
 
 
 def test_each_real_sibling_module_skips_with_a_reason_that_names_its_sibling():
-    assert set(zs.SIBLING_REASON_WORDS) == set(zs.SIBLING_MODULES)
+    assert set(zs.SIBLING_REASONS) == set(zs.SIBLING_MODULES)
     if any(importlib.util.find_spec(p) for p in zs.SIBLING_PACKAGES):
         pytest.skip("a sibling's package is installed here, so its module would not skip")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AGENTXDR_", "AGENTDR_")) and k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "--color=no", "-p", "no:cacheprovider",
                         *zs.SIBLING_MODULES], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-    assert r.returncode == 0, r.stdout + r.stderr
+    # 5 (nothing collected) when every module skips at collection.
+    assert r.returncode in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), r.stdout + r.stderr
     assert re.fullmatch(r"\d+ skipped(, \d+ warnings?)? in .*", r.stdout.splitlines()[-1]), r.stdout  # nothing else
     skips = re.findall(r"^SKIPPED \[\d+\] (tests/[\w/]+\.py):\d+: (.*)$", r.stdout, re.M)
     assert {m for m, _ in skips} == set(zs.SIBLING_MODULES), r.stdout
     for module, reason in skips:
-        assert zs._names(reason, zs.SIBLING_REASON_WORDS[module]), (module, reason)
+        assert zs._names(reason, zs.SIBLING_REASONS[module]), (module, reason)
 
 
 def test_the_module_inventory_follows_globs_files_and_norecursedirs(tmp_path):
@@ -234,7 +249,7 @@ XFAILS = [
 @pytest.mark.parametrize("body", XFAILS)
 def test_a_sibling_test_that_runs_as_an_xfail_fails_the_run(tmp_path, body):
     # Beside a test that skips with a reason, so the module has a skip.
-    skipped = "\n\n@pytest.mark.skip(reason='no Memgraph here')\ndef test_other():\n    pass\n"
+    skipped = "\n\n@pytest.mark.skip(reason='set AGENTXDR_TEST_MEMGRAPH_URI')\ndef test_other():\n    pass\n"
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": "import pytest\n\n\n" + body + skipped})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
     assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph" in out
@@ -317,12 +332,13 @@ def test_a_module_left_out_of_collection_fails_the_run(tmp_path):
     "import pytest\n\n\n@pytest.mark.parametrize('memgraph', [])\ndef test_graph(memgraph):\n    pass\n",
     "import pytest\n\npytest.skip('too slow for CI', allow_module_level=True)\n",
     "import pytest\n\npytest.skip('out of memory', allow_module_level=True)\n",
+    "import pytest\n\npytest.skip('Memgraph tests quarantined for flakiness', allow_module_level=True)\n",
 ])
 def test_a_sibling_skip_for_another_reason_fails_the_run(tmp_path, body):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
     assert "zero-siblings: tests/test_memgraph.py was skipped for another reason" in out
-    assert "its skip must name memgraph" in out
+    assert "its skip must say 'set AGENTXDR_TEST_MEMGRAPH_URI'" in out
 
 
 def test_a_sibling_test_that_skips_from_its_body_fails_the_run(tmp_path):
@@ -334,7 +350,7 @@ def test_a_sibling_test_that_skips_from_its_body_fails_the_run(tmp_path):
 
 def test_a_sibling_test_whose_setup_fails_is_named(tmp_path):
     body = ("import pytest\n\n\n@pytest.fixture\ndef g():\n    raise ConnectionError('no Memgraph')\n\n\n"
-            "def test_graph(g):\n    pass\n\n\n@pytest.mark.skip(reason='no Memgraph here')\ndef test_other():\n    pass\n")
+            "def test_graph(g):\n    pass\n\n\n@pytest.mark.skip(reason='set AGENTXDR_TEST_MEMGRAPH_URI')\ndef test_other():\n    pass\n")
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, "tests/test_memgraph.py": body})
     assert rc == pytest.ExitCode.TESTS_FAILED, out
     assert "zero-siblings: tests/test_memgraph.py::test_graph ran with no Memgraph" in out
@@ -349,10 +365,10 @@ def test_a_bare_unittest_skip_has_no_reason(tmp_path, raise_):
 
 
 def test_a_unittest_skip_with_a_reason_counts(tmp_path):
-    files = {**SKIPPING, "tests/test_contain_e2e.py": "import unittest\nraise unittest.SkipTest('no authz-broker here')\n"}
+    files = {**SKIPPING, "tests/test_contain_e2e.py": "import unittest\nraise unittest.SkipTest('authz-broker not installed')\n"}
     rc, out = run(tmp_path, {**files, **PLAIN})
     assert rc == 0, out
-    assert "zero-siblings: tests/test_contain_e2e.py skipped (needs authz-broker): no authz-broker here" in out
+    assert "zero-siblings: tests/test_contain_e2e.py skipped (needs authz-broker): authz-broker not installed" in out
 
 
 def test_an_xpass_is_not_a_passing_test(tmp_path):
@@ -446,9 +462,10 @@ def test_the_sibling_module_list_matches_the_suite():
 
 
 @pytest.mark.parametrize("reason,word,names", [
-    ("authz-broker not installed (set AGENTXDR_E2E_REQUIRED=1 to fail instead)", "authz-broker", True),
-    ("no memory stack (run scripts/memory-rollback-e2e.sh)", "memory stack", True),
-    ("set AGENTXDR_TEST_MEMGRAPH_URI to a disposable Memgraph", "memgraph", True),
+    ("authz-broker not installed (set AGENTXDR_E2E_REQUIRED=1 to fail instead)", "authz-broker not installed", True),
+    ("no memory stack (run scripts/memory-rollback-e2e.sh)", "no memory stack", True),
+    ("set AGENTXDR_TEST_MEMGRAPH_URI to a disposable Memgraph", "set AGENTXDR_TEST_MEMGRAPH_URI", True),
+    ("Memgraph tests quarantined for flakiness", "set AGENTXDR_TEST_MEMGRAPH_URI", False),
     ("got empty parameter set ['x'], function test_memgraph_steps at /src/tests/test_memgraph.py:4", "memgraph", False),
     ("set AGENTXDR_TEST_MEMGRAPH_URI", "memgraph", False),
     ("out of memory", "memory stack", False),

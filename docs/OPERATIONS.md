@@ -1129,8 +1129,9 @@ doing. Set `AGENTXDR_MODE=enforce` once the false positives are acceptable for e
 reason that would hold. The mode is node-wide (there is no per-reason or per-consequence
 switch), so a reason you are not ready to enforce means staying in shadow. After the
 change, check the `mode` that `/health` reports. Keep a node with business units in
-shadow (see [Tenants](#tenants-business-units)): their holds are recorded, but nothing
-resolves them.
+shadow (see [Tenants](#tenants-business-units)): in enforce mode a business unit's held
+steps are never released, because verdicts come only from the default tenant's broker
+feed.
 
 ## Siblings
 

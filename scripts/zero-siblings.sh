@@ -6,7 +6,8 @@
 # refuses to start if any sibling could be reached and fails the run unless every test
 # that needs one was skipped with a reason. Exit status is pytest's, except: 70 when
 # pytest passes without the conftest's summary line (the check did not run), and 69
-# when there is no python, or neither root nor sudo (codes pytest does not use).
+# when there is no python, or neither root nor passwordless sudo (codes pytest does not
+# use). A failure of unshare or ip itself is reported with its own status.
 #
 #   bash scripts/zero-siblings.sh -q -rs      # arguments go to pytest
 #
@@ -46,6 +47,7 @@ run_as_root() {
 
 run_with_sudo() {
   command -v sudo >/dev/null || { echo "zero-siblings: needs root or sudo (for unshare --net)" >&2; return 69; }
+  sudo -n true 2>/dev/null || { echo "zero-siblings: sudo needs a password here; run as root or with passwordless sudo" >&2; return 69; }
   # The launcher starts under sudo's reset environment; an interpreter built with a
   # shared libpython (actions/setup-python's) needs LD_LIBRARY_PATH to start at all.
   local pre=()

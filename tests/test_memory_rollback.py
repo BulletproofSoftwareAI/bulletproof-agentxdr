@@ -31,8 +31,8 @@ from agentxdr.config import Config
 from agentxdr.detect import Catalog
 from agentxdr.normalizer import from_otel_span, from_router_event
 from agentxdr.normalizer.schema import MAX_MEMORY_ID_LEN, MAX_MEMORY_IDS
-from agentxdr.respond.memory import (MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
-                                     MemoryRollback, NotRolledBackHere)
+from agentxdr.respond.memory import (MEMORY_NO_GRANT, MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+                                     MemoryRollback, NotRolledBackHere, bridge_error)
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
                                         Playbooks)
 from agentxdr.server import build_app
@@ -71,6 +71,7 @@ class FakeBridge:
         self.incomplete = set()
         self.answer = None  # (status, error text) forced on a retire
         self.lose_answer = set()  # operations to commit once and then time out (the answer is lost)
+        self.no_grant = set()  # operations the key's principal has no grant for (403 AccessDenied)
         self.seq = 0
 
     def client(self):
@@ -105,6 +106,9 @@ class FakeBridge:
         required, optional = OPS[body["operation"]]
         if not required <= set(body) or set(body) - required - optional:
             return self._json(400, {"success": False, "error": "Invalid rollback request: keys"})
+        if body["operation"] in self.no_grant:  # per-principal access (memory AMG P2 item 16): after the body check
+            return self._json(403, {"success": False, "error": f'AccessDenied: principal "responder" has no "rollback" '
+                                                               f'grant (/memory/rollback {body["operation"]}) ({BRIDGE_TEXT})'})
         resp = getattr(self, "op_" + body["operation"])(body)
         if body["operation"] in self.lose_answer:  # committed above; the caller never hears
             self.lose_answer.discard(body["operation"])
@@ -340,6 +344,36 @@ def test_a_bad_key_fails_is_not_owed_and_names_a_fixed_refusal():
     assert step["refused"] == MEMORY_REFUSAL and r.memory.last_refusal == MEMORY_REFUSAL
     assert r.memory.pending == {} and counters["rollback_failed"] == 1
     assert BRIDGE_TEXT not in json.dumps(step)
+
+
+def test_a_principal_without_the_rollback_grant_is_named_not_owed_and_retires_nothing():
+    # Bridges with per-principal access answer 403 AccessDenied for a known key whose
+    # principal lacks the rollback grant: a fixed message says so (not "wrong key").
+    fake = FakeBridge()
+    fake.no_grant = {"retire", "undo"}
+    clock = Clock()
+    r, _, counters = mrunner(fake, clock=clock)
+    step = rb(poison(r))
+    assert step["outcome"] == "failed" and step["pending"] is False and step["error"] == "AccessDenied"
+    assert step["refused"] == MEMORY_NO_GRANT and r.memory.last_refusal == MEMORY_NO_GRANT
+    assert r.memory.pending == {} and r.memory.rolled_back == {} and counters["rollback_failed"] == 1
+    assert all(v is None for v in fake.memories.values())
+    assert BRIDGE_TEXT not in json.dumps(step) and "responder" not in json.dumps(step)
+    # The control: the same key once the principal holds the grant (after the refusal's back-off).
+    fake.no_grant = set()
+    clock.t += BACKOFF_S + 1
+    assert rb(poison(r, record_id="rec_step2"))["outcome"] == "rolled_back" and r.memory.last_refusal is None
+
+
+@pytest.mark.parametrize("status, text, refusal", [
+    (401, "Unauthorized", MEMORY_REFUSAL),
+    (403, "Forbidden", MEMORY_REFUSAL),  # a 403 that is not the bridge's AccessDenied keeps the key message
+    (403, 'AccessDenied: principal "x" has no "rollback" grant', MEMORY_NO_GRANT),
+    (500, "AccessDenied: the access check failed", None),  # a failed check is a store failure: owed
+])
+def test_the_refusal_message_follows_the_status_and_the_error_name(status, text, refusal):
+    err = bridge_error(httpx.Response(status, json={"success": False, "error": text}))
+    assert err.refusal == refusal and err.refused is (refusal is not None)
 
 
 def test_request_conflict_is_permanent_and_retires_nothing():
@@ -866,6 +900,13 @@ def test_undo_errors_answer_502_with_fixed_text(tmp_path, monkeypatch):
     r = _undo(c, rid, t["operator"])
     assert r.status_code == 502 and r.json()["detail"] == "undo failed: " + MEMORY_REFUSAL
     assert BRIDGE_TEXT not in r.text
+    fake.key, fake.no_grant = CREDENTIAL, {"undo"}
+    r = _undo(c, rid, t["operator"])
+    assert r.status_code == 502 and r.json()["detail"] == "undo failed: " + MEMORY_NO_GRANT
+    assert BRIDGE_TEXT not in r.text
+    h = health(c)["memory_rollback"]
+    assert h["status"] == "degraded" and h["detail"] == "last memory bridge call failed: " + MEMORY_NO_GRANT
+    assert c.get("/v1/memory/rollbacks", headers=H(t["auditor"])).json()["held"][0]["rollback_id"] == rid
 
 
 def test_undo_without_a_memory_link_is_409(tmp_path, monkeypatch):

@@ -11,8 +11,10 @@ time window (see :mod:`agentxdr.respond.playbooks`).
 Errors come back as :class:`MemoryBridgeError` with the HTTP status and the bridge's
 error *name* only (``TooMany``, ``RequestConflict``, ``Partial``...), taken from a
 fixed list; the bridge's message is never kept, so nothing it says reaches a record,
-health or an HTTP answer. The key is an admin credential: it is held in the request
-headers only, and never logged, recorded or shown in ``repr``.
+health or an HTTP answer. A 401 (unknown key) and a 403 ``AccessDenied`` (the key's
+principal has no ``rollback`` grant) each get their own fixed message. The key can
+retire any memory: it is held in the request headers only, and never logged,
+recorded or shown in ``repr``.
 """
 
 from __future__ import annotations
@@ -23,9 +25,13 @@ import httpx
 
 #: The bridge's error names (bulletproof-memory ``RollbackErrorCode``); any other is ``http_<status>``.
 BRIDGE_ERROR_NAMES = frozenset({"PredicateEmpty", "PredicateInvalid", "TooMany", "ScanIncomplete", "NotFound",
-                                "Partial", "RequestConflict"})
-#: The fixed health and record message for a 401/403 from the bridge.
+                                "Partial", "RequestConflict", "AccessDenied"})
+#: The fixed health and record message for a 401 from the bridge (or a 403 that is not AccessDenied).
 MEMORY_REFUSAL = "memory bridge refused the key: AGENTXDR_MEMORY_KEY is missing or wrong"
+#: The fixed message for a 403 AccessDenied: a bridge with per-principal access (bulletproof-memory,
+#: AMG P2 item 16) knows the key, but the key's principal does not hold the ``rollback`` grant.
+MEMORY_NO_GRANT = ("memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no rollback grant "
+                   "(grant it read and rollback in the bridge's access policy)")
 #: Longest id or rollback id kept from a bridge answer; longer ones are dropped.
 MAX_ID_LEN = 128
 #: Most ids kept from any one list in a bridge answer (a rollback takes at most 1000).
@@ -66,8 +72,15 @@ class MemoryBridgeError(Exception):
 
     @property
     def refused(self) -> bool:
-        """The bridge refused the key."""
+        """The bridge refused the key, or the key's principal lacks the grant."""
         return self.status in (401, 403)
+
+    @property
+    def refusal(self) -> Optional[str]:
+        """The fixed message for a refusal (never the bridge's text), or None when not refused."""
+        if not self.refused:
+            return None
+        return MEMORY_NO_GRANT if self.status == 403 and self.name == "AccessDenied" else MEMORY_REFUSAL
 
 
 def canonical_id(value: str) -> str:

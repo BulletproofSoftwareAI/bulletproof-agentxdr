@@ -17,7 +17,7 @@ AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
 AGENTXDR_MEMORY_URL    the memory governance bridge base url (its POST
                     /memory/rollback, from bulletproof-memory) for the rollback
                     playbook action (unset = rollback off)
-AGENTXDR_MEMORY_KEY    the bridge's x-api-key, an admin credential at the bridge.
+AGENTXDR_MEMORY_KEY    the bridge's x-api-key: a principal with the read and rollback grants.
                     Unset = rollback off; with it, the memory URL and enforce
                     mode, playbooks can retire the memory ids a poisoned write names
 AGENTXDR_MEMORY_ROLLBACK  experimental turns the memory rollback on (it is
@@ -249,7 +249,7 @@ class Config:
     feed_interval_s: float = 5.0
     broker_contain_token: str | None = None
     memory_url: str | None = None
-    memory_key: str | None = field(default=None, repr=False)  # an admin credential at the bridge
+    memory_key: str | None = field(default=None, repr=False)  # can retire any memory at the bridge (read + rollback grants)
     memory_rollback: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental only; off by default
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)

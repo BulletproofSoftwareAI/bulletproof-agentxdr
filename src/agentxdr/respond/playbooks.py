@@ -76,7 +76,7 @@ import yaml
 from ..detect.catalog import Catalog
 from ..normalizer.schema import UNVERIFIED_PREFIX
 from .actions import Responder, broker_refusal
-from .memory import (BRIDGE_ERROR_NAMES, MEMORY_REFUSAL, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
+from .memory import (BRIDGE_ERROR_NAMES, AlreadyUndone, MemoryBridgeError, MemoryLinkOff,
                      MemoryRollback, MemoryRollbackOff, NotRolledBackHere, canonical_id, clean_copies, clean_id,
                      clean_ids)
 
@@ -217,7 +217,7 @@ class MemoryLink:
     client: Optional[MemoryRollback] = None
     enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
-    last_refusal: Optional[str] = None  # MEMORY_REFUSAL when the bridge last refused the key
+    last_refusal: Optional[str] = None  # MEMORY_REFUSAL or MEMORY_NO_GRANT when the bridge last refused
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
     # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state}
     # (state: INTENDED, SENT or ANSWERED).
@@ -565,7 +565,7 @@ class PlaybookRunner:
     def _retire_failed(self, req_id: str, order: dict[str, Any], exc: MemoryBridgeError) -> dict[str, Any]:
         m = self.memory
         m.last_ok = False
-        m.last_refusal = MEMORY_REFUSAL if exc.refused else None
+        m.last_refusal = exc.refusal
         res: dict[str, Any] = {"outcome": "failed", "error": exc.name}
         rid = exc.detail.get("rollback_id") if exc.name == "Partial" else None
         if rid:
@@ -588,7 +588,7 @@ class PlaybookRunner:
             m.pending.pop(req_id, None)
             if exc.refused:
                 m.failed_at = self._clock()
-                res["refused"] = MEMORY_REFUSAL
+                res["refused"] = exc.refusal
         res.update(self._owed_fields(req_id))
         self._counters["rollback_failed"] += 1
         return res
@@ -794,8 +794,8 @@ class PlaybookRunner:
                 else:
                     error = exc
                     outcome = {"outcome": "failed", "error": exc.name,
-                               **({"refused": MEMORY_REFUSAL} if exc.refused else {})}
-                    m.last_refusal = MEMORY_REFUSAL if exc.refused else None
+                               **({"refused": exc.refusal} if exc.refused else {})}
+                    m.last_refusal = exc.refusal
             except Exception as exc:  # noqa: BLE001 - recorded, then raised to the caller
                 error = exc
                 outcome = {"outcome": "failed", "error": type(exc).__name__}

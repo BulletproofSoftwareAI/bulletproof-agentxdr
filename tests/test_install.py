@@ -208,7 +208,7 @@ DOCKER_STUB = '''#!{python}
 # Stands in for `docker compose` as install.sh calls it. The data volume is $FAKE_DATA:
 # programs run with --entrypoint sh see it at /data. `init node` creates the node and
 # prints tokens the way the app does.
-import os, subprocess, sys
+import json, os, subprocess, sys
 args, data = sys.argv[1:], os.environ["FAKE_DATA"]
 log = open(os.environ["FAKE_LOG"], "a")
 assert args[0] == "compose", args
@@ -237,6 +237,10 @@ if entrypoint is None:
     print("  collector  [ingest]    adr_COLLECTOR_TOKEN")
     print("  operator   [operator]  adr_OPERATOR_TOKEN")
     sys.exit(0)
+if entrypoint == "python":  # the settings check: the app's own code, with the container's settings
+    if os.environ.get("FAKE_CHECK_FAILS"):
+        sys.exit(125)
+    sys.exit(subprocess.run([sys.executable, *args], env={{**os.environ, **json.loads(os.environ["FAKE_SETTINGS"])}}).returncode)
 assert entrypoint == "sh" and args[0] == "-c", args
 to_fake = lambda s: s.replace("/data", data)
 env = {{**os.environ, "AGENTXDR_DATA_DIR": "/data"}}  # the image's own default
@@ -244,8 +248,9 @@ sys.exit(subprocess.run(["sh", "-c", to_fake(args[1]), *map(to_fake, args[2:])],
 '''
 
 
-def _install(tmp_path, *args, data=None):
+def _install(tmp_path, *args, data=None, settings=None, check_fails=False):
     """Runs install.sh end to end against stub `docker` and `curl`; the volume is ``data``."""
+    import json
     import os
     import subprocess
     import sys
@@ -262,10 +267,55 @@ def _install(tmp_path, *args, data=None):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
     env = {**clean, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path),
            "AGENTXDR_HOME": str(tmp_path / "home"), "AGENTXDR_SKIP_VERIFY": "1",
-           "FAKE_DATA": str(data), "FAKE_LOG": str(log)}
+           "FAKE_DATA": str(data), "FAKE_LOG": str(log), "PYTHONPATH": str(ROOT / "src"),
+           "FAKE_SETTINGS": json.dumps(settings or {}), **({"FAKE_CHECK_FAILS": "1"} if check_fails else {})}
     r = subprocess.run(["sh", str(ROOT / "install.sh"), *args], cwd=tmp_path, capture_output=True,
                        text=True, env=env)
     return r, (log.read_text() if log.exists() else "")
+
+
+TWO_MODES = {"AGENTXDR_COMPOSE_MODE": "enforce", "AGENTXDR_MODE": "shadow"}
+
+
+def _existing_node(tmp_path):
+    data = tmp_path / "volume"
+    data.mkdir()
+    for name in ("node.key", "tokens.yaml"):
+        (data / name).touch()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "compose.yaml").write_text("# the old version's file\n")
+    return data, home
+
+
+def test_install_stops_on_two_modes_and_leaves_the_old_version_running(tmp_path):
+    data, home = _existing_node(tmp_path)
+    r, log = _install(tmp_path, data=data, settings=TWO_MODES)
+    assert r.returncode == 1
+    # The line the node itself would write, and nothing touched: no `up`, the old compose file back.
+    assert "error: two different modes: AGENTXDR_MODE is enforce (in front of the compose command" in r.stderr
+    assert "nothing was changed" in r.stderr
+    assert not [l for l in log.splitlines() if l.startswith("up") or "init node" in l], log
+    assert (home / "compose.yaml").read_text() == "# the old version's file\n"
+    assert sorted(p.name for p in home.iterdir()) == ["compose.yaml"]
+    # Put right, the same command goes through.
+    r, log = _install(tmp_path, data=data, settings={"AGENTXDR_COMPOSE_MODE": "enforce", "AGENTXDR_MODE": "enforce"})
+    assert r.returncode == 0 and "up -d" in log, r.stderr
+    assert "AGENTXDR_COMPOSE_MODE" in (home / "compose.yaml").read_text()
+    assert sorted(p.name for p in home.iterdir()) == ["compose.yaml"]
+
+
+def test_a_first_install_on_two_modes_leaves_no_compose_file(tmp_path):
+    r, log = _install(tmp_path, settings=TWO_MODES)
+    assert r.returncode == 1 and "two different modes" in r.stderr
+    assert "init node" not in log and not list((tmp_path / "home").iterdir())
+
+
+def test_install_goes_on_and_says_so_when_the_settings_check_cannot_run(tmp_path):
+    data, _ = _existing_node(tmp_path)
+    r, log = _install(tmp_path, data=data, settings=TWO_MODES, check_fails=True)
+    assert r.returncode == 0 and "up -d" in log, r.stderr
+    assert "could not check the settings" in r.stderr
 
 
 def test_install_prints_first_run_tokens_once_without_tokens_out(tmp_path):

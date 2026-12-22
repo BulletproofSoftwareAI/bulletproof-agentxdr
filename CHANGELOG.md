@@ -24,7 +24,10 @@ docker compose config | grep "_MODE:"; grep "^AGENT.*_MODE=" .env; printenv AGEN
   others: `.env`, `compose.override.yaml` or an `env_file` it names, and your shell. Run the command
   again, then update.
 
-If you updated first, `docker compose logs` shows `error: two different modes: …` with the places. Put it
+`install.sh` makes the same check: with two different modes it stops with the line below, changes nothing,
+and the version you have keeps running.
+
+If you updated another way first, `docker compose logs` shows `error: two different modes: …` with the places. Put it
 right the same way and run `docker compose up -d`. Nothing is lost: the node stops before it opens its files.
 
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)

@@ -70,6 +70,7 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
+[ ! -f compose.yaml ] || cp -p compose.yaml .compose.yaml.before
 cat > compose.yaml <<'COMPOSE'
 # AgentXDR, standalone. `sh install.sh` writes this file and runs it; or by hand:
 #   docker compose run --rm agentxdr init node   # once: keys, ledger, first tokens (printed once)
@@ -156,6 +157,25 @@ on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *
 on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '$D', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
+# Ask the new image whether the node would start with these settings, before the running one
+# is replaced. A refusal puts the old compose file back; a check that cannot run stops nothing.
+rc=0
+WHY=$(docker compose run --rm --no-deps -T --entrypoint python agentxdr -c '
+import sys
+from agentxdr.config import WHERE_TO_CHANGE, Config, SettingError
+try:
+    Config.from_env()
+except SettingError as exc:
+    print(f"error: {exc}. {WHERE_TO_CHANGE}")
+    sys.exit(3)
+' 2>/dev/null) || rc=$?
+if [ "$rc" = 3 ]; then
+  if [ -f .compose.yaml.before ]; then mv .compose.yaml.before compose.yaml; else rm -f compose.yaml; fi
+  printf '%s\n' "$WHY" >&2
+  die "not installed, nothing was changed; a node that was running still runs. Run install.sh again when the setting is right."
+fi
+[ "$rc" = 0 ] || printf 'install.sh: could not check the settings before the update; going on without that check.\n' >&2
+rm -f .compose.yaml.before
 # init_node TERMINAL_NOTE FILE_NOTE: run `agentxdr init node`, whose output carries the new
 # tokens. Without --tokens-out it is printed here, once. With it, it goes to that file,
 # created 0600 and never over an existing file or link, and only the file's name is printed.

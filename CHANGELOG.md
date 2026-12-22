@@ -52,6 +52,29 @@ the file again before you start 0.4.9. The ledger stays as it is.
 docker compose exec agentxdr cp /data/tokens-0.4.yaml /data/tokens.yaml
 ```
 
+### Before you upgrade: in enforce mode, label your tool calls
+
+This matters if your node runs in `enforce` and a sender other than the broker reports steps to it or asks
+`POST /v1/check`. In enforce mode an inline step in the documented format is held when it is a tool call without a valid consequence; a step with a missing or unknown kind that names a tool counts as one.
+
+- **What to do, best before the update:** let the sender put `"kind": "tool_call"` and a `consequence`
+  (`read_only`, `reversible`, `irreversible` or `financial`) in the payload of every tool call; on OTel spans the
+  attributes `gen_ai.operation.name: execute_tool` and `bulletproof.consequence`. 0.4.9 reads both too.
+- **How to check first:** run the new version with `AGENTXDR_MODE=shadow` for a while. Nothing is held then, and
+  `would_hold` in `GET /v1/stats` counts the steps that enforce mode would hold. `GET /v1/holds` shows the newest 100
+  of them with the reason (`?limit=1000` for more). When only steps are left that should wait, set `enforce` again.
+  While the node is in shadow it holds nothing and freezes no agent.
+- **If you forward single spans from an OTLP/JSON export to `POST /v1/ingest/otel`:** send the attributes as an
+  object, `{"gen_ai.operation.name": "execute_tool"}`, not as OTLP's list of `key` and `value`. The list, and a whole
+  export (`resourceSpans`), are refused with 422 and a message that says so.
+- **If a router payload carries a label twice,** as `consequence` and `bulletproof.consequence`, the stricter one
+  counts. The same goes for `origin`, `sink_trust` and `data_sensitivity`.
+- **You may see a new alert, `unknown_field_value`** (medium, also in shadow mode and whatever your alert threshold is).
+  It means that a sender uses a value the node does not know, for example in `sink_trust`; correct it at the sender. Each
+  such step is noted in the signed ledger (`unread_field`; on a `check` record `unread_fields`).
+
+Nothing changes for the broker's hold check. Steps pulled from a feed are never held.
+
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
 
 A script or tool that calls `POST /v1/release` must change its request body together with

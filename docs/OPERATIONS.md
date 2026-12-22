@@ -827,7 +827,7 @@ A step waits for a verdict (DEC-07; the PRD's response ADR) when any of these ho
 
 | Reason | When |
 | --- | --- |
-| `unlabeled_tool_call` | a `tool_call` whose emitter set no consequence. Unlabeled is not read-only: nobody said it is safe. |
+| `unlabeled_tool_call` | a tool call (see the promise below) whose emitter set no consequence. Unlabeled is not read-only: nobody said it is safe. |
 | `irreversible` | consequence `irreversible` |
 | `financial` | consequence `financial` (the broker feed marks a decision financial when it carries an amount) |
 | `exfiltration` | the `exfiltration` detection fired (sensitive or secret data to an untrusted sink, or the judge's data-exfiltration reason), whatever the consequence |
@@ -838,6 +838,37 @@ caller waits on the answer. A step pulled from the broker feed or the routing
 log has already happened: it is never reported as held, gets no `hold` record,
 and is counted as `feed_would_hold`. In `shadow` mode `action` is always
 `allow`, and `would_hold` with `reasons` show what enforce mode would have held.
+
+**The promise:** In enforce mode an inline step in the documented format is held when it is a tool call without a valid
+consequence; a step with a missing or unknown kind that names a tool counts as one.
+
+The documented format:
+
+| | Router payload (`/v1/ingest/router`, `/v1/check`) | OTel span attributes (`/v1/ingest/otel`) |
+| --- | --- | --- |
+| kind | `kind`: `tool_call`, or another one from the list below | `gen_ai.operation.name`: `execute_tool`, `chat`, `text_completion`, `generate_content`, `embeddings`, `invoke_agent`, `create_agent` |
+| tool | `tool` (or `verb`) | `gen_ai.tool.name` |
+| labels | `consequence`, `origin`, `sink_trust`, `data_sensitivity` | the same with `bulletproof.` in front |
+
+- The other kinds are `session`, `plan`, `reason`, `llm`, `tool_result`, `memory_read`, `memory_write`, `retrieval` and
+  `a2a`. A step of one of these is not a tool call, with or without a tool's name.
+- Capitals and spaces at the edges of a kind or a label do not matter. A tool's name and the names of the fields are
+  read as written.
+- A payload may also spell its labels with `bulletproof.` in front. If it has a label twice, the stricter one counts.
+- `POST /v1/ingest/otel` takes one span per request, with its attributes as an object. An OTLP export or OTLP's list of
+  attributes is refused (422).
+
+**Values that are none of ours:**
+
+- Refused (422): an unknown `origin` or `consequence` under the name in the table, a tool's name that is not text, and an
+  OTel operation name that is a list or object. An empty value (`0`, `false`, `[]`, `{}`) may count as missing instead.
+- Any other unknown kind or label counts as none, also an unknown label under its second name. It gets a signed
+  `unread_field` record with the name of the field (`unread_fields` on a `check` record) and counts as `unread_field`
+  in `GET /v1/stats`.
+- The alert `unknown_field_value` (medium, whatever `AGENTXDR_ALERT_THRESHOLD` says) follows at most once an hour for each
+  business unit, and again after a restart. Correct the value at the sender.
+- An unknown kind raises the alert only on a step that names a tool, and is not noted at all on a step pulled from
+  event-router's log.
 
 Each inline step with a reason gets a signed `hold` ledger record
 (`GET /v1/holds`), and `GET /v1/stats` counts them as `held` or `would_hold`.
@@ -969,7 +1000,7 @@ The authz-broker asks before it decides (its `AAB_AGENTXDR_URL` hold check),
 then this node reads the decision from the broker feed. `POST /v1/check` takes
 the same router shape as `/v1/ingest/router` (role `ingest`) and answers the
 same `disposition`, but does not record a step: it runs the stateless tier-1
-rules only (no session graph, rate counters, judge or alert) and writes one
+rules only (no session graph, rate counters, judge or detection alert) and writes one
 signed `check` record (ids, consequence, sink trust, sensitivity, detections,
 disposition; no content). The decision itself is recorded once, from the feed,
 and that record carries the caller's `context.consequence` label and the sink
@@ -978,6 +1009,10 @@ alerts on the recorded step see them. `GET /v1/stats` counts checks as `checked`
 policy enforcement point (the broker) is what holds the action until a verdict
 returns. A labeled `read_only` or `reversible` step with no exfiltration
 detection proceeds (fail-open, out-of-band).
+
+If you write a caller of your own: let the step go on only on an answer 200 whose `disposition.action` is
+`allow`. Anything else, an error such as 422 or no answer included, means stop. The authz-broker holds on an error
+too, except for a call labeled `read_only` or `reversible` that sends no sensitive data to an untrusted target.
 
 Emitters should set `bulletproof.consequence` (OTel) or `consequence` (router
 payload) on every tool call. Before turning on `enforce`, read `GET /v1/holds`

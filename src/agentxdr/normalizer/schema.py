@@ -75,21 +75,41 @@ def _identity(attrs: dict[str, Any]) -> Identity:
     )
 
 
-def _enum_or_none(enum, value):
+def _norm(value: Any) -> Any:
+    """How every compared value is read: capitals and spaces at the edges do not matter."""
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def _read(enum, value: Any, name: str, unread: list[str]):
+    """The value of a compared field, None for none. One that is not ours is None too, and its field's
+    name goes on ``unread``, so that the node reports it."""
+    value = _norm(value)
+    if value is None or value == "":
+        return None
     try:
-        return enum(value) if value is not None else None
+        return enum(value)
     except ValueError:
+        if name not in unread:
+            unread.append(name)
         return None
 
 
-def _consequence(value: Any) -> Consequence | None:
-    """The labeled consequence class, or None when the emitter set none.
+def _label(enum, name: str, attrs: dict[str, Any], unread: list[str], *, plain: bool):
+    """The label ``name``, None when the emitter set none: unlabeled is not read-only, because that would
+    fail open on exactly the calls nobody classified.
 
-    Unlabeled is not read-only: assuming ``read_only`` would fail open on exactly
-    the calls nobody classified. A value outside the enum raises (the caller's
-    error, refused at ingest), as before.
-    """
-    return None if value is None else Consequence(value)
+    A router payload (``plain``) may name it with and without `bulletproof.`; of two that contradict each
+    other the stricter one counts. An unknown origin or consequence under the documented name raises (the
+    caller's error, refused at ingest); any other unknown value is no label."""
+    found = []
+    for i, key in enumerate([name, f"bulletproof.{name}"] if plain else [f"bulletproof.{name}"]):
+        if i == 0 and enum in (Origin, Consequence) and key in attrs and (enum is Origin or attrs[key] is not None):
+            found.append(enum(_norm(attrs[key])))
+        else:
+            found.append(_read(enum, attrs.get(key), name, unread))
+    # Each enum lists the stricter values later, except that origin has tool_content before unknown.
+    return max((v for v in found if v is not None), default=None,
+               key=lambda v: (v == Origin.tool_content, list(enum).index(v)))
 
 
 def _memory_ids(value: Any) -> list[str] | None:
@@ -114,15 +134,18 @@ def _memory_ids(value: Any) -> list[str] | None:
     return list(dict.fromkeys(ids))
 
 
-def _extensions(attrs: dict[str, Any]) -> dict[str, Any]:
-    """The suite's `bulletproof.*` detection fields; unknown values become None."""
+def _extensions(attrs: dict[str, Any], labels: dict[str, Any], unread: list[str], *, plain: bool) -> dict[str, Any]:
+    """The labels (read from ``labels``) and the suite's other `bulletproof.*` detection fields."""
     model = attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")
     fingerprint = attrs.get("bulletproof.fingerprint")
     if not fingerprint and model:
         fingerprint = f"{attrs.get('gen_ai.agent.id') or attrs.get('bulletproof.agent_id') or 'unknown'}@{model}"
     return {
-        "sink_trust": _enum_or_none(SinkTrust, attrs.get("bulletproof.sink_trust")),
-        "data_sensitivity": _enum_or_none(Sensitivity, attrs.get("bulletproof.data_sensitivity")),
+        "origin": _label(Origin, "origin", labels, unread, plain=plain) or Origin.unknown,
+        "consequence": _label(Consequence, "consequence", labels, unread, plain=plain),
+        "sink_trust": _label(SinkTrust, "sink_trust", labels, unread, plain=plain),
+        "data_sensitivity": _label(Sensitivity, "data_sensitivity", labels, unread, plain=plain),
+        "unread": unread,
         "fingerprint": fingerprint,
         "memory_ids": _memory_ids(attrs.get("bulletproof.memory_ids")),
     }
@@ -131,8 +154,9 @@ def _extensions(attrs: dict[str, Any]) -> dict[str, Any]:
 def from_otel_span(span: dict[str, Any], emitter: str = "otel") -> AgentEvent:
     """Map one OTel GenAI span (as a dict of name/attributes/context) to an AgentEvent."""
     attrs: dict[str, Any] = dict(span.get("attributes", {}))
-    op = attrs.get("gen_ai.operation.name", "")
-    kind = _OTEL_OP_KIND.get(op, SpanKind.reason)
+    op = _norm(attrs.get("gen_ai.operation.name")) or ""
+    kind = _OTEL_OP_KIND.get(op)
+    unread = ["gen_ai.operation.name"] if op and kind is None else []
     ctx = span.get("context", {})
     if not isinstance(ctx, dict):
         raise TypeError("a span's context must be an object")
@@ -141,41 +165,36 @@ def from_otel_span(span: dict[str, Any], emitter: str = "otel") -> AgentEvent:
         span_id=str(ctx.get("span_id") or span.get("span_id") or new_id("spn")),
         parent_span_id=ctx.get("parent_span_id") or span.get("parent_span_id"),
         ts=str(span.get("start_time") or span.get("timestamp") or ""),
-        kind=kind,
+        kind=kind or SpanKind.reason,
+        unsaid_tool_call=kind is None and bool(attrs.get("gen_ai.tool.name")),
         identity=_identity(attrs),
-        origin=Origin(attrs.get("bulletproof.origin", "unknown")),
-        consequence=_consequence(attrs.get("bulletproof.consequence")),
         tool=attrs.get("gen_ai.tool.name"),
         attrs={k: v for k, v in attrs.items() if k.startswith("gen_ai.")},
         emitter=emitter,
-        **_extensions(attrs),
+        **_extensions(attrs, attrs, unread, plain=False),
     )
 
 
 def from_router_event(event: RouterEvent) -> AgentEvent:
     """Map a `bulletproof-event-router` event (e.g. from the broker feed) to an AgentEvent."""
-    # Router payloads use plain keys (`origin`, `tool`); accept `bulletproof.*`
-    # spellings too, with the namespaced key winning when both are present.
+    # Router payloads use plain keys (`origin`, `tool`); the labels may be spelled `bulletproof.*` too.
     p = {**{f"bulletproof.{k}": v for k, v in event.payload.items()
             if not k.startswith(("bulletproof.", "gen_ai."))}, **event.payload}
-    kind_raw = p.get("kind") or p.get("span_kind") or "reason"
-    try:
-        kind = SpanKind(kind_raw)
-    except ValueError:
-        kind = SpanKind.reason
+    unread: list[str] = []
+    kind = _read(SpanKind, p.get("kind") or p.get("span_kind"), "kind", unread)
+    tool = p.get("tool") or p.get("verb")
     return AgentEvent(
         trace_id=str(event.correlation_id or p.get("trace_id") or new_id("trc")),
         span_id=str(p.get("span_id") or new_id("spn")),
         parent_span_id=p.get("parent_span_id"),
         ts=event.timestamp,
-        kind=kind,
+        kind=kind or SpanKind.reason,
+        unsaid_tool_call=kind is None and bool(tool),
         identity=_identity(p),
-        origin=Origin(p.get("origin", "unknown")),
-        consequence=_consequence(p.get("consequence")),
-        tool=p.get("tool") or p.get("verb"),
+        tool=tool,
         attrs={k: v for k, v in p.items() if k.startswith("gen_ai.")},
         emitter=event.source,
-        **_extensions(p),
+        **_extensions(p, event.payload, unread, plain=True),
     )
 
 
@@ -190,9 +209,12 @@ def from_routing_row(row: dict[str, Any]) -> AgentEvent:
     payload = json.loads(raw) if isinstance(raw, str) and raw else {}
     if not isinstance(payload, dict):
         raise ValueError("routing-log payload is not an object")
-    return from_router_event(RouterEvent(category=row["category"], type=row["type"], source="event-router",
-                                         timestamp=row["timestamp"], correlation_id=row.get("correlation_id"),
-                                         payload=payload))
+    event = from_router_event(RouterEvent(category=row["category"], type=row["type"], source="event-router",
+                                          timestamp=row["timestamp"], correlation_id=row.get("correlation_id"),
+                                          payload=payload))
+    # The log holds every sender's events, and `kind` is an ordinary word.
+    event.unread = [name for name in event.unread if name != "kind"]
+    return event
 
 
 def is_foreign_row(row: dict[str, Any]) -> bool:
@@ -279,6 +301,7 @@ def from_broker_record(record: dict[str, Any],
     hold = record.get("hold") if isinstance(record.get("hold"), dict) else {}
     sensitivity = hold.get("data_sensitivity") if "data_sensitivity" in hold else resource.get("classification")
     delegated_by = agent_of(parent) if (parent and agent_of) else None
+    unread: list[str] = []
     return AgentEvent(
         trace_id=f"aab:{instance}",
         span_id=str(record["decision_id"]),
@@ -289,10 +312,12 @@ def from_broker_record(record: dict[str, Any],
                           delegated_by=delegated_by, agent_class=agent_class),
         origin=Origin.tool_content if context.get("tainted") else Origin.unknown,
         consequence=(Consequence.financial if context.get("amount") is not None
-                     else _enum_or_none(Consequence, context.get("consequence"))),
+                     else _read(Consequence, context.get("consequence"), "consequence", unread)),
         tool=verb,
-        sink_trust=_enum_or_none(SinkTrust, hold.get("sink_trust")),
-        data_sensitivity=_enum_or_none(Sensitivity, sensitivity),
+        sink_trust=_read(SinkTrust, hold.get("sink_trust"), "sink_trust", unread),
+        # A resource's classification is the policy's own word, so another one is no fault.
+        data_sensitivity=_read(Sensitivity, sensitivity, "data_sensitivity", unread if "data_sensitivity" in hold else []),
         fingerprint=f"{agent_class}@{principal.get('agent_version')}" if agent_class and not unpinned else None,
         emitter="authz-broker",
+        unread=unread,
     )

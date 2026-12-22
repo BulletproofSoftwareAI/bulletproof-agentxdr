@@ -1633,8 +1633,8 @@ def test_a_probe_that_was_the_first_to_reach_the_bridge_and_lost_its_answer_is_r
 
 
 def _reconciled_unconfirmed(get_fails):
-    # As above, but the bridge does not confirm the reconciled rollback's ids: its get fails, or
-    # answers no usable `retired` list. The probe names [y] as candidates.
+    # As above, but the bridge's get of the rollback the probe found fails, or does not say whose
+    # it is, or lists no usable ids.
     fake = FakeBridge()
     clock = Clock()
     r, records, _ = mrunner(fake, clock)
@@ -1697,18 +1697,127 @@ def _get_answers_a_duplicate(fake):  # one id twice, and a count that matches th
                                              "retired": json.loads(real(b).content)["retired"] * 2})
 
 
-@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_garbage, _get_answers_empty,
-                                       _get_answers_a_foreign_id, _get_answers_another_rollback,
-                                       _get_answers_no_rollback_id, _get_answers_a_short_list,
-                                       _get_answers_a_bool_count, _get_answers_a_duplicate],
-                         ids=["403", "malformed", "empty", "foreign-id", "other-rollback", "no-rollback-id",
-                              "short-list", "bool-count", "duplicate"])
+def _get_leaves_out(field):
+    def fails(fake):
+        real = fake.op_get
+        fake.op_get = lambda b: fake._json(200, {k: v for k, v in json.loads(real(b).content).items() if k != field})
+    return fails
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])
+@pytest.mark.parametrize("get_fails", [_no_grant_on_get, _get_answers_another_rollback, _get_answers_no_rollback_id,
+                                       _get_leaves_out("retired_by"), _get_leaves_out("retired_reason")],
+                         ids=["403", "other-rollback", "no-rollback-id", "no-actor", "no-reason"])
+def test_a_rollback_that_cannot_be_verified_is_not_undoable_and_the_retire_stays_owed(get_fails, restart):
+    fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
+    assert probe["outcome"] == "failed" and probe["pending"] is True and probe["state"] == "sent"
+    assert probe["unverified_rollback_id"] == hidden and "rollback_id" not in probe
+    assert probe.get("refused") == (MEMORY_ACCESS_DENIED if get_fails is _no_grant_on_get else None)
+    if restart:
+        r, _, _ = mrunner(fake, clock)
+        r.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    else:
+        assert r.retry_pending("enforce") == []  # it waits its own window ...
+        assert rb(poison(r, record_id="rec_c", ids=[IDS[3]]))["outcome"] == "rolled_back"  # ... and holds up no other
+    assert hidden not in r.memory.rolled_back and hidden not in r.memory_snapshot()[0]
+    with pytest.raises(NotRolledBackHere):
+        r.undo(hidden, actor="oncall", reason="restore it")
+    assert fake.memories[y] == hidden
+    fake.no_grant = set()
+    fake.op_get = type(fake).op_get.__get__(fake)
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    assert retry["steps"][0]["outcome"] == "reconciled" and retry["steps"][0]["rollback_id"] == hidden
+    assert r.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
+
+
+def test_a_rollback_read_that_keeps_failing_holds_up_no_other_owed_retire():
+    fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(
+        lambda f: setattr(f, "op_get", lambda b: f._json(503, {"error": "store down"})))
+    assert probe["error"] == "http_503" and probe["pending"] is True
+    clock.t += BACKOFF_S + 1
+    fake.down = True
+    assert rb(poison(r, record_id="rec_c", ids=[IDS[3]]))["pending"] is True
+    fake.down = False
+    clock.t += BACKOFF_S + 1
+    assert [o["record_id"] for o in r.retry_pending("enforce")] == ["rec_b"]  # unreadable: waits its own window
+    assert [o["record_id"] for o in r.retry_pending("enforce")] == ["rec_c"]  # the next call sends the other
+    clock.t += BACKOFF_S + 1
+    assert list(r.memory.pending) == ["agentxdr:rec_b"]
+    assert fake.memories[IDS[3]] in r.memory.rolled_back and hidden not in r.memory.rolled_back
+
+
+def _bound_by_someone_else(fake, ids):
+    """agentxdr:rec_b already bound, with exactly the predicate {"ids": ids}, to another actor's rollback."""
+    other = str(uuid.uuid4())
+    sha = hashlib.sha256(json.dumps({"ids": ids}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    fake.request_ids["agentxdr:rec_b"] = (sha, other)
+    fake.rollbacks[other] = {"retired_at": "2026-12-19T09:00:00Z", "retired_by": "someone-else",
+                             "retired_reason": "their own cleanup", "undone": False, "seq": 0}
+    fake.memories[ids[0]] = other
+    return other
+
+
+@pytest.mark.parametrize("answer", ["replayed", "partial"])
+def test_a_narrowed_probe_answered_with_someone_elses_earlier_rollback_does_not_adopt_it(answer):
+    # The first send ([X, Y]) conflicts and that answer is lost; narrowed to the other's own id set
+    # it is no conflict any more: the bridge replays, or part-way resumes, their rollback.
+    fake = FakeBridge()
+    clock = Clock()
+    x, y = IDS[0], IDS[1]
+    ids = [y] if answer == "replayed" else [y, IDS[2]]
+    other = _bound_by_someone_else(fake, ids)
+    r, _, _ = mrunner(fake, clock)
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    assert rb(poison(r, record_id="rec_b", ids=[x, *ids]))["state"] == "sent"
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    if answer == "partial":
+        fake.fail_after = 0
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert "rollback_id" not in step and other not in r.memory.rolled_back and r.memory.pending == {}
+    with pytest.raises(NotRolledBackHere):
+        r.undo(other, actor="oncall", reason="restore it")
+    assert fake.memories[y] == other
+
+
+def test_a_first_retire_replayed_from_someone_elses_rollback_is_not_adopted():
+    fake = FakeBridge()
+    other = _bound_by_someone_else(fake, IDS[:2])
+    r, _, _ = mrunner(fake)
+    step = rb(poison(r, record_id="rec_b"))
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert other not in r.memory.rolled_back and r.memory.pending == {}
+
+
+def test_a_probe_whose_rollback_was_undone_at_the_bridge_leaves_its_ids_restored():
+    # An operator found the unknown rollback with the bridge's `list` and undid it there.
+    fake = FakeBridge()
+    clock = Clock()
+    r, _, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    rb(poison(r, record_id="rec_b", ids=[x, y]))
+    fake.op_undo({"rollback_id": fake.memories[y]})
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert fake.memories[y] is None and r.memory.pending == {} and set(r.memory.rolled_back) == set()
+
+
+@pytest.mark.parametrize("get_fails", [_get_answers_garbage, _get_answers_empty, _get_answers_a_foreign_id,
+                                       _get_answers_a_short_list, _get_answers_a_bool_count, _get_answers_a_duplicate],
+                         ids=["malformed", "empty", "foreign-id", "short-list", "bool-count", "duplicate"])
 def test_a_reconciled_rollback_whose_ids_are_unconfirmed_guards_them_until_its_undo_is_answered(get_fails):
     fake, r, records, clock, hidden, y, probe = _reconciled_unconfirmed(get_fails)
     assert probe["outcome"] == "reconciled" and probe["rollback_id"] == hidden
     assert probe["retired"] == [] and probe["retired_unconfirmed"] is True and probe["candidate_ids"] == [y]
-    # the bridge's get needs `read`: a principal without it is refused with the general message
-    assert probe.get("refused") == (MEMORY_ACCESS_DENIED if get_fails is _no_grant_on_get else None)
     assert r.memory.held_ids[hidden] == [] and r.memory.candidate_ids[hidden] == [y]
     listing = r.memory_snapshot()[0][hidden]
     assert listing["retired_count"] == 0 and listing["retired_unconfirmed"] is True

@@ -71,7 +71,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-import httpx
 import yaml
 
 from ..detect.catalog import Catalog
@@ -555,10 +554,12 @@ class PlaybookRunner:
                 raise ValueError("memory bridge answered an unusable rollback_id")
         except MemoryBridgeError as exc:
             if probe and exc.name == "RequestConflict" and exc.detail.get("rollback_id"):
-                known = self._reconciled(req_id, order, exc.detail["rollback_id"])
-                if known is not None:
-                    return {**out, **known}
-                # Someone else's rollback under this request_id: as any conflict, permanent.
+                return {**out, **self._reconciled(req_id, order, exc)}
+            if state == SENT and exc.name == "Partial" and exc.detail.get("rollback_id"):
+                # Sent before with no answer: the rollback may have been bound by then, by anyone.
+                refusal = self._unless_ours(req_id, order, exc.detail["rollback_id"])
+                if refusal is not None:
+                    return {**out, **refusal}
             return {**out, **self._retire_failed(req_id, order, exc)}
         except Exception as exc:  # noqa: BLE001 - never raised into ingest; the retry is the same request_id
             m.last_ok, m.last_refusal, m.failed_at = False, None, self._clock()
@@ -566,6 +567,11 @@ class PlaybookRunner:
             self._counters["rollback_failed"] += 1
             return {**out, "outcome": "failed", "error": type(exc).__name__, **self._owed_fields(req_id)}
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
+        if rid is not None and doc.get("replayed") is True and order.get("rollback_id") != rid:
+            # The bridge had bound this request_id to these ids before: by this node, if it says so.
+            refusal = self._unless_ours(req_id, order, rid)
+            if refusal is not None:
+                return {**out, **refusal}
         m.pending.pop(req_id, None)
         if rid is None:
             self._counters["rollback_no_match"] += 1
@@ -622,48 +628,82 @@ class PlaybookRunner:
         self._counters["rollback_failed"] += 1
         return res
 
-    def _reconciled(self, req_id: str, order: dict[str, Any], rid: str) -> Optional[dict[str, Any]]:
-        """A probe answered RequestConflict naming a rollback: the bridge had bound ``req_id`` (the
-        retire whose answer this node never had reached it). That rollback is now held here, so it
-        can be undone; nothing was retired by the probe.
-
-        None when the bridge says another actor made it, or for another reason, than this node
-        sends for ``order``: it is not this retire's, and must not be undone from here. A read
-        that fails in passing (no answer, a 5xx) leaves the retire owed, to be probed again."""
-        m = self.memory
-        m.last_ok, m.last_refusal, m.failed_at = True, None, None
-        candidates: list[str] = []
-        refused: Optional[str] = None
-        named = clean_ids(order.get("ids"))
+    def _owner(self, order: dict[str, Any], rid: str) -> tuple[str, dict[str, Any], Optional[Exception]]:
+        """Whose rollback ``rid`` is, asked of the bridge: ``ours`` (its ``retired_by`` and
+        ``retired_reason`` are the ones this node sends for ``order``; the reason names the step's
+        record), ``foreign`` (they are others), ``gone`` (nothing is retired by it any more), or
+        ``unknown`` (the read failed or did not say), with the answer and the failure."""
         try:
-            answer = m.client.get(rid)
-            ours = {"retired_by": rollback_actor(order["playbook"]),
-                    "retired_reason": rollback_reason(order["playbook"], order["record_id"])}
-            if answer.get("rollback_id") == rid and any(answer.get(k, v) != v for k, v in ours.items()):
-                return None
-            got = answer.get("retired")  # the bridge's get names them `retired`
-            held = clean_ids(got)
-            # A rollback holds at least one id, all of them ids this retire named, and the bridge
-            # answers its rollback_id and how many it holds: an empty, short, non-list or foreign
-            # answer, one about another rollback, or one whose count disagrees confirms nothing.
-            distinct = {canonical_id(i) for i in held}
-            count = answer.get("count")
-            if (not isinstance(got, list) or not held or len(held) != len(got) or len(distinct) != len(held)
-                    or answer.get("rollback_id") != rid
-                    or type(count) is not int or count != len(held)  # noqa: E721 - not a bool
-                    or not distinct <= {canonical_id(i) for i in named}):
-                raise ValueError("memory bridge answered a get with no usable retired list")
-        except Exception as exc:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
-            if isinstance(exc, httpx.HTTPError) or (isinstance(exc, MemoryBridgeError) and exc.transient):
-                m.last_ok, m.failed_at = False, self._clock()
-                self._owe_rollback(req_id, order)
-                self._counters["rollback_failed"] += 1
-                return {"outcome": "failed", "error": exc.name if isinstance(exc, MemoryBridgeError)
-                        else type(exc).__name__, **self._owed_fields(req_id)}
-            # The bridge confirmed the rollback but not its ids. The ids this retire named are
+            answer = self.memory.client.get(rid)
+        except MemoryBridgeError as exc:
+            return ("gone" if exc.name == "NotFound" else "unknown"), {}, exc
+        except Exception as exc:  # noqa: BLE001 - a read that fails says nothing
+            return "unknown", {}, exc
+        by, why = answer.get("retired_by"), answer.get("retired_reason")
+        if answer.get("rollback_id") != rid or not isinstance(by, str) or not isinstance(why, str):
+            return "unknown", answer, None
+        ours = (by, why) == (rollback_actor(order["playbook"]),
+                             rollback_reason(order["playbook"], order["record_id"]))
+        return ("ours" if ours else "foreign"), answer, None
+
+    def _not_ours(self, req_id: str) -> dict[str, Any]:
+        """The request_id belongs to a rollback that is not this node's: permanent, as any conflict."""
+        self.memory.pending.pop(req_id, None)
+        self._counters["rollback_failed"] += 1
+        return {"outcome": "failed", "error": "RequestConflict", "pending": False}
+
+    def _unverified(self, req_id: str, order: dict[str, Any], rid: str, exc: Optional[Exception]) -> dict[str, Any]:
+        """The bridge named a rollback this node could not verify as its own: never held (so never
+        undoable) here. The retire stays owed and SENT, and is sent again to ask once more, after a
+        back-off window of its own and behind the others owed, so a read that keeps failing holds
+        up no other retire (the bridge did answer this one)."""
+        m = self.memory
+        refusal = exc.refusal if isinstance(exc, MemoryBridgeError) else None
+        m.last_ok, m.last_refusal = False, refusal
+        m.pending.pop(req_id, None)
+        self._owe_rollback(req_id, {**order, "state": SENT, "wait_until": self._clock() + BACKOFF_S})
+        self._counters["rollback_failed"] += 1
+        error = "rollback_unverified" if exc is None else (
+            exc.name if isinstance(exc, MemoryBridgeError) else type(exc).__name__)
+        return {"outcome": "failed", "error": error, "unverified_rollback_id": rid, **self._owed_fields(req_id),
+                **({"refused": refusal} if refusal else {})}
+
+    def _unless_ours(self, req_id: str, order: dict[str, Any], rid: str) -> Optional[dict[str, Any]]:
+        """None when the bridge says ``rid`` is this retire's own; else the step's failure."""
+        whose, _, exc = self._owner(order, rid)
+        if whose == "ours":
+            return None
+        return self._not_ours(req_id) if whose == "foreign" else self._unverified(req_id, order, rid, exc)
+
+    def _reconciled(self, req_id: str, order: dict[str, Any], conflict: MemoryBridgeError) -> dict[str, Any]:
+        """A probe answered RequestConflict naming a rollback: the bridge had bound ``req_id``. When
+        that rollback is this retire's own (its answer never reached this node), it is now held
+        here, so it can be undone; nothing was retired by the probe. One that is not, or that no
+        longer holds anything (undone at the bridge: its ids stay restored), makes the conflict
+        final; one that cannot be verified leaves the retire owed."""
+        m = self.memory
+        rid = conflict.detail["rollback_id"]
+        whose, answer, exc = self._owner(order, rid)
+        if whose == "unknown":
+            return self._unverified(req_id, order, rid, exc)
+        if whose != "ours":
+            return self._retire_failed(req_id, order, conflict)
+        m.last_ok, m.last_refusal, m.failed_at = True, None, None
+        named = clean_ids(order.get("ids"))
+        got = answer.get("retired")  # the bridge's get names them `retired`
+        held = clean_ids(got)
+        # A rollback holds at least one id, all of them ids this retire named, and the bridge
+        # answers how many it holds: an empty, short, non-list or foreign answer, or one whose
+        # count disagrees, confirms no ids.
+        distinct = {canonical_id(i) for i in held}
+        count = answer.get("count")
+        candidates: list[str] = []
+        if (not isinstance(got, list) or not held or len(held) != len(got) or len(distinct) != len(held)
+                or type(count) is not int or count != len(held)  # noqa: E721 - not a bool
+                or not distinct <= {canonical_id(i) for i in named}):
+            # The rollback is ours, its ids are not known. The ids this retire named are
             # candidates: they guard an undo of it whose answer is lost, never count as restored.
             held, candidates = [], named
-            refused = exc.refusal if isinstance(exc, MemoryBridgeError) else None
         m.pending.pop(req_id, None)
         m.rolled_back[rid] = {"playbook": order["playbook"], "record_id": order["record_id"],
                               "retired_count": len(held), "partial": False,
@@ -672,8 +712,7 @@ class PlaybookRunner:
         m.undone.discard(rid)
         self._counters["rollback_reconciled"] += 1
         return {"outcome": "reconciled", "rollback_id": rid, "retired": held, "pending": False,
-                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {}),
-                **({"refused": refused} if refused else {})}
+                **({"retired_unconfirmed": True, "candidate_ids": candidates} if candidates else {})}
 
     def _owed_fields(self, req_id: str) -> dict[str, Any]:
         """``pending``, and the owed retire's ``state`` when it is owed (rebuilt from it at start)."""
@@ -726,7 +765,9 @@ class PlaybookRunner:
             if self._memory_backing_off():
                 return []
             # A retire an unresolved undo covers waits, unsent and unrecorded, until that undo is answered.
-            owed = [(req, o) for req, o in self.memory.pending.items() if not self._undo_blocks(o)]
+            # So does one whose rollback could not be verified, for a back-off window of its own.
+            owed = [(req, o) for req, o in self.memory.pending.items()
+                    if not self._undo_blocks(o) and self._clock() >= o.get("wait_until", 0.0)]
             for req_id, order in owed[:RETRIES_PER_CALL]:
                 # Owed before an undo restored some of its ids: never send those. The
                 # bridge may already have bound req_id to the wider predicate (an answer

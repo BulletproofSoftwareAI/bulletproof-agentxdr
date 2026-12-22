@@ -45,6 +45,7 @@ from fastapi.testclient import TestClient
 from agentxdr.auth import add_token
 from agentxdr.config import Config
 from agentxdr.respond.memory import MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, canonical_id
+from agentxdr.respond.playbooks import rollback_reason
 from agentxdr.server import build_app
 
 URL = os.environ.get("AGENTXDR_MEMORY_E2E_URL", "").rstrip("/")
@@ -248,7 +249,9 @@ def test_a_planted_poisoned_memory_is_retired_by_the_playbook_and_undo_restores_
 
     got = bridge("/memory/rollback", {"operation": "get", "rollback_id": rid}, "agentxdr")
     assert got.status_code == 200 and got.json()["retired_by"] == f"agentxdr:playbook/{PB}"
-    # the shape the reconciling probe relies on: rollback_id, retired, count
+    # the reconciling probe tells its own rollback by these two, exactly as sent
+    assert got.json()["retired_reason"] == rollback_reason(PB, step["request_id"].removeprefix("agentxdr:"))
+    # the shape it relies on: rollback_id, retired, count
     assert got.json()["rollback_id"] == rid and got.json()["count"] == 1
     assert [canonical_id(i) for i in got.json()["retired"]] == [planted["poisoned"]]
     assert health(c)["status"] == "ok"

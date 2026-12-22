@@ -337,7 +337,8 @@ tenant: one node key signs every tenant's ledger.
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
   (`tenants/` and each tenant folder made 0700 at start; one that belongs to another
-  account than the node's is refused and left as it is). A tenant folder, ledger or key
+  account than the node's, or that the node's account cannot read, is refused and left as
+  it is: as its owner, `chmod 700` it and start again). A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is
@@ -904,8 +905,12 @@ under its own request_id with only the ids not restored: a request_id the bridge
 had bound answers `RequestConflict` naming that rollback, which the step records as
 `reconciled` (with `rollback_id` and the ids it holds, now undoable here; the probe
 retires nothing) when the bridge's `retired_by` and `retired_reason` for it are the ones
-this node sent, and as a final `RequestConflict` when they are not (someone else's
-rollback; a read of it that gets no answer or a 5xx leaves the retire owed), and the rest is then re-issued as above; a request_id the bridge
+this node sent. Someone else's rollback, or one that holds nothing any more (undone at
+the bridge: its ids stay restored), is a final `RequestConflict`. One that cannot be
+verified (the read fails, or does not name its maker) is not held or undoable here: the
+retire stays owed and asks again after 30 s. The same check guards a resent retire the
+bridge answers with a rollback it made earlier (`replayed`, or `Partial`). After a
+`reconciled` probe the rest is then re-issued as above; a request_id the bridge
 never bound is simply that retire. A probe whose own answer is lost stays owed and
 `sent`, and is sent again as a probe. It also covers an undo answered `already_undone`,
 including one whose earlier answer was lost (the ids that rollback held count as
@@ -928,9 +933,9 @@ predicate, so every retry of one incident continues the same rollback.
 | --- | --- | --- |
 | `rolled_back` | the bridge retired the ids | `rollback_id`, `retired`, `copies`, `still_superseded`, `audit_recorded`; `replayed` on a retry; `incomplete` (owed once more, same request_id) when the bridge found copies still live |
 | `no_match` | none of the ids was live (already retired, superseded or unknown) | nothing to undo |
-| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id | `rollback_id`, `retired` (the ids it holds, read from the bridge); when that read fails or answers no usable list (not a list; empty; an entry that is not an id or is listed twice; an id the retire did not name; a missing or other `rollback_id`; a `count` that is not the number of ids listed), `retired` is empty and `retired_unconfirmed: true` with `candidate_ids` (the ids the retire named; the held listing shows `retired_unconfirmed` too): they hold back an overlapping retire while an undo of it is unresolved. Only the bridge's own `restored` list marks one restored: if an undo finds the rollback already undone, its candidates are not counted as restored, so a waiting retire of one is sent then (and recorded, and can be undone again). A refusal of that read is not shown on health; the step's `refused` shows it. Held and undoable here |
-| `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), or a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held) | owed, retried with the same request_id |
-| `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a 403 `AccessDenied` from the bridge's access policy (with `refused`; the 500 the bridge answers when its access check fails is `http_500` and owed) | permanent; the bridge retired nothing |
+| `reconciled` | a retry of a retire sent with no answer found the rollback the bridge had made for its request_id, and the bridge's `retired_by` and `retired_reason` for it are this node's | `rollback_id`, `retired` (the ids it holds, read from the bridge); when the bridge lists no usable ids for it (not a list; empty; an entry that is not an id or is listed twice; an id the retire did not name; a `count` that is not the number of ids listed), `retired` is empty and `retired_unconfirmed: true` with `candidate_ids` (the ids the retire named; the held listing shows `retired_unconfirmed` too): they hold back an overlapping retire while an undo of it is unresolved. Only the bridge's own `restored` list marks one restored: if an undo finds the rollback already undone, its candidates are not counted as restored, so a waiting retire of one is sent then (and recorded, and can be undone again). Held and undoable here |
+| `failed`, `pending: true` | `undo_unresolved` (an undo of a rollback holding some of these ids has no known outcome: not sent), a network error, a timeout, a 5xx, `Partial` (a store error part-way: `rollback_id`, `retired_so_far`, `copies`), a 200 that is neither a rollback nor the bridge's no-match (`ValueError`; a malformed undo answer likewise leaves the rollback held), or a rollback the bridge named for a resent retire that this node could not verify as its own (`unverified_rollback_id`; the read of it failed, with that error and `refused` for a 401 or 403, or did not name its maker: `rollback_unverified`): not held and not undoable here | owed, retried with the same request_id |
+| `failed`, `pending: false` | a 4xx: `TooMany`, `ScanIncomplete`, `RequestConflict` (that request_id was used with another predicate, or its rollback was made by someone else or no longer holds anything), an invalid body (`http_400`), a refused key (`http_401`, with `refused`), or a 403 `AccessDenied` from the bridge's access policy (with `refused`; the 500 the bridge answers when its access check fails is `http_500` and owed) | permanent; the bridge retired nothing |
 
 The record names the bridge's error (`error`: one of its error names, or
 `http_<status>`), never its message text. A refused key turns health check
@@ -1059,9 +1064,10 @@ the bridge's `list` operation (its `retired_by` names the playbook) and undo it 
 
 - A retire whose answer was lost and whose retry is then refused for good (the key lost
   its grant, a 401 or 403) is dropped, not owed.
-- A part-way (`Partial`) rollback, narrowed by an undo of another, has its rest re-issued
-  under a fresh request_id and that answer is lost. An undo of the part-way rollback then
-  drops every retire owed for the same step, the re-issued one included.
+- A part-way (`Partial`) rollback narrowed by an undo of another, or one a probe
+  `reconciled`, has its rest re-issued under a fresh request_id and that answer is lost.
+  An undo of the first rollback then drops every retire owed for the same step, the
+  re-issued one included.
 - A node before the fix for #19 item 2 resent a timed-out probe as a plain retire and
   recorded the bridge's `RequestConflict` as final (`pending: false`).
 

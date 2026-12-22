@@ -48,20 +48,23 @@ need a contain token with the `responder` role only (see Changed, below).
   it. Where an older node already recorded that conflict as final, the rollback is not
   rediscovered: find it with the bridge's `list` and undo it there (`docs/OPERATIONS.md`,
   "Memory rollback: known gaps").
-- **A probe adopts only this node's own rollback.** When the bridge names a rollback for a
-  probe's request_id, its `retired_by` and `retired_reason` must be the ones this node sent
-  for that retire; otherwise the conflict is final and nothing is held. When that read gets
-  no answer or a 5xx, the retire stays owed and is probed again.
+- **A resent retire adopts only this node's own rollback.** When the bridge answers with a
+  rollback it made earlier (a probe's `RequestConflict`, a replay, a part-way retire), its
+  `retired_by` and `retired_reason` must be the ones this node sent for that retire.
+  Someone else's makes the retire fail for good; one that cannot be verified, for example
+  because the key has no `read` grant, leaves it owed. Neither is offered for undo.
 - **Tenant folders are made 0700 by handle, and only when they are the node's own.**
   `tenants/` and each tenant folder are opened without following a symbolic link, must
   belong to the account the node runs as, and the mode is set on the folder opened. A
-  folder of another account stops the start and is left as it was.
+  folder of another account, or one the node's account cannot read, stops the start and is
+  left as it was (`chmod 700` it as its owner).
 - **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
   unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
   `pyproject.toml` cannot shrink the suite the job checks.
 - **The tenant route sweep requires header, cookie and body inputs to be probed.** Probes
   that never send a header, cookie or body parameter their route reads fail the sweep, as
-  does a route whose inputs cannot be matched by name (the raw request, a model of query,
+  does a route whose inputs cannot be matched by name (the raw request, a plain Starlette
+  route, a model of query,
   header or cookie parameters, a validation alias), and a probe the route's handler never
   sees (refused by validation, a dependency or middleware).
 

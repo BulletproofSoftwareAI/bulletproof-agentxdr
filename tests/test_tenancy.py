@@ -283,10 +283,13 @@ def _is_model(param) -> bool:
 def _other_inputs(app, method: str, path: str) -> set[str]:
     """Every body, header (but the bearer token) and cookie input the route reads, its
     dependencies' included: a route with any needs a probe that sends them. A raw
-    ``Request`` counts too, except in scoped() and role(), which read only the bearer."""
+    ``Request`` counts too, except in scoped() and role(), which read only the bearer; so does
+    a plain Starlette route, whose handler gets nothing else, unless it is PUBLIC."""
     names = set()
     for r in app.routes:
         if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            if getattr(r, "dependant", None) is None and (method, path) not in PUBLIC:
+                names.add(RAW_REQUEST)
             stack = [r.dependant] if getattr(r, "dependant", None) else []
             while stack:
                 d = stack.pop()
@@ -315,7 +318,7 @@ def _keyed_body(app, method: str, path: str) -> bool:
             stack = [r.dependant] if getattr(r, "dependant", None) else []
             while stack:
                 d = stack.pop()
-                params.update({p.name: p for p in d.body_params})
+                params.update({p.alias or p.name: p for p in d.body_params})
                 stack.extend(d.dependencies)
     return len(params) > 1 or any(getattr(p.field_info, "embed", None) for p in params.values())
 
@@ -478,31 +481,37 @@ def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:
 
 
 class _Handlers:
-    """Counts the calls that reach each route's own handler, past validation, its dependencies
-    and the middleware, while the ``with`` block runs."""
+    """Lists the routes whose own handler is called, past validation, its dependencies and the
+    middleware, while the ``with`` block runs."""
 
     def __init__(self, app):
-        self.count = 0
+        self.ran: list[Any] = []
         self._routes = [r for r in app.routes if getattr(r, "dependant", None)]
         self._calls = [r.dependant.call for r in self._routes]
         self.paths = {(m, r.path) for r in self._routes for m in r.methods}
 
     def __enter__(self):
         for r, call in zip(self._routes, self._calls):
-            r.dependant.call = self._counting(call)
+            r.dependant.call = self._noting(r, call)
         return self
 
     def __exit__(self, *exc):
         for r, call in zip(self._routes, self._calls):
             r.dependant.call = call
 
-    def _counting(self, call):
+    def _noting(self, route, call):
         @functools.wraps(call)
-        def counted(*args, **kwargs):
-            self.count += 1
+        def noted(*args, **kwargs):
+            self.ran.append(route)
             return call(*args, **kwargs)
 
-        return counted
+        return noted
+
+    def missed(self, method: str, path: str) -> bool:
+        """True when the last call did not reach the handler of this very route (another route
+        that answers the same URL does not count). Clears the list for the next call."""
+        ran, self.ran = self.ran, []
+        return (method, path) in self.paths and not any(r.path == path and method in r.methods for r in ran)
 
 
 def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, failures: list[str]) -> None:
@@ -549,9 +558,9 @@ def _sweep_routes(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, 
                         failures.append(f"the probes for {method} {path} never send its {name} input")
                 for probe in probes:
                     own_before = tenants.get(me.tenant).ledger.head()
-                    reached = handlers.count
+                    handlers.ran.clear()
                     resp = _call(client, me, method, path, probe)
-                    if handlers.count == reached and (method, path) in handlers.paths:
+                    if handlers.missed(method, path):
                         # Refused by validation, a dependency or the middleware: it proves nothing.
                         failures.append(f"a probe for {method} {path} as {me.tenant} never reached the route "
                                         f"({resp.status_code})")
@@ -587,6 +596,9 @@ def _sweep_routes(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, 
                                        query=_swap(probe.query, mapping), headers=_swap(probe.headers, mapping),
                                        cookies=_swap(probe.cookies, mapping))
                         r2 = _call(client, me, method, path, absent)
+                        if handlers.missed(method, path):
+                            failures.append(f"the unknown-id probe for {method} {path} as {me.tenant} never reached "
+                                            f"the route ({r2.status_code})")
                         a = _masked(resp, list(mapping))
                         b = _masked(r2, list(mapping.values()))
                         if a != b:
@@ -1828,6 +1840,45 @@ def test_negative_control_a_probe_the_route_refuses_as_malformed_fails(tmp_path)
             sweep(client, seed_all(client, tokens), app)
     finally:
         del PROBES[("POST", "/v1/both")]
+
+
+def test_negative_control_a_plain_starlette_route_fails_the_sweep(tmp_path):
+    from starlette.responses import JSONResponse
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    app.add_route("/v1/plain", lambda request: JSONResponse({"picked": request.headers.get("x-pick")}))
+    PROBES[("GET", "/v1/plain")] = lambda me, o: [Probe()]
+    try:
+        assert "GET /v1/plain reads the raw request: declare its inputs as parameters" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/plain")]
+
+
+def test_negative_control_a_probe_another_route_answers_fails(tmp_path):
+    """An earlier route that matches the same URL answers for the one being probed."""
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    @app.get("/v1/parts/{name}")
+    def part(name: str, s=reader):
+        return {"part": name}
+
+    @app.get("/v1/parts/current")
+    def current(s=reader):
+        return {"part": "current"}
+
+    PROBES[("GET", "/v1/parts/{name}")] = lambda me, o: [Probe(params={"name": "any"})]
+    try:
+        failures = sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/parts/{name}")]
+    assert "a probe for GET /v1/parts/current as acme never reached the route (200)" in failures
+    assert not any("/v1/parts/{name}" in f for f in failures)
 
 
 def test_negative_control_a_probe_the_middleware_refuses_fails(tmp_path):

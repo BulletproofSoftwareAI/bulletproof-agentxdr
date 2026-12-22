@@ -4,8 +4,10 @@ sinks (UDP, TCP, TLS); with export off, nothing is sent."""
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import json
 import os
+import random
 import re
 import socket
 import socketserver
@@ -40,6 +42,46 @@ def _span(span_id, trace="trc_siem", consequence="financial", origin="tool_conte
                            "bulletproof.token_id": "tok_1"}}
 
 
+# -- local ports --------------------------------------------------------------------
+
+# Asked for port 0, the system hands out a port of a range every process shares (from 32768 on
+# Linux, 49152 on macOS), and a closed connection keeps its port for up to a minute. A
+# socket-heavy suite beside this one can use the range up; connections then fail, which says
+# nothing about the exporter. So these tests take their ports, both ends, from below the range.
+OWN_PORTS = range(20000, 32000)
+
+
+def on_own_port(call):
+    """``call(port)`` with a port of :data:`OWN_PORTS` that is free."""
+    for _ in range(200):
+        try:
+            return call(random.choice(OWN_PORTS))
+        except OSError as err:
+            if err.errno not in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):
+                raise
+    raise AssertionError("no free port in OWN_PORTS")
+
+
+@pytest.fixture(autouse=True)
+def own_source_ports(monkeypatch):
+    connect = socket.create_connection
+
+    def create_connection(address, timeout=5.0, source_address=None, **kw):
+        return on_own_port(lambda port: connect(address, timeout, ("", port), **kw))
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+
+
+def test_these_tests_use_no_shared_port(collector, tcp):
+    seen = []
+    accept = collector.server.get_request
+    collector.server.get_request = lambda: (seen.append(r := accept()), r)[1]
+    exp = SiemExporter(otlp_url=collector.url, syslog=SyslogTarget("tcp", "127.0.0.1", tcp.port))
+    exp.emit({**ALERT}, _rec())
+    exp.drain()
+    assert exp.stats() == {"siem_otlp_sent": 1, "siem_syslog_sent": 1}
+    assert {collector.server.server_address[1], tcp.port, seen[0][1][1], exp._syslog._sock.getsockname()[1]} <= set(OWN_PORTS)
+
+
 # -- stand-ins ----------------------------------------------------------------------
 
 class Collector:
@@ -62,7 +104,7 @@ class Collector:
             def log_message(self, *a):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server = on_own_port(lambda port: ThreadingHTTPServer(("127.0.0.1", port), H))
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/logs"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -138,7 +180,7 @@ class StreamSink:
                     if close_after_first and complete_frames(bytes(buf)):
                         break
 
-        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.server = on_own_port(lambda port: socketserver.ThreadingTCPServer(("127.0.0.1", port), H))
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -338,7 +380,7 @@ def test_a_bad_setting_stops_the_node(tmp_path, field, value):
 
 def test_a_down_collector_degrades_health_and_never_blocks_ingest(tmp_path, udp):
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
         dead = s.getsockname()[1]  # closed again: nothing listens here
     app, client, ing, rd = node(tmp_path, siem_otlp_url=f"http://127.0.0.1:{dead}/v1/logs",
                                 siem_otlp_headers=f"authorization=Bearer%20{COLLECTOR_VALUE}",
@@ -478,17 +520,19 @@ def test_agentxdr_serve_exports_with_the_env_settings(tmp_path, collector, udp):
     data = tmp_path / "node"
     cfg = Config(data_dir=data, mode="shadow", broker_url=None, broker_token=None)
     ing = add_token(cfg.tokens_path, "c", ["ingest"])
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
     env.update({"AGENTXDR_DATA_DIR": str(data), "AGENTXDR_SIEM_OTLP_URL": collector.url,
                 "AGENTXDR_SIEM_SYSLOG_URL": f"udp://127.0.0.1:{udp.port}"})
-    proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--port", str(port)], env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=str(tmp_path))
+    with socket.socket() as s:  # given back before the node binds it: the system hands it to nobody
+        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
+        port = s.getsockname()[1]
+    log = tmp_path / "serve.log"
+    with log.open("wb") as out:
+        proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--port", str(port)], env=env,
+                                stdout=subprocess.DEVNULL, stderr=out, cwd=str(tmp_path))
     try:
         base = f"http://127.0.0.1:{port}"
-        assert wait_for(lambda: _up(base), timeout=20), proc.stderr.read1(4000) if proc.poll() is not None else ""
+        assert wait_for(lambda: _up(base), timeout=20), log.read_text()[-4000:]
         r = httpx.post(f"{base}/v1/ingest/otel", json=_span("spn_1"), headers={"Authorization": f"Bearer {ing}"})
         assert r.json()["alert"] is True
         assert wait_for(lambda: len(collector.posts) == 1 and len(udp.messages) == 1, timeout=10)
@@ -662,7 +706,7 @@ def test_a_down_receiver_is_tried_once_per_alert():
     from agentxdr.siem import _SyslogSender
 
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
         port = s.getsockname()[1]
     sender = _SyslogSender(SyslogTarget("tcp", "127.0.0.1", port), None, 1.0)
     calls = []
@@ -787,7 +831,7 @@ def test_a_receiver_that_talks_then_closes_is_seen_as_closed():
     from agentxdr.siem import _SyslogSender
 
     srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
+    on_own_port(lambda port: srv.bind(("127.0.0.1", port)))
     srv.listen(4)
     port = srv.getsockname()[1]
     got = []

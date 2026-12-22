@@ -11,10 +11,11 @@ Skipped without Playwright and Chromium unless ``AGENTXDR_BROWSER_REQUIRED=1`` (
 from __future__ import annotations
 
 import os
-import socket
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -38,10 +39,11 @@ def _need(reason: str):
     pytest.skip(reason)
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _address(log: Path) -> str:
+    """Where a node started with ``--port 0`` listens, once it says so. A port picked here
+    and given back could be another process's by the time the node binds it."""
+    m = re.search(r"Uvicorn running on (http://\S+)", log.read_text())
+    return m.group(1) if m else ""
 
 
 @pytest.fixture(scope="module")
@@ -54,19 +56,18 @@ def node(tmp_path_factory):
         "acme2": add_token(data / "tokens.yaml", "acme-analyst-2", ["analyst"], tenant="acme"),
         "globex": add_token(data / "tokens.yaml", "globex-analyst", ["analyst"], tenant="globex"),
     }
-    port = _free_port()
     # Nothing of the host's node settings (current or legacy names): no alert, SIEM or
     # feed leaves this throwaway node.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
     env.update({"AGENTXDR_DATA_DIR": str(data), "AGENTXDR_MODE": "shadow"})
     log = (data / "serve.log").open("w")
-    proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--host", "127.0.0.1", "--port", str(port)],
+    proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--host", "127.0.0.1", "--port", "0"],
                             env=env, stdout=log, stderr=subprocess.STDOUT)
-    base = f"http://127.0.0.1:{port}"
     try:
         for _ in range(100):
+            base = _address(data / "serve.log")
             try:
-                if httpx.get(base + "/health", timeout=1).status_code == 200:
+                if base and httpx.get(base + "/health", timeout=1).status_code == 200:
                     break
             except httpx.HTTPError:
                 pass

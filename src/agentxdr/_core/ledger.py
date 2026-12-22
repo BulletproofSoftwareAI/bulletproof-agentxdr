@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import threading
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
@@ -80,9 +80,20 @@ class Ledger:
         self.write_error: Optional[str] = None
 
     def check_writable(self) -> None:
-        """Write a record as :meth:`append` does and roll it back: raises what a real one would."""
+        """Write a record as :meth:`append` does and roll it back: raises what a real one would.
+        The lock a commit needs is taken first: another process reading the ledger lets the
+        insert through and stops only the commit, which a rollback never reaches."""
         with self._lock:
             self._append_locked("start_check", {}, keep=False)
+
+    def begin(self, kind: str, payload: dict[str, Any]) -> None:
+        """Write the record an empty ledger begins with; nothing in one that has records. The file
+        is locked from the look to the commit, so of two nodes that open it at once one writes,
+        and a crash before the commit leaves it empty, for the next start to complete."""
+        with self._lock, self._db:
+            self._db.execute("BEGIN EXCLUSIVE")
+            if self._db.execute("SELECT 1 FROM records LIMIT 1").fetchone() is None:
+                self._insert(kind, payload)
 
     def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append one record and return it (seq, hashes and signature filled)."""
@@ -91,16 +102,21 @@ class Ledger:
 
     def _append_locked(self, kind: str, payload: dict[str, Any], keep: bool = True) -> dict[str, Any]:
         try:
+            if not keep:
+                self._db.execute("BEGIN EXCLUSIVE")
             record = self._insert(kind, payload)
             if keep:
                 self._db.commit()
             else:
                 self._db.rollback()
         except sqlite3.Error as err:
-            self._db.rollback()
-            if self.write_error is None and keep:  # once per outage; /health says so meanwhile
-                print(f"{self._path}: a record could not be written ({type(err).__name__}: {err})", file=sys.stderr)
-            self.write_error = type(err).__name__
+            # Kept first: neither the rollback nor the report below may lose it.
+            first, self.write_error = self.write_error is None, type(err).__name__
+            with suppress(sqlite3.Error):
+                self._db.rollback()
+            if first and keep:  # once per outage; /health says so meanwhile
+                with suppress(OSError, ValueError):  # stderr on the same full disk, or closed
+                    print(f"{self._path}: a record could not be written ({type(err).__name__}: {err})", file=sys.stderr)
             raise
         self.write_error = None
         return record
@@ -260,28 +276,35 @@ class LedgerView:
 
 def read_rows(path: Path) -> list[Any]:
     """Every stored row of a ledger file, opened read-only: nothing is created, migrated or
-    rolled back. ``ValueError`` with the reason when it cannot be read that way."""
+    rolled back. ``ValueError`` with the reason when it cannot be read that way, or is not a
+    ledger: with no rows, nothing else would show that."""
     try:
         with open(path, "rb") as fh:
-            wal = fh.read(20)[18:20] == b"\x02\x02"  # SQLite's file format: 2 is WAL
+            if 2 in fh.read(20)[18:20]:  # SQLite's file format: 2 is WAL
+                raise ValueError(f"{path} was not checked: it is in WAL mode, and reading it would write files beside it")
         db = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
         try:
             db.row_factory = sqlite3.Row
+            table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()
+            if not table or not _COLUMNS <= {c["name"] for c in db.execute("PRAGMA table_info(records)")}:
+                raise ValueError(f"{path} was not checked: it is not a ledger")
             return db.execute("SELECT * FROM records ORDER BY seq").fetchall()
         finally:
             db.close()
     except (OSError, sqlite3.Error) as err:
         why = err.strerror if isinstance(err, OSError) else str(err)
         journal = Path(f"{path}-journal")
-        if isinstance(err, sqlite3.Error) and wal:
-            why += "; it is in WAL mode, which SQLite can only read in a folder it can write to"
-        elif isinstance(err, sqlite3.Error) and journal.exists() and journal.stat().st_size:
+        if isinstance(err, sqlite3.Error) and journal.exists() and journal.stat().st_size:
             why += "; an unfinished write (the -journal file beside it) has to be rolled back first"
         raise ValueError(f"{path} was not checked: {why}") from None
 
 
 #: Stored columns that repeat a field of the signed body; they must agree with it.
 STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
+
+
+#: What a ledger's records table has at least.
+_COLUMNS = {*STORED_FIELDS, "body", "hash", "signature"}
 
 
 def verify_row(row: Any, public_hex: str) -> bool:

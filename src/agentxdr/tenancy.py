@@ -18,7 +18,9 @@ own label prefix (:func:`graph_label_prefix`).
 
 from __future__ import annotations
 
+import json
 import re
+from typing import Any, Iterable, Optional
 
 DEFAULT_TENANT = "default"
 
@@ -47,3 +49,35 @@ def graph_label_prefix(tenant: str) -> str:
     one and no tenant's labels can equal another's."""
     check_tenant_id(tenant)
     return "AgentDR" if tenant == DEFAULT_TENANT else f"AgentDRT_{tenant.replace('-', '_')}_"
+
+
+def tenant_name(tenant: str) -> str:
+    return "the default tenant" if tenant == DEFAULT_TENANT else f"business unit {tenant}"
+
+
+#: The first record of a business unit's ledger, and only that: whose ledger it is.
+LEDGER_OWNER = "ledger_owner"
+
+
+def check_ledger_owner(rows: Iterable[Any], tenant: Optional[str], path: Any, *, empty: bool) -> Optional[str]:
+    """Whose ledger this is, by its signed records: one node key signs every tenant's, so an
+    intact chain does not show it. ``ledger_owner`` does, and so does an ``alert``, which names
+    a business unit and only a business unit. ``rows`` holds at least the records of those two
+    kinds, in order. ``ValueError`` when they name two tenants, or another than ``tenant``."""
+    shown: Optional[str] = None
+    for r in rows:
+        if r["kind"] not in (LEDGER_OWNER, "alert"):
+            continue
+        who = json.loads(r["body"])["payload"].get("tenant", DEFAULT_TENANT)
+        what = f"{path}: record {r['seq']} is {'the owner record' if r['kind'] == LEDGER_OWNER else 'an alert'} of {tenant_name(who)}"
+        if r["kind"] == LEDGER_OWNER and r["seq"] != 1:
+            raise ValueError(f"{what}; only the first record of a ledger may be an owner record")
+        if who != (tenant or shown or who):
+            raise ValueError(f"{what}, not of {tenant_name(tenant or shown or who)}; do not use this ledger here "
+                             f"(see docs/OPERATIONS.md)")
+        shown = who
+    if shown is None and not empty and tenant not in (None, DEFAULT_TENANT):
+        raise ValueError(f"{path} has records and none shows that they are {tenant_name(tenant)}'s: a build from before "
+                         f"the owner record wrote it, or it is another tenant's. Move it out of the folder and keep it; "
+                         f"the node then starts a new ledger (see docs/OPERATIONS.md)")
+    return shown

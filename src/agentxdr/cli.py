@@ -23,7 +23,7 @@ from ._core.ledger import Ledger, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import Config
 from .privacy import ContentHasher
-from .tenancy import DEFAULT_TENANT, TenantIdError, check_tenant_id
+from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_tenant_id, tenant_name
 
 
 def _init_node(config: Config) -> int:
@@ -63,9 +63,10 @@ def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEF
     return 0
 
 
-def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT, file: str | None = None) -> int:
+def _verify_ledger(config: Config, tenant: str | None = None, file: str | None = None) -> int:
     if file is not None:  # a copy, say: only read, so where it lies does not matter
-        return _verify_rows(config, Path(file))
+        return _verify_rows(config, Path(file), tenant)
+    tenant = tenant or DEFAULT_TENANT
     try:
         path = config.tenant_ledger_path(tenant)
     except TenantIdError as err:
@@ -84,18 +85,33 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT, file: str | Non
         # Opening it would create an empty ledger and call it intact.
         print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)
         return 2
-    return _verify_rows(config, path)
+    return _verify_rows(config, path, tenant)
 
 
-def _verify_rows(config: Config, path: Path) -> int:
+def _verify_rows(config: Config, path: Path, tenant: str | None) -> int:
+    """Check a ledger's chain and, by its signed records, that it is ``tenant``'s (None: say whose)."""
     try:
         rows = read_rows(path)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    broken = verify_rows(rows, SigningKey.load(config.key_path).public_hex())
+    try:
+        public_key = SigningKey.load(config.key_path).public_hex()
+    except (OSError, TypeError, ValueError) as err:  # not 1, which means a broken chain
+        why = getattr(err, "strerror", None) or "not a node key"
+        print(f"error: {path} was not checked: the node key {config.key_path} cannot be used: {why}", file=sys.stderr)
+        return 2
+    broken = verify_rows(rows, public_key)
     if broken is None:
+        try:
+            owner = check_ledger_owner(rows, tenant, path, empty=not rows)
+        except ValueError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
         print("ledger intact")
+        if tenant is None:
+            print(f"note: it is the ledger of {tenant_name(owner)}" if owner else
+                  "note: nothing in it shows whose it is", file=sys.stderr)
         return 0
     print(f"ledger BROKEN at seq {broken}", file=sys.stderr)
     return 1
@@ -288,9 +304,10 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=8701)
 
     p_verify = sub.add_parser("verify-ledger", help="verify the signed hash chain")
-    p_verify.add_argument("--tenant", default=DEFAULT_TENANT, type=_tenant_arg,
+    p_verify.add_argument("--tenant", type=_tenant_arg,
                           help="verify this business unit's ledger (default: the default tenant's)")
-    p_verify.add_argument("--file", help="verify this ledger file instead, a copy for example (opened read-only)")
+    p_verify.add_argument("--file", help="verify this ledger file instead, a copy for example (opened read-only); "
+                                         "with --tenant, refuse one that is another tenant's")
 
     p_case = sub.add_parser("verify-case", help="verify a case export (GET /v1/cases/{id}/export)")
     p_case.add_argument("export", help="the exported case JSON file")

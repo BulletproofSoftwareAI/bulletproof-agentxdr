@@ -49,9 +49,20 @@ need a contain token with the `responder` role only (see Changed, below).
 - **A node does not start when a ledger does not take a write.** With a read-only ledger or
   folder, ingest answered 500 while `/health` said `ok`. The start now writes one record to
   each ledger and rolls it back, on single-tenant nodes too, and a failure is one `error:` line.
-- **`/health` is `down` after a failed ledger write**, until a write succeeds.
+  A ledger another process holds open for reading at that moment is refused too.
+- **`/health` is `down` after a failed ledger write**, until a write succeeds, and while a
+  business unit admitted after the start cannot be opened.
+- **A business unit's ledger says whose it is.** One node key signs every ledger, so another
+  tenant's, put in the wrong folder, verified and was served. A unit's ledger now begins with a
+  signed `ledger_owner` record; the node and `verify-ledger --tenant` refuse one of another tenant
+  by name. The default tenant's ledger is unchanged, and 0.4.9 verifies the new ones. Only for who
+  ran a build from main with business units: a unit ledger without that record and without an
+  alert is refused; move it out of the folder, and the node starts a new one.
+- **`python -m agentxdr` exits with the command's code.** It always exited 0, also when
+  `verify-ledger` found a broken chain; the `agentxdr` command was right.
 - **`verify-ledger` opens the ledger read-only.** It added missing indexes to the ledger it was
-  checking, and failed on one it could not write. `--file` checks a copy. The remedy for files
+  checking, and failed on one it could not write. It exits 2, not checked, on a file that is not a
+  ledger, a ledger in WAL mode, or without a usable node key. `--file` checks a copy. The remedy for files
   of another account is now to copy them (`docs/OPERATIONS.md`, "A ledger or folder the node refuses").
 - **An alert id that is empty, over 128 characters or not valid Unicode answers 422** in
   `POST /v1/alerts/triage`, as in the case routes; the last of these answered 500.

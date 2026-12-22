@@ -87,7 +87,7 @@ from .respond.memory import (AlreadyUndone, MemoryBridgeError, MemoryLinkOff, Me
                              MemoryRollbackOff, NotRolledBackHere)
 from .respond.hold import decide
 from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
-from .tenancy import DEFAULT_TENANT
+from .tenancy import DEFAULT_TENANT, LEDGER_OWNER, check_ledger_owner
 
 from ._core.wire import RouterEvent
 
@@ -286,9 +286,13 @@ class Plane:
         try:  # tried, not predicted: a node that cannot record would answer and lose every event
             self.ledger = Ledger(ledger_path, self.key)
             self.ledger.check_writable()
+            if not node_links:
+                self.ledger.begin(LEDGER_OWNER, {"tenant": tenant})
         except sqlite3.Error as err:
             raise ValueError(f"{ledger_path} does not take a write: {err} (see \"A ledger or folder the node "
                              f"refuses\" in docs/OPERATIONS.md)") from None
+        check_ledger_owner(self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert"), tenant, ledger_path,
+                           empty=not self.ledger.head())
         try:
             hasher = ContentHasher.load_or_create(privacy_path)
         except (OSError, ValueError) as err:
@@ -806,6 +810,7 @@ class Tenants:
                             multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
         self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
+        self._failed: set[str] = set()  # admitted after start, and its state could not be used
         self._lock = threading.Lock()
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
             self.get(tenant)
@@ -817,14 +822,21 @@ class Tenants:
                 # A business unit admitted after start (a replaced token store) may be this
                 # node's first: the default tenant's state is held to the multi-tenant rule
                 # from now on. The plane checks its own.
+                self._failed.add(tenant)  # until it is built, whatever stops that
                 self.config.check_tenant(DEFAULT_TENANT, start=True)
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
+                self._failed.discard(tenant)
             return plane
 
     def plane_for(self, caller: TokenEntry) -> Plane:
         """The plane a request signed with ``caller`` reads and writes: its token's tenant's."""
         return self.get(caller.tenant)
+
+    def failed(self, tokens: TokenStore) -> int:
+        """How many tenants that still have a token could not be given a plane at the last try."""
+        with self._lock:
+            return len(self._failed & {e.tenant for e in tokens.entries})
 
     def planes(self) -> list[Plane]:
         with self._lock:
@@ -959,8 +971,9 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # default tenant's checks, plus one line for the other tenants' ledgers, with no
         # tenant's name or record count.
         others = [p for p in tenants.planes() if p is not default_plane]
-        doc = default_plane.health(counts=not others)
-        if others:
+        failed = tenants.failed(app.state.tokens)
+        doc = default_plane.health(counts=not (others or failed))
+        if others or failed:
             # Each tenant has its own judge client, alerter and SIEM exporter: a check is as
             # healthy as its worst tenant's (count-free details, no tenant named).
             for p in others:
@@ -972,7 +985,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             worst = max((HEALTH_RANK[c["status"]] for c in doc["checks"]), default=0)
             doc["status"] = next(s for s, r in HEALTH_RANK.items() if r == worst and s != "off")
             doc["ok"] = doc["status"] != "down"
-            unreadable = 0
+            unreadable = failed
             for p in others:
                 try:
                     p.ledger.head()
@@ -1035,8 +1048,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def feed(limit: int = 100, include_console: bool = False, s: Scope = reader) -> dict[str, Any]:
         plane = s.plane
         # Console sign-in, sign-out and export records are left out unless asked for, so they
-        # can never push agent activity out of a feed window (they are in the export).
-        rows = [dict(r) for r in plane.ledger if include_console or r["kind"] != CONSOLE_KIND][-limit:]
+        # can never push agent activity out of a feed window (they are in the export). Whose
+        # ledger it is, is no event at all.
+        hidden = {LEDGER_OWNER} if include_console else {LEDGER_OWNER, CONSOLE_KIND}
+        rows = [dict(r) for r in plane.ledger if r["kind"] not in hidden][-limit:]
         return {"events": rows}
 
     @app.get("/v1/alerts")

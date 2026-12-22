@@ -337,17 +337,20 @@ tenant: one node key signs every tenant's ledger.
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
   (`tenants/` and each tenant folder made 0700 at start). Keep the data dir itself
-  writable by the node's account only: whoever can write it can replace `tenants/`. A folder the node will not use
-  stops the start and is left as it is. If it belongs to another account than the node's,
-  check what is in it, then give that one folder to the node's account as an administrator
-  (`chown <node account> <folder>`, not `-R`: a file inside may be a hard link to one
-  elsewhere); `chmod` does not help there. If the node's account
-  owns it but cannot read it, `chmod 700` it. On macOS an access list can let another
-  account in at mode 0700: `tenants/` or a tenant folder with one that allows anything also
-  stops the start (`ls -lde <folder>` shows it, `chmod -N <folder>` removes it; a new folder
-  can inherit one from the data dir, whose own list is yours to check). Business units need Linux or macOS: on
-  native Windows the node cannot check a folder's owner and refuses to start with a
-  tenant's token. A tenant folder, ledger or key
+  writable by the node's account only: whoever can write it can replace `tenants/`.
+  Business units need Linux or macOS: on native Windows the node cannot check a folder's
+  owner and refuses to start with a tenant's token. `serve` prints one `error:` line and
+  exits 2 for a folder or file it will not use, and leaves it as it is:
+
+  | The refusal says | What to do |
+  |---|---|
+  | a folder `belongs to another account` | Check what is in it. Then, as an administrator, `chown <node account> <folder>`, not `-R`: a file inside may be a hard link to one elsewhere. Do the same for each state file (`ledger.db*`, `privacy.key`) whose link count is 1 (`ls -l`, second column). |
+  | a folder `cannot be read` | The node's account owns it: `chmod 700 <folder>`. |
+  | a folder `has an access list` (macOS) | `ls -lde <folder>` shows it, `chmod -N <folder>` removes it. A new folder can inherit one from the data dir, whose own list is yours to check. |
+  | a state file `cannot be read` or `cannot be written` | Check that its link count is 1, then `chown` it to the node's account, or `chmod 600` it if that account owns it. The node must read the state and write the ledger. |
+
+  `verify-ledger` checks a `ledger.db` it can only read, and does not need the privacy key.
+  A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is

@@ -239,7 +239,12 @@ def _serve(config: Config, host: str, port: int) -> int:
             print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
                   "the default tenant's broker feed, so a business unit's held steps are never "
                   "released (run a node with business units in shadow mode)", file=sys.stderr)
-    uvicorn.run(build_app(config), host=host, port=port)
+    try:
+        app = build_app(config)
+    except ValueError as err:  # a setting, a token or a tenant's folder the node refuses
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    uvicorn.run(app, host=host, port=port)
     return 0
 
 

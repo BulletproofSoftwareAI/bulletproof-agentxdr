@@ -46,6 +46,12 @@ need a contain token with the `responder` role only (see Changed, below).
   (`chmod 700` it), stops the start and is left as it was. On macOS, so does one with an
   access list that allows anything (`chmod -N` it). Where the platform cannot tell
   who owns a folder (native Windows), a node with business units refuses to start.
+- **A node with business units does not start when it cannot write a ledger.** With a
+  read-only `ledger.db`, a tenant's ingest answered 500 while `/health` said `ok`. The
+  start now stops and names the file; `verify-ledger` still needs to read the ledger only.
+  `serve` prints a refusal as one `error:` line and exits 2, without a traceback.
+- **An alert id that is empty, over 128 characters or not valid Unicode answers 422** in
+  `POST /v1/alerts/triage`, as in the case routes; the last of these answered 500.
 - **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
   unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
   `pyproject.toml` cannot shrink the suite the job checks.

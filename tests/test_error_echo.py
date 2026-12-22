@@ -247,7 +247,8 @@ def _echo(status: int, asked: list) -> httpx.Client:
     def handler(request: httpx.Request) -> httpx.Response:
         asked.append(request.url.path)
         got = " ".join([request.content.decode(), str(request.url), *request.headers.values()])
-        doc = {"detail": f"step-up required {got}", "error": f"{got}: {got}", "rollback_id": MARK}
+        # A reader that takes the text before the first colon as a name gets the marker itself.
+        doc = {"detail": f"step-up required {got}", "error": f"{MARK}: {got}", "rollback_id": MARK}
         return httpx.Response(status, json=doc)
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -278,6 +279,8 @@ def test_a_bridge_that_repeats_an_undo_is_not_repeated(tmp_path, status):
     r = client.post(f"/v1/memory/rollbacks/{MARK}/undo", headers={"Authorization": f"Bearer {mine}"},
                     json={"step_up": {"token": mine, "reason": f"{MARK} reason"}})
     assert r.status_code == 502 and asked, r.text
+    # A fixed text, or the fixed name for an error name it does not know.
+    assert ("refused the key" if status in (401, 403) else f"http_{status}") in r.text
     for sent in (MARK, mine, "bridge-credential"):
         assert not holds(r, sent)
 
@@ -289,10 +292,18 @@ def test_a_case_that_exists_repeats_nothing_in_an_error(node):
     assert made.status_code == 200, made.text
     case = made.json()["case"]["case_id"]
     r = client.post(f"/v1/cases/{case}/links", json={"trace_ids": [MARK]}, headers=h)
-    assert r.status_code == 404 and MARK not in r.text
+    assert r.status_code == 404 and not holds(r, MARK)
     assert client.post(f"/v1/cases/{case}/status", json={"status": "closed"}, headers=h).status_code == 200
     r = client.post(f"/v1/cases/{case}/notes", json={"text": MARK}, headers=h)
-    assert r.status_code == 409 and MARK not in r.text
+    assert r.status_code == 409 and not holds(r, MARK)
+
+
+def test_an_id_that_is_not_text_utf8_can_hold_answers_422(node):
+    client, mine = node
+    h = {"Authorization": f"Bearer {mine}", "Content-Type": "application/json"}
+    for ids in ('["\\ud800x"]', '[""]', '["' + "x" * 129 + '"]'):
+        r = client.post("/v1/alerts/triage", content='{"status": "acknowledged", "alert_ids": %s}' % ids, headers=h)
+        assert r.status_code == 422, (ids[:20], r.status_code, r.text)
 
 
 def test_no_error_answer_repeats_a_path_or_query_value(node):

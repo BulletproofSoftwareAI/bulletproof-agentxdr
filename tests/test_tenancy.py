@@ -1701,7 +1701,7 @@ def test_verify_ledger_refuses_a_tenant_where_folder_owners_cannot_be_checked(tm
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
 @pytest.mark.parametrize("what,mode,says", [
     ("", 0o000, "acme cannot be read"), ("", 0o400, "acme cannot be read"),
-    ("ledger.db", 0o000, "ledger.db cannot be read"), ("privacy.key", 0o000, "privacy.key cannot be read")])
+    ("ledger.db", 0o000, "ledger.db cannot be read")])
 def test_state_the_node_cannot_read_is_refused_with_a_reason(tmp_path, monkeypatch, capsys, what, mode, says):
     """A refusal that names the folder or file, not a traceback, offline and at start."""
     cfg = _two_tenants(tmp_path)
@@ -1716,6 +1716,63 @@ def test_state_the_node_cannot_read_is_refused_with_a_reason(tmp_path, monkeypat
             build_app(cfg)
     finally:
         os.chmod(acme / what, 0o700)
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
+@pytest.mark.parametrize("what,mode,says", [
+    ("ledger.db", 0o400, "ledger.db cannot be written"), ("ledger.db-wal", 0o400, "ledger.db-wal cannot be written"),
+    ("privacy.key", 0o000, "privacy.key cannot be read")])
+def test_state_only_the_node_needs_stops_the_start_but_not_verify_ledger(tmp_path, monkeypatch, capsys, what, mode, says):
+    """A node that cannot write a tenant's ledger would answer /health `ok` and lose every event.
+    Checking the chain writes nothing and does not use the privacy key."""
+    cfg = _two_tenants(tmp_path)
+    p = cfg.data_dir / "tenants" / "acme" / what
+    p.touch()
+    build_app(cfg)  # control: the same files with their own modes
+    p.touch()
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    os.chmod(p, mode)
+    try:
+        with pytest.raises(ValueError, match=f"{says}.*chown"):
+            build_app(cfg)
+        if what != "ledger.db-wal":  # SQLite itself decides about its side files
+            assert cli_main(["verify-ledger", "--tenant", "acme"]) == 0, capsys.readouterr()
+    finally:
+        os.chmod(p, 0o600)
+
+
+def test_a_default_ledger_the_node_cannot_write_stops_a_node_with_business_units(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    if os.geteuid() == 0:
+        pytest.skip("no mode keeps root out")
+    os.chmod(cfg.ledger_path, 0o400)
+    with pytest.raises(ValueError, match="ledger.db cannot be written"):
+        build_app(cfg)
+    cfg.check_tenant(DEFAULT_TENANT)  # looking needs no more than reading
+
+
+def test_serve_prints_a_refusal_and_no_traceback(tmp_path, monkeypatch, capsys):
+    import uvicorn
+    ran = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: ran.append(1))
+    cfg = _two_tenants(tmp_path)
+    assert cli._serve(cfg, "127.0.0.1", 0) == 0 and ran == [1]  # control
+    monkeypatch.delattr(os, "geteuid")
+    capsys.readouterr()
+    assert cli._serve(cfg, "127.0.0.1", 0) == 2
+    assert "error: business units" in capsys.readouterr().err and ran == [1]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access lists")
+@pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
+def test_a_folder_refused_for_its_access_list_keeps_its_mode(tmp_path, which):
+    cfg = _two_tenants(tmp_path)
+    folder = cfg.data_dir / which
+    os.chmod(folder, 0o750)
+    subprocess.run(["/bin/chmod", "+a", "everyone allow add_file,delete_child", str(folder)], check=True)
+    with pytest.raises(ValueError, match="access list"):
+        build_app(cfg)
+    assert folder.stat().st_mode & 0o777 == 0o750
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS access lists")

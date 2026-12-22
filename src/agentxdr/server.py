@@ -189,8 +189,11 @@ class TriageBody(BaseModel):
     note: Optional[str] = Field(None, max_length=TRIAGE_NOTE_MAX)
 
 
+_Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
 class BulkTriageBody(TriageBody):
-    alert_ids: list[str] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
+    alert_ids: list[_Id] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
 
 
 #: Case limits: a title, a note, and how many alerts and sessions one request may name.
@@ -199,7 +202,6 @@ CASE_NOTE_MAX = 4000
 CASE_ALERTS_MAX = TRIAGE_BULK_MAX
 CASE_TRACES_MAX = 50
 CASE_TIMELINE_MAX = 2000
-_Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 _Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=CASE_NOTE_MAX)]
 
 

@@ -60,11 +60,13 @@ need a contain token with the `responder` role only (see Changed, below).
   out of the folder, and the node starts a new one.
 - **A node with business units does not start on a ledger whose chain is broken**, the default
   tenant's included: records put in from another ledger would be served under its owner's name.
-  A node without business units still starts, as before, and shows the break.
+  A node without business units still starts, as before, and shows the break, whatever the damage: a
+  record it cannot read back is left out of the triage, case, verdict and response state.
 - **Nodes that start at the same moment on a new data dir keep one node key and one privacy key.**
   Each made its own, and a ledger could be signed with the key that was lost. Key files are now
   written whole, never half. Native Windows has no such lock: run one process at the first start there.
-- **A node key that cannot be read or made is one `error:` line** and exit 2, not a traceback.
+- **A node key that cannot be read or made is one `error:` line** and exit 2, not a traceback, in
+  `serve` and `init node`.
 - **`python -m agentxdr` exits with the command's code.** It always exited 0, also when
   `verify-ledger` found a broken chain; the `agentxdr` command was right.
 - **`verify-ledger` opens the ledger read-only.** It added missing indexes to the ledger it was

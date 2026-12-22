@@ -340,7 +340,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.cmd == "init":
-        return _init_node(config)
+        try:
+            return _init_node(config)
+        except (OSError, ValueError, sqlite3.Error) as err:
+            print(f"error: node.key, privacy.key or ledger.db in {config.data_dir} cannot be used: {err}", file=sys.stderr)
+            return 2
     if args.cmd == "token":
         return _token_create(config, args.name, args.role, args.tenant)
     if args.cmd == "serve":

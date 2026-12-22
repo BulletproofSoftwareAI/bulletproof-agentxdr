@@ -46,12 +46,12 @@ CREATE TABLE IF NOT EXISTS records (
     signature TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind, seq);
-CREATE INDEX IF NOT EXISTS records_check_span ON records(json_extract(body, '$.payload.span_id')) WHERE kind = 'check';
-CREATE INDEX IF NOT EXISTS records_hold_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'hold';
-CREATE INDEX IF NOT EXISTS records_trace ON records(json_extract(body, '$.payload.trace_id'));
-CREATE INDEX IF NOT EXISTS records_detections_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'detections';
-CREATE INDEX IF NOT EXISTS records_triage_alert ON records(json_extract(body, '$.payload.alert_id')) WHERE kind = 'triage';
-CREATE INDEX IF NOT EXISTS records_case ON records(json_extract(body, '$.payload.case_id')) WHERE kind = 'case';
+CREATE INDEX IF NOT EXISTS records_check_span ON records(json_extract(body, '$.payload.span_id')) WHERE kind = 'check' AND json_valid(body);
+CREATE INDEX IF NOT EXISTS records_hold_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'hold' AND json_valid(body);
+CREATE INDEX IF NOT EXISTS records_trace ON records(json_extract(body, '$.payload.trace_id')) WHERE json_valid(body);
+CREATE INDEX IF NOT EXISTS records_detections_ref ON records(json_extract(body, '$.payload.record_id')) WHERE kind = 'detections' AND json_valid(body);
+CREATE INDEX IF NOT EXISTS records_triage_alert ON records(json_extract(body, '$.payload.alert_id')) WHERE kind = 'triage' AND json_valid(body);
+CREATE INDEX IF NOT EXISTS records_case ON records(json_extract(body, '$.payload.case_id')) WHERE kind = 'case' AND json_valid(body);
 CREATE TRIGGER IF NOT EXISTS records_no_update
     BEFORE UPDATE ON records BEGIN
     SELECT RAISE(ABORT, 'ledger records are append-only');
@@ -72,7 +72,7 @@ class Ledger:
         self._key = key
         self._lock = threading.Lock()
         self._db = sqlite3.connect(str(path), check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
+        self._db.row_factory, self._db.text_factory = sqlite3.Row, lambda b: b.decode("utf-8", "surrogateescape")  # not UTF-8: no check accepts it
         self._db.executescript(_SCHEMA)
         self._db.commit()
         self._path = path
@@ -125,6 +125,7 @@ class Ledger:
         row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
         seq = (row["seq"] + 1) if row else 1
         prev_hash = row["hash"] if row else GENESIS_HASH
+        prev_hash = prev_hash if isinstance(prev_hash, str) and prev_hash.isascii() else ascii(prev_hash)  # damaged: go on recording
         record: dict[str, Any] = {
             "seq": seq,
             "record_id": new_id("rec"),
@@ -189,7 +190,7 @@ class Ledger:
             # matches the indexes on check span ids and hold references.
             if not _JSON_PATH.fullmatch(path):
                 raise ValueError("path must look like $.payload.<field>")
-            sql = f"SELECT * FROM records WHERE kind = ? AND json_extract(body, '{path}') = ?"
+            sql = f"SELECT * FROM records WHERE kind = ? AND json_valid(body) AND json_extract(body, '{path}') = ?"
             args += [value]
         with self._lock:
             rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
@@ -232,7 +233,7 @@ def index_query(index: str, n: int) -> str:
     choose the (kind, seq) index and read every record of the kind."""
     expr, kind, name = _INDEXED[index]
     table = f"records INDEXED BY {name}" if name else "records"
-    where = f"kind = '{kind}' AND " if kind is not None else ""
+    where = (f"kind = '{kind}' AND " if kind is not None else "") + ("json_valid(body) AND " if name else "")
     return f"SELECT * FROM {table} WHERE {where}{expr} IN ({','.join('?' * n)})"
 
 
@@ -284,7 +285,7 @@ def read_rows(path: Path) -> list[Any]:
                 raise ValueError(f"{path} was not checked: it is in WAL mode, and reading it would write files beside it")
         db = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
         try:
-            db.row_factory = sqlite3.Row
+            db.row_factory, db.text_factory = sqlite3.Row, lambda b: b.decode("utf-8", "surrogateescape")  # as in Ledger
             # Were it switched to WAL since the look above, SQLite now fails rather than write beside it.
             db.execute("PRAGMA locking_mode = EXCLUSIVE")
             table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()

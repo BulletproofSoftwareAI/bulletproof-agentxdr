@@ -54,7 +54,7 @@ import sys
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
@@ -68,7 +68,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger, verify_rows
+from ._core.ledger import Ledger, verify_row, verify_rows
 from .alerts import Alerter
 from .siem import SiemExporter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
@@ -282,12 +282,13 @@ class Plane:
             self.ledger = Ledger(ledger_path, self.key)
             self.ledger.check_writable()
             self.ledger.begin(LEDGER_OWNER, {"tenant": tenant})
-        except sqlite3.Error as err:
+        except (sqlite3.Error, OverflowError) as err:
             raise ValueError(f"{ledger_path} does not take a write: {err} (see \"A ledger or folder the node "
                              f"refuses\" in docs/OPERATIONS.md)") from None
         self._owner_records = len(self.ledger.find(LEDGER_OWNER))  # in the ledger, but nothing that happened: not counted
         if node_links:
-            check_ledger_owner(self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert"), tenant, ledger_path)
+            check_ledger_owner([r for r in self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert")
+                                if verify_row(r, self.key.public_hex())], tenant, ledger_path)
         else:
             self.check_chain_and_owner()
         try:
@@ -323,28 +324,20 @@ class Plane:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
                                         self.engine.counters, memory=memory)
-        # Responses and the memory rollback's write-ahead retire intents, in ledger order.
-        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger
-                               if r["kind"] in ("response", MEMORY_INTENT))
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
         # C2.5: verdicts already recorded, by the broker record they came from,
         # so a page re-read after a crash never records one twice.
-        self._verdicts_seen = {json.loads(r["body"])["payload"]["broker_record_id"]
-                               for r in self.ledger.find("verdict")}
+        self._verdicts_seen: set[str] = set()
         # Latest triage per alert id, rebuilt from the signed ``triage`` records.
         self._triage_lock = threading.Lock()
         self._triage: dict[str, dict[str, Any]] = {}
-        for r in self.ledger.find("triage"):
-            self._triage[json.loads(r["body"])["payload"]["alert_id"]] = {
-                **json.loads(r["body"])["payload"], "record_id": r["record_id"], "ts": r["ts"]}
         # Cases (C2.6), rebuilt from the signed ``case`` records.
         self._case_lock = threading.Lock()
         self._cases: dict[str, dict[str, Any]] = {}
-        for r in self.ledger.find(CASE_KIND):
-            apply_case_record(self._cases, r["record_id"], r["ts"], json.loads(r["body"])["payload"])
+        self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
                                 verdict=self.record_verdict)
@@ -353,6 +346,22 @@ class Plane:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if node_links and config.router_url:
             self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token)
+
+    def _read_back(self) -> None:
+        """Rebuild the state above from the ledger, in its order. A damaged record is left out if it cannot be
+        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it)."""
+        for r in self.ledger:
+            with suppress(Exception):
+                kind = r["kind"]
+                payload = json.loads(r["body"])["payload"] if kind in ("response", MEMORY_INTENT, "verdict", "triage", CASE_KIND) else None
+                if kind in ("response", MEMORY_INTENT):  # and the memory rollback's write-ahead retire intents
+                    self.responses.restore([payload])
+                elif kind == "verdict":
+                    self._verdicts_seen.add(payload["broker_record_id"])
+                elif kind == "triage":
+                    self._triage[payload["alert_id"]] = {**payload, "record_id": r["record_id"], "ts": r["ts"]}
+                elif kind == CASE_KIND:
+                    apply_case_record(self._cases, r["record_id"], r["ts"], payload)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:

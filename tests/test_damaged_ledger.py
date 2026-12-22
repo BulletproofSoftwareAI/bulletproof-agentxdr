@@ -1,0 +1,172 @@
+"""Any damage to a stored record, at the start of a node: every column of every kind of record in
+turn, with every kind of wrong value. A node without business units starts and shows the break; one
+with business units refuses in one line, unless only the signature of an earlier record is damaged,
+which the records after it make up for. Neither ends in a traceback."""
+
+import dataclasses
+import os
+import shutil
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agentxdr import cli
+from agentxdr._core import crypto
+from agentxdr._core.crypto import SigningKey
+from agentxdr._core.ledger import Ledger
+from agentxdr.auth import add_token
+from agentxdr.config import Config
+from agentxdr.server import build_app
+
+#: The kinds a start reads back, the two of the owner check, and one of the rest.
+PAYLOADS = {
+    "ledger_owner": {"tenant": "default"},
+    "agent_event": {"trace_id": "trc_1", "span_id": "spn_1"},
+    "check": {"span_id": "spn_1"},
+    "hold": {"record_id": "rec_1"},
+    "detections": {"record_id": "rec_1"},
+    "alert": {"alert_id": "alr_1", "trace_id": "trc_1", "severity": "high"},
+    "response": {"playbook": "p", "steps": [{"action": "contain", "target": {"agent_class": "a"}, "outcome": "contained"}]},
+    "memory_intent": {"state": "intended", "request_id": "req_1"},
+    "verdict": {"broker_record_id": "b_1", "decision_id": "d_1"},
+    "triage": {"alert_id": "alr_1", "state": "ack"},
+    "case": {"event": "open", "title": "t", "alert_ids": ["alr_1"]},
+}
+COLUMNS = ("seq", "record_id", "ts", "kind", "body", "prev_hash", "hash", "signature")
+WRONG = {
+    "empty": "''", "a number": "7", "bytes": "x'fffe00'", "invalid UTF-8": "CAST(x'22fffe22' AS TEXT)",
+    "not JSON": "'{\"payload\": '", "a list": "'[1]'", "null": "'null'", "no payload": "'{\"x\": 1}'",
+    "payload not an object": "'{\"payload\": [1]}'", "empty payload": "'{\"payload\": {}}'",
+    "wrong types": "'{\"payload\": {\"event\": \"open\", \"alert_ids\": 5, \"alert_id\": [], \"steps\": 5, \"broker_record_id\": {}, \"tenant\": 5}}'",
+    "another tenant": "json_set(body, '$.payload.tenant', 'acme')",
+    "deep": "'" + "[" * 5000 + "'",
+}
+
+
+def _kinds() -> list[str]:
+    from agentxdr.respond.playbooks import MEMORY_INTENT
+    return [MEMORY_INTENT if k == "memory_intent" else k for k in PAYLOADS]
+
+
+def _node(folder, units: bool):
+    """A node whose default ledger holds one record of each kind, and one more at the end."""
+    cfg = Config(data_dir=folder, mode="shadow", broker_url=None, broker_token=None)
+    folder.mkdir(parents=True)
+    token = add_token(cfg.tokens_path, "all", ["auditor", "ingest"])
+    if units:
+        add_token(cfg.tokens_path, "acme", ["auditor"], tenant="acme")
+    ledger = Ledger(cfg.ledger_path, SigningKey.load_or_create(cfg.key_path))
+    for kind, payload in zip(_kinds(), PAYLOADS.values()):
+        ledger.append(kind, payload)
+    ledger._db.close()
+    return cfg, token
+
+
+def _damage(path, seq: int, column: str, value: str) -> None:
+    db = sqlite3.connect(path)
+    # As by an editor of the file: no trigger, no index (the start makes them again).
+    for kind, name in db.execute("SELECT type, name FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('index', 'trigger')").fetchall():
+        db.execute(f"DROP {kind} {name}")
+    db.execute(f"UPDATE records SET {column} = {value} WHERE seq = {seq}")
+    db.commit()
+    db.close()
+
+
+def _serve(cfg, monkeypatch, capsys):
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    capsys.readouterr()
+    return cli._serve(cfg, "127.0.0.1", 0), capsys.readouterr().err
+
+
+def _cases():
+    for column in COLUMNS:
+        for name, value in ({"gap": "seq + 1000", "zero": "0", "negative": "-5"} if column == "seq" else WRONG).items():
+            yield pytest.param(column, value, id=f"{column}-{name}")
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["single tenant", "business units"])
+def ready(request, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("ready") / "node"
+    return folder, *_node(folder, request.param), request.param
+
+
+@pytest.mark.parametrize("column,value", _cases())
+def test_a_damaged_record_of_any_kind(ready, tmp_path, monkeypatch, capsys, column, value):
+    folder, cfg, token, units = ready
+    wrong = []
+    for seq, kind in enumerate(PAYLOADS, 1):
+        shutil.copytree(folder, tmp_path / f"n{seq}")
+        cfg = dataclasses.replace(cfg, data_dir=tmp_path / f"n{seq}")
+        _damage(cfg.ledger_path, seq, column, value)
+        try:
+            if units:
+                code, err = _serve(cfg, monkeypatch, capsys)
+                if column == "signature" and value != WRONG["bytes"] and seq < len(PAYLOADS):
+                    # Its content is proven all the same: the next record holds its hash, and the last signature
+                    # covers that. So the node starts, and only the full check names the record.
+                    if (code, err, cli._verify_ledger(cfg)) != (0, "", 1):
+                        wrong.append((kind, code, err[:200]))
+                    continue
+                if code != 2 or err.count("\n") != 1 or not err.startswith(f"error: {cfg.ledger_path}: the chain is broken"):
+                    wrong.append((kind, code, err[:200]))
+                continue
+            client, auth = TestClient(build_app(cfg)), {"Authorization": f"Bearer {token}"}
+            shown = client.get("/v1/ledger/verify", headers=auth).json()["intact"]
+            sent = client.post("/v1/ingest/otel", headers=auth, json={
+                "context": {"trace_id": "trc_2", "span_id": "spn_2"}, "start_time": "2026-12-20T00:00:00Z",
+                "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "search", "gen_ai.agent.id": "a"}}).status_code
+            checked = cli._verify_ledger(cfg)
+            if shown is not False or sent != 200 or checked != 1:
+                wrong.append((kind, shown, sent, checked))
+        except Exception as exc:  # noqa: BLE001 - every kind is reported, not only the first
+            wrong.append((kind, type(exc).__name__, str(exc)[:120]))
+    assert wrong == []
+
+
+def test_control_the_same_nodes_undamaged(tmp_path, monkeypatch, capsys):
+    for units in (False, True):
+        cfg, _ = _node(tmp_path / f"n{units}", units)
+        _damage(cfg.ledger_path, 1, "ts", "ts")  # the indexes and triggers gone, nothing changed
+        assert _serve(cfg, monkeypatch, capsys) == (0, "")
+        assert cli._verify_ledger(cfg) == 0
+
+
+def test_the_records_beside_a_damaged_one_are_still_read_back(tmp_path):
+    cfg, _ = _node(tmp_path / "n", False)
+    ledger = Ledger(cfg.ledger_path, SigningKey.load(cfg.key_path))
+    ledger.append("triage", {"alert_id": "alr_2", "state": "ack"})
+    ledger._db.close()
+    _damage(cfg.ledger_path, 10, "body", WRONG["not JSON"])
+    plane = build_app(cfg).state.plane
+    assert list(plane._triage) == ["alr_2"]
+    assert len(plane._cases) == 1 and plane._verdicts_seen == {"b_1"} and plane.responses.link.contained == {"a"}
+
+
+@pytest.mark.parametrize("which", ["node.key", "privacy.key", "ledger.db"])
+def test_init_node_with_a_file_it_cannot_use_is_one_line(tmp_path, monkeypatch, capsys, which):
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path))
+    (tmp_path / which).write_text("junk " * 400)
+    assert cli.main(["init", "node"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and err.startswith("error: ") and which in err and str(tmp_path) in err, err
+
+
+def test_a_key_file_is_there_whole_or_not_at_all(tmp_path, monkeypatch):
+    """The write fails part-way, as on a full disk: no key file, and an earlier one is as it was."""
+    real = os.fsync
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(crypto.os, "fsync", full)
+    with pytest.raises(ValueError, match="No space left"):
+        SigningKey.load_or_create(tmp_path / "node.key")
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(crypto.os, "fsync", real)
+    crypto.write_private(tmp_path / "k", b"before")
+    monkeypatch.setattr(crypto.os, "fsync", full)
+    with pytest.raises(OSError):
+        crypto.write_private(tmp_path / "k", b"after")
+    assert (tmp_path / "k").read_bytes() == b"before" and [p.name for p in tmp_path.iterdir()] == ["k"]

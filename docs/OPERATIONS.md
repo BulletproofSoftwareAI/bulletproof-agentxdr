@@ -21,7 +21,7 @@ tokens writes no file. Any other argument is refused.
 
 | Check | Required | Status |
 | --- | --- | --- |
-| `ledger` | yes | `ok` with the record count; `down` if it cannot be read |
+| `ledger` | yes | `ok` with the record count; `down` if it cannot be read, and after a failed write until one succeeds |
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
@@ -406,9 +406,12 @@ and the node's stderr names the file.
   another ledger, so its owner record does not speak for all of them. Only a node with business
   units refuses it, for the default tenant's ledger too; at each start such a node checks every
   record's hash and the last signature, which covers them all (measured: 0.8 seconds for 100,000
-  records on an idle laptop, several times that on a busy one). Keep the
+  records on an idle laptop, several times that on a busy one). If only the signature of an
+  earlier record is damaged, its content is still proven that way: the node starts, and
+  `verify-ledger`, which checks every signature, names the record. Keep the
   file, and put back a backup that `verify-ledger` calls intact. A node without business units
-  starts, and `verify-ledger` and the console show the break.
+  starts and goes on recording, and `verify-ledger` and the console show the break. A record it
+  cannot read back is left out of its triage, case, verdict and response state.
 - A folder or file of another account: do not repair the files in place, copy them. A copy is a
   new file with no other name, so nothing outside changes owner.
   1. Stop the node.

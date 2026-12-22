@@ -92,6 +92,9 @@ class AgentEvent(BaseModel):
         default=None, description="Ids of the memories a memory step wrote or read (bulletproof.memory_ids); ids only")
     attrs: dict[str, Any] = Field(default_factory=dict, description="Raw gen_ai.* attributes")
     emitter: str = Field(description="Who produced this record (never the agent itself)")
+    # In memory only, for the hold rule and the node's own report.
+    unsaid_tool_call: bool = Field(default=False, exclude=True, description="Names a tool; its kind is missing or unknown")
+    unread: list[str] = Field(default_factory=list, exclude=True, description="Fields whose value is none of ours")
 
     def to_canonical(self) -> dict[str, Any]:
         """A plain dict safe for the canonical encoder (no floats, enums as str)."""

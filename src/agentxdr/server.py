@@ -326,6 +326,8 @@ class Plane:
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
+        # Steps with a value that is none of ours, since the last alert about them (under the lock).
+        self._clock, self._unread, self._unread_sent = time.time, [0, set()], 0.0
         # C2.5: verdicts already recorded, by the broker record they came from,
         # so a page re-read after a crash never records one twice.
         self._verdicts_seen: set[str] = set()
@@ -438,8 +440,38 @@ class Plane:
                 # and the broker's own pre-decision check (POST /v1/check) is
                 # where its hold is recorded: count it, write no second hold.
                 self.engine.counters["feed_would_hold"] += 1
+        if raw.unread:
+            self.ledger.append("unread_field", {"record_id": record["record_id"], "fields": raw.unread})
+            self._report_unread(record["record_id"], raw)
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
+
+    def _report_unread(self, record_id: str, raw) -> None:
+        """Count a step with a value that is none of ours, and alert at most once an hour. An unknown kind
+        on a step that names no tool is ordinary: it is recorded and counted only."""
+        self.engine.counters["unread_field"] += 1
+        if not raw.unsaid_tool_call and set(raw.unread) <= {"kind", "gen_ai.operation.name"}:
+            return
+        self._unread[0] += 1
+        self._unread[1].update(raw.unread)
+        now = self._clock()
+        if 0 <= now - self._unread_sent < 3600:
+            return
+        n, fields = self._unread
+        self._alert_notice(record_id, "node:fields", "unknown_field_value", "medium", "detection coverage",
+                           f"{n} step{'s' * (n > 1)} with a value that is none of ours in: {', '.join(sorted(fields))}")
+        self._unread, self._unread_sent = [0, set()], now
+
+    def _alert_notice(self, record_id: str, trace: str, signal: str, severity: str, maps_to: str, note: str) -> None:
+        """An alert about the node's own sight, whatever the alert threshold."""
+        alert = self.alerter.build(
+            record_id=record_id, trace_id=trace, agent_id="unknown", mode=self.engine.mode(),
+            detections=[{"signal": signal, "severity": severity, "maps_to": maps_to, "note": note, "tier": 1,
+                         "catalog_version": self.engine.catalog.version, "tiers": [1]}],
+            tenant=None if self.tenant == DEFAULT_TENANT else self.tenant)
+        alert_record = self.ledger.append("alert", alert)
+        self.alerter.emit(alert, notice=True)
+        self.siem.emit(alert, alert_record, notice=True)
 
     def record_unreadable_rows(self, feed: str, rows: dict[str, Any], severity: str) -> None:
         """Sign that feed rows were skipped, and alert, whatever the alert threshold: somebody may send
@@ -450,14 +482,7 @@ class Plane:
                 f"{', '.join(map(str, rows['first']))}; the last: {rows['last']}")
         with self._ingest_lock:
             record = self.ledger.append("feed_skip", {"feed": feed, **rows})
-            alert = self.alerter.build(
-                record_id=record["record_id"], trace_id=f"feed:{feed}", agent_id="unknown", mode=self.engine.mode(),
-                detections=[{"signal": "unreadable_feed_row", "severity": severity, "maps_to": "feed integrity",
-                             "note": note, "tier": 1,
-                             "catalog_version": self.engine.catalog.version, "tiers": [1]}])
-            alert_record = self.ledger.append("alert", alert)
-            self.alerter.emit(alert, notice=True)
-            self.siem.emit(alert, alert_record, notice=True)
+            self._alert_notice(record["record_id"], f"feed:{feed}", "unreadable_feed_row", severity, "feed integrity", note)
 
     def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
         """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
@@ -516,11 +541,14 @@ class Plane:
                 "sink_trust": raw.sink_trust.value if raw.sink_trust else None,
                 "data_sensitivity": raw.data_sensitivity.value if raw.data_sensitivity else None,
                 "catalog_version": self.engine.catalog.version,
-                "detections": detections, "disposition": disposition.to_dict()})
+                "detections": detections, "disposition": disposition.to_dict(),
+                **({"unread_fields": raw.unread} if raw.unread else {})})
             if disposition.would_hold:
                 self.engine.counters["held" if disposition.held else "would_hold"] += 1
                 self.ledger.append("hold", {"record_id": record["record_id"], "trace_id": raw.trace_id,
                                             "agent_id": raw.identity.agent_id, **disposition.to_dict()})
+            if raw.unread:
+                self._report_unread(record["record_id"], raw)
             return {"record_id": record["record_id"], "seq": record["seq"],
                     "detections": detections, "disposition": disposition.to_dict()}
 
@@ -1086,6 +1114,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     @app.post("/v1/ingest/otel")
     def ingest_otel(body: dict, s: Scope = ingester) -> dict[str, Any]:
         plane = s.plane
+        if (body.keys() & {"resourceSpans", "resource_spans", "scopeSpans", "scope_spans", "spans"}
+                or (body.get("attributes") and isinstance(body["attributes"], list))):
+            raise HTTPException(422, "this route takes one span per request, not an OTLP export: send each span with "
+                                     'its name, its context and its attributes as an object, {"name": value}')
         return plane.ingest(normalized(lambda: from_otel_span(body)))
 
     @app.get("/v1/records/{record_id}")

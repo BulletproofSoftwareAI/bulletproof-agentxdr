@@ -45,14 +45,6 @@ package both components depend on.
 
 AgentXDR installs and runs on its own; it needs only Docker with the compose plugin.
 
-> 0.5.0 is being prepared; the current release is 0.4.9. Until 0.5.0 is out, install the current release with
-> these two lines, and put 0.4.9 in place of 0.5.0 in the commands below.
->
-> ```bash
-> curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/latest/download/install.sh
-> sh install.sh
-> ```
-
 ```bash
 curl -fsSLO https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/releases/download/v0.5.0/install.sh
 sh install.sh
@@ -133,7 +125,7 @@ and the design, [docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md](docs/specs
 | 2 | Response via broker freeze/escalations; memory rollback is not available yet | `respond/` |
 | 3 | **Done:** A2A/delegation detections (six catalog rows), SIEM federation (OTLP and syslog alert export), forensic replay (`agentxdr replay`), multi-tenant business units (per-tenant ledgers and planes), and the `zero-siblings` CI job | `detect/`, `siem.py`, `replay.py`, `tenancy.py`, `tests/conftest.py` |
 
-Released: **0.5.0** (being prepared; the current release is 0.4.9) (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume; 0.4.9: `install.sh --tokens-out FILE` writes new tokens to a 0600 file instead of printing them, and the installer and the node check the data volume more strictly; 0.5.0: business units, delegation detections, alert export to OTLP and syslog, forensic replay, the `analyst` role, alert triage and cases, step-up on `POST /v1/release`, and one rule for the mode; read "Before you upgrade" first) — see [CHANGELOG.md](CHANGELOG.md).
+Released: **0.5.0** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2 so far: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume; 0.4.9: `install.sh --tokens-out FILE` writes new tokens to a 0600 file instead of printing them, and the installer and the node check the data volume more strictly; 0.5.0: business units, delegation detections, alert export to OTLP and syslog, forensic replay, the `analyst` role, alert triage and cases, step-up on `POST /v1/release`, and one rule for the mode; read "Before you upgrade" first) — see [CHANGELOG.md](CHANGELOG.md).
 
 Design rationale and the full PRD: the AgentXDR PRD doc (see `docs/PRD.md`).
 

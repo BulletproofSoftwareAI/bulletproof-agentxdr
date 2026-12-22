@@ -56,15 +56,17 @@ class Disposition:
         return asdict(self)
 
 
-def hold_reasons(event: AgentEvent, signals: Iterable[str]) -> list[str]:
+def hold_reasons(event: AgentEvent, signals: Iterable[str], inline: bool = True) -> list[str]:
     """Every reason this step must wait for a verdict; empty when it may proceed.
 
     ``signals`` are the catalog ids the detection engine raised on this step.
     Any ``exfiltration`` signal holds, whichever tier raised it (the tier-1
-    sensitive-data-to-untrusted-sink rule or the tier-3 judge).
+    sensitive-data-to-untrusted-sink rule or the tier-3 judge). While the caller
+    waits (``inline``), a step that names a tool and has no known kind counts as
+    a tool call.
     """
     reasons: set[str] = set()
-    if event.kind == SpanKind.tool_call and event.consequence is None:
+    if event.consequence is None and (event.kind == SpanKind.tool_call or (inline and event.unsaid_tool_call)):
         reasons.add(UNLABELED_TOOL_CALL)
     if event.consequence in _HELD_CLASSES:
         reasons.add(_HELD_CLASSES[event.consequence])
@@ -75,7 +77,7 @@ def hold_reasons(event: AgentEvent, signals: Iterable[str]) -> list[str]:
 
 def decide(event: AgentEvent, signals: Iterable[str], *, enforce: bool, inline: bool = True) -> Disposition:
     """The disposition of one step. Only an inline step in enforce mode is ever ``hold``."""
-    reasons = hold_reasons(event, signals)
+    reasons = hold_reasons(event, signals, inline)
     would_hold = bool(reasons)
     return Disposition(action="hold" if (enforce and inline and would_hold) else "allow",
                        mode="enforce" if enforce else "shadow", inline=inline,

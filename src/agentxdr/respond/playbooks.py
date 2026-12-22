@@ -521,9 +521,9 @@ class PlaybookRunner:
         """One bridge retire, under the memory lock. Never raises: a failure is recorded, and owed
         (retried later with the same request_id) unless the bridge refused it for good.
 
-        ``probe``: ``order`` is a SENT retire, sent again under its own request_id with only the ids
-        not restored; a RequestConflict naming a rollback says the bridge had bound that request_id
-        to a wider id set (see :meth:`_retry_rollbacks`)."""
+        ``probe``: ``order`` is a SENT retire narrowed to the ids not restored, by this retry or an
+        earlier one, sent under its own request_id to learn whether the bridge bound that request_id
+        to the wider set before (see :meth:`_retry_rollbacks`)."""
         out: dict[str, Any] = {"request_id": req_id}
         m = self.memory
         state = order.get("state") or INTENDED
@@ -725,22 +725,22 @@ class PlaybookRunner:
                     self._counters["rollback_skipped"] += 1
                     outcome = {"request_id": req_id, "outcome": "skipped", "why": ["restored_by_operator"],
                                "pending": False}
-                elif (order.get("state") or SENT) == SENT:
+                elif (extra or order.get("narrowed")) and (order.get("state") or SENT) == SENT:
                     # Sent with no answer: the bridge may have bound req_id and retired some ids
                     # under a rollback this node does not know. It is never replaced before that
                     # is learned: the same request_id goes again with only the ids not restored
                     # (a restored id was held elsewhere when it was sent, so the bridge cannot
                     # hold it for req_id). A bound request_id answers RequestConflict naming its
                     # rollback, held from then on, and retires nothing; an unbound one is this retire.
-                    # Every resend of a SENT retire is such a probe, narrowed now or not: one whose
-                    # own answer was lost is owed with the narrowed ids, and the bridge may still
-                    # hold the wider set (issue #19, item 2).
-                    outcome = self._retire(req_id, {**order, "ids": kept}, retry=True, probe=True)
+                    # A probe whose own answer was lost is owed `narrowed`, and is sent again as a
+                    # probe: the bridge may still hold the wider set (issue #19, item 2). A retire
+                    # never narrowed is not one: a conflict on it names a rollback that is not ours.
+                    outcome = self._retire(req_id, {**order, "ids": kept, "narrowed": True}, retry=True, probe=True)
                     if outcome["outcome"] == "reconciled":
                         # Known now: what is left goes under a request_id of its own, as below.
                         steps.append({"action": "rollback", "target": {"ids": kept}, **extra, **outcome})
                         extra = {**extra, "replaces": req_id}
-                        order = {**order, "ids": kept, "rollback_id": None, "state": INTENDED}
+                        order = {**order, "ids": kept, "rollback_id": None, "state": INTENDED, "narrowed": False}
                         outcome = self._retire(reissued_request_id(req_id, kept), order, retry=True)
                 elif extra:
                     del self.memory.pending[req_id]
@@ -804,9 +804,13 @@ class PlaybookRunner:
         ids = (step.get("target") or {}).get("ids")
         if step.get("pending") and playbook in self._rolling and isinstance(ids, list) and ids:
             # A failed retry's record may not name the rollback id an earlier record did.
-            known = rid or (m.pending.get(req_id) or {}).get("rollback_id")
+            prior = m.pending.get(req_id) or {}
+            known = rid or prior.get("rollback_id")
+            # Fewer ids than this request_id was owed with before: a probe, and it stays one.
+            fewer = {canonical_id(i) for i in ids} < {canonical_id(i) for i in prior.get("ids") or ()}
             self._owe_rollback(req_id, {"playbook": playbook, "ids": ids, "record_id": record_id,
-                                        "rollback_id": known, "state": step.get("state") or SENT})
+                                        "rollback_id": known, "state": step.get("state") or SENT,
+                                        **({"narrowed": True} if fewer or prior.get("narrowed") else {})})
         else:
             m.pending.pop(req_id, None)
 

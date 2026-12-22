@@ -261,6 +261,12 @@ def _query_params(app, method: str, path: str) -> set[str]:
 RAW_REQUEST = "raw request"
 
 
+def _renamed(param) -> bool:
+    """True when FastAPI reads the parameter under a validation alias other than the name the
+    sweep knows it by."""
+    return getattr(param.field_info, "validation_alias", None) not in (None, param.alias or param.name)
+
+
 def _is_model(param) -> bool:
     """True for a query, header or cookie parameter that is a pydantic model: FastAPI reads the
     model's fields, not the parameter's name, so a probe cannot be matched to it by name."""
@@ -289,6 +295,8 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
                 names |= {f"cookie {p.alias or p.name}" for p in d.cookie_params}
                 names |= {f"model {p.name}" for p in (*d.query_params, *d.header_params, *d.cookie_params)
                           if _is_model(p)}
+                names |= {f"validation alias of {p.name}" for p in
+                          (*d.query_params, *d.header_params, *d.cookie_params, *d.body_params) if _renamed(p)}
                 if ((d.request_param_name or d.http_connection_param_name)
                         and not (getattr(d.call, "__module__", "") == server_mod.__name__
                                  and d.call.__qualname__.startswith(("scoped.<locals>.", "role.<locals>.")))):
@@ -297,10 +305,28 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
     return names
 
 
-def _sent_inputs(probe: Probe) -> set[str]:
-    """The header and cookie inputs ``probe`` sends, named as :func:`_other_inputs` names them
-    (header names in lower case: they match in any case)."""
-    return {f"header {h.lower()}" for h in probe.headers} | {f"cookie {c}" for c in probe.cookies}
+def _keyed_body(app, method: str, path: str) -> bool:
+    """True when the route's JSON body is an object keyed by parameter name: it has more than
+    one body parameter (its dependencies' included), or one declared with ``embed``."""
+    params = {}
+    for r in app.routes:
+        if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            stack = [r.dependant] if getattr(r, "dependant", None) else []
+            while stack:
+                d = stack.pop()
+                params.update({p.name: p for p in d.body_params})
+                stack.extend(d.dependencies)
+    return len(params) > 1 or any(getattr(p.field_info, "embed", None) for p in params.values())
+
+
+def _sent_inputs(probe: Probe, keyed_body: bool) -> set[str]:
+    """The header, cookie and body inputs ``probe`` sends, named as :func:`_other_inputs` names
+    them (header names in lower case: they match in any case). A body that is one parameter's
+    value counts as ``body *``; what a probe puts in it is its author's to choose."""
+    body = set()
+    if probe.body is not None:
+        body = {f"body {k}" for k in probe.body} if keyed_body and isinstance(probe.body, dict) else {"body *"}
+    return {f"header {h.lower()}" for h in probe.headers} | {f"cookie {c}" for c in probe.cookies} | body
 
 
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
@@ -471,14 +497,17 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                 covered = {kv.split("=", 1)[0] for pr in probes for kv in pr.query.split("&") if kv}
                 for q in sorted(extra - covered):
                     failures.append(f"the probes for {method} {path} never send its query parameter {q!r}")
-                sent_inputs = {name for pr in probes for name in _sent_inputs(pr)}
+                keyed = _keyed_body(app, method, path)
+                sent_inputs = {name for pr in probes for name in _sent_inputs(pr, keyed)}
                 for name in sorted(_other_inputs(app, method, path)):
                     if name == RAW_REQUEST:
                         failures.append(f"{method} {path} reads the raw request: declare its inputs as parameters")
                     elif name.startswith("model "):
                         failures.append(f"{method} {path} reads its inputs through the {name}: declare each one as a "
                                         "parameter of its own")
-                    elif name.startswith("body ") and all(pr.body is None for pr in probes):
+                    elif name.startswith("validation alias "):
+                        failures.append(f"{method} {path} reads an input under the {name}: use alias")
+                    elif name.startswith("body ") and (name if keyed else "body *") not in sent_inputs:
                         failures.append(f"the probes for {method} {path} never send its {name} input")
                     elif name.startswith("header ") and name.lower() not in sent_inputs or (
                             name.startswith("cookie ") and name not in sent_inputs):
@@ -1693,22 +1722,86 @@ def test_negative_control_a_probed_route_whose_body_is_never_sent_fails(tmp_path
         del PROBES[("POST", "/v1/optional")]
 
 
+@pytest.mark.parametrize("kind", ["query", "header", "cookie"])
+def test_negative_control_an_input_read_under_a_validation_alias_fails_the_sweep(tmp_path, kind):
+    from fastapi import Cookie, Depends, Header, Query
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = {"query": Query, "header": Header, "cookie": Cookie}[kind]
+    renamed = source(default=None, validation_alias="x-selection")
+
+    @app.get("/v1/renamed")
+    def route(s=reader, pick: str | None = renamed):
+        return {"picked": pick}
+
+    PROBES[("GET", "/v1/renamed")] = lambda me, o: [
+        Probe(query="pick=x", headers={"pick": "x"}, cookies={"pick": "x"})]
+    try:
+        assert "GET /v1/renamed reads an input under the validation alias of pick: use alias" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/renamed")]
+
+
+@pytest.mark.parametrize("shape", ["two", "embedded"])
+def test_negative_control_each_parameter_of_a_keyed_body_must_be_sent(tmp_path, shape):
+    from fastapi import Body, Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+    if shape == "two":
+        @app.post("/v1/keyed")
+        def keyed(s=operator, note: str | None = Body(default=None), record_id: str | None = Body(default=None)):
+            return {"picked": record_id}
+    else:
+        @app.post("/v1/keyed")
+        def keyed(s=operator, record_id: str | None = Body(default=None, embed=True)):
+            return {"picked": record_id}
+
+    missing = "the probes for POST /v1/keyed never send its body record_id input"
+    seeds = seed_all(client, tokens)
+    try:
+        PROBES[("POST", "/v1/keyed")] = lambda me, o: [Probe(body={"note": "reviewed"})]
+        assert missing in sweep(client, seeds, app)
+        PROBES[("POST", "/v1/keyed")] = lambda me, o: [Probe(body={"note": "reviewed", "record_id": "x"})]
+        assert sweep(client, seeds, app) == []  # positive control: both sent, nothing leaked
+    finally:
+        del PROBES[("POST", "/v1/keyed")]
+
+
+def test_a_plane_built_on_its_own_does_not_follow_a_swapped_tenant_folder(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    key = build_app(cfg).state.tenants.default.key
+    victim, acme = tmp_path / "victim", cfg.data_dir / "tenants" / "acme"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    os.rename(acme, tmp_path / "moved")
+    os.symlink(victim, acme)
+    with pytest.raises(ValueError, match="cannot be opened as a folder"):
+        server_mod.Plane(cfg, tenant="acme", key=key)
+    assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []
+
+
 def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
     cfg = _cfg(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    os.chmod(cfg.data_dir, 0o750)
+    os.chmod(cfg.data_dir, 0o500)
     cfg.secure_tenant_dir(DEFAULT_TENANT)
-    assert list(cfg.data_dir.iterdir()) == [] and cfg.data_dir.stat().st_mode & 0o777 == 0o750
+    assert list(cfg.data_dir.iterdir()) == [] and cfg.data_dir.stat().st_mode & 0o777 == 0o500
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
-def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path):
+@pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
+def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path, which):
     cfg = _two_tenants(tmp_path)
-    acme = cfg.data_dir / "tenants" / "acme"
-    os.chmod(acme, 0o300)
+    folder = cfg.data_dir / which
+    os.chmod(folder, 0o300)
     with pytest.raises(ValueError, match="node's account can read; mode 0700"):
         build_app(cfg)
-    os.chmod(acme, 0o700)
+    os.chmod(folder, 0o700)
     TestClient(build_app(cfg))
 
 

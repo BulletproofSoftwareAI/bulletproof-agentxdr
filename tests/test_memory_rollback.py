@@ -1457,6 +1457,28 @@ def test_an_uncertain_retire_is_reconciled_under_its_own_request_id_before_any_n
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])
+def test_a_conflict_on_a_retire_never_narrowed_is_final_even_after_a_lost_answer(restart):
+    # Same ids, same request_id, yet a conflict: that request_id belongs to someone else's
+    # predicate. Losing the first answer does not make the rollback it names this node's.
+    fake = FakeBridge()
+    clock = Clock()
+    other = str(uuid.uuid4())
+    fake.request_ids["agentxdr:rec_step"] = ("another predicate", other)
+    fake.rollbacks[other] = {"undone": False, "seq": 0}
+    r, records, _ = mrunner(fake, clock)
+    fake.lose_answer = {"retire"}
+    assert rb(poison(r))["state"] == "sent"
+    if restart:
+        r, _, _ = mrunner(fake, clock)
+        r.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert r.memory.rolled_back == {} and r.memory.pending == {} and len(fake.retires()) == 2
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])
 def test_a_reconciling_probe_that_times_out_is_sent_again_as_a_probe(restart):
     # Issue #19, item 2: as above, but the probe's own answer is lost too. The owed retire now
     # names only [Y], so the next retry narrows nothing. It must still learn the rollback holding

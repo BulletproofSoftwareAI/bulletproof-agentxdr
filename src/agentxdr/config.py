@@ -328,10 +328,10 @@ class Config:
         try:
             for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
                 try:
-                    os.mkdir(name, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
-                try:
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
                     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
                 except OSError as err:
                     raise ValueError(f"{d} cannot be opened as a folder of this node's own: {err.strerror} "
@@ -367,7 +367,12 @@ class Config:
         if tenant != DEFAULT_TENANT:
             dirs.append((DEFAULT_TENANT, self.data_dir))
         if self.tenants_dir.is_dir():
-            dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
+            try:
+                entries = sorted(self.tenants_dir.iterdir())
+            except OSError as err:  # unreadable: cannot show nothing in it is shared
+                raise ValueError(f"{self.tenants_dir} cannot be read: {err.strerror} (it must be a real folder "
+                                 f"the node's account can read; mode 0700)") from None
+            dirs += [(d.name, d) for d in entries
                      if d.name != tenant and d.is_dir() and not d.is_symlink()]
         files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
         files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]

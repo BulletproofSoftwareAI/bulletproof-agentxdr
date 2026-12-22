@@ -25,7 +25,9 @@ required, and the top-level `reason` moves to `step_up.reason`:
 - **No body works on both versions.** Prepare the callers beforehand, upgrade the node,
   then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
   nothing, and repeats the rejected input, the token included, in that answer. A caller
-  that must work across the upgrade can read `version` from `GET /health` and pick the body.
+  that must work across the upgrade can read `version` from `GET /health`: 0.4.9 or lower
+  takes the old body, the release that carries this note and later ones the new. (A build
+  from main before that release also says 0.4.9 and takes the new body.)
 - After the upgrade an old body is refused and nothing is released: 403 `step-up required`
   without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
   new body, or the console, releases it. No setting restores the old body.
@@ -40,8 +42,8 @@ need a contain token with the `responder` role only (see Changed, below).
   retire whose answer was lost, narrowed after an undo, is resent under its own request_id
   to learn what the bridge did. When that probe's answer was lost too, the next retry went
   out as a plain retire: the bridge's `RequestConflict` was taken as final, and the
-  rollback it named was neither held nor undoable here. Every resend of an unanswered
-  retire now reads that answer. Ledgers written before this fix are read the same way.
+  rollback it named was neither held nor undoable here. A narrowed retire now stays a
+  probe until the bridge answers. Ledgers written before this fix are read the same way.
 - **Tenant folders are made 0700 by handle, and only when they are the node's own.**
   `tenants/` and each tenant folder are opened without following a symbolic link, must
   belong to the account the node runs as, and the mode is set on the folder opened. A
@@ -49,9 +51,10 @@ need a contain token with the `responder` role only (see Changed, below).
 - **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
   unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
   `pyproject.toml` cannot shrink the suite the job checks.
-- **The tenant route sweep requires header and cookie inputs to be probed.** A registered
-  probe that never sends a header or cookie its route reads fails the sweep, as does a
-  route that takes the raw request.
+- **The tenant route sweep requires header, cookie and body inputs to be probed.** Probes
+  that never send a header, cookie or body parameter their route reads fail the sweep, as
+  does a route whose inputs cannot be matched by name (the raw request, a model of query,
+  header or cookie parameters, a validation alias).
 
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 

@@ -130,7 +130,7 @@ def judge_returning(reply, calls=None):
     def handler(request):
         if calls is not None:
             calls.append(json.loads(request.content))
-        return httpx.Response(200, json={"message": {"content": reply}})
+        return httpx.Response(200, json={"message": {"content": reply}, "prompt_eval_count": 900})
     return Judge("http://judge.test", "test-model", client=httpx.Client(transport=httpx.MockTransport(handler)))
 
 

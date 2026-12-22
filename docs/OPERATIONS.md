@@ -22,7 +22,7 @@ tokens writes no file. Any other argument is refused.
 | Check | Required | Status |
 | --- | --- | --- |
 | `ledger` | yes | `ok` with the record count; `down` if it cannot be read, and after a failed write until one succeeds |
-| `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
+| `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers); names how many steps were not or only partly judged |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
 | `memory_rollback` | no | always `off`: memory rollback is not available in this version |
@@ -93,7 +93,8 @@ when the node does not answer after a change.
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
 | `AGENTXDR_JUDGE_URL` | — (judge off) | Ollama base URL for the tier-3 judge, e.g. `http://127.0.0.1:11434` |
 | `AGENTXDR_JUDGE_MODEL` | `llama3.2` | model the judge calls |
-| `AGENTXDR_JUDGE_TIMEOUT_S` | `20` | seconds per judge call; on timeout the step is not judged (fail-open, counted) |
+| `AGENTXDR_JUDGE_TIMEOUT_S` | `20` | seconds for all judge calls of one step together; what is not judged by then is recorded and counted (fail-open) |
+| `AGENTXDR_JUDGE_NUM_CTX` | `8192` | context in tokens that the judge asks Ollama for, from 1024 to 1048576; lower it on a small machine: text that does not fit is then not judged, and recorded |
 | `AGENTXDR_MEMGRAPH_URI` | — (in-memory) | Bolt URL of a shared Memgraph; needs `pip install 'bulletproof-agentxdr[memgraph]'` |
 | `AGENTXDR_MEMGRAPH_USER` / `_PASSWORD` | — | Memgraph auth, if enabled |
 | `AGENTXDR_ALERT_THRESHOLD` | `high` | lowest severity that becomes an alert: `low`, `medium`, `high` |
@@ -115,7 +116,8 @@ The catalog (`src/agentxdr/detect/catalog.yaml`) is versioned content: each
 entry's severity, framework mapping, response hint and thresholds live there,
 and every detection record carries the catalog version. `GET /v1/catalog`
 shows the loaded catalog; `GET /v1/stats` shows the graph backend, judge model
-and counters (`judged`, `judge_unavailable`, `judge_unparseable`, `alerts`,
+and counters (`judged`, `judge_partly`, `judge_not_judged`, `judge_cleaned`,
+`judge_contradicted`, `judge_no_text`, `judge_unavailable`, `judge_unparseable`, `alerts`,
 `alerts_delivered`, `alerts_failed`, `alerts_dropped`, and the `siem_*` counters
 when [SIEM export](#siem-export) is on). Watch
 `judge_unavailable`: a down judge never blocks ingest, it only stops tier 3.
@@ -211,6 +213,35 @@ The judge sees plaintext in memory on high-consequence or already-flagged
 steps only. Point it at a local model; a hosted endpoint would send prompt and
 tool content off the host.
 
+- **What the judge is given:** the tool name, the first 1,000 characters of the session's first user text
+  and the step's `gen_ai.*` content, such as `gen_ai.input.messages` or `gen_ai.tool.call.arguments`. Put
+  the text it should see there. A risky step without such content is counted as `judge_no_text` (every
+  decision from the broker's feed is one), without an alert.
+- **Control marks:** a space is put after every `<`, `[` and `]` of what the judge is given, so that the control
+  marks of its model, such as `<|eot_id|>` or `[INST]`, are read as plain text. Use a model whose control marks
+  begin with one of these characters.
+- **Long texts** are judged in up to four overlapping parts of 6,000 characters: the first, the last, then
+  the middle. From 23,101 characters on they cannot cover it with enough overlap, and the step is partly
+  judged (`length`; `unseen_chars` can be 0). A long step takes up to four calls, and an unclear answer is
+  asked once more. All calls of a step share `AGENTXDR_JUDGE_TIMEOUT_S`; when a judge starts to answer and
+  then stalls, a step can take longer.
+- **The context:** every call asks Ollama for `AGENTXDR_JUDGE_NUM_CTX` tokens and not to shorten the prompt.
+  A model with another context is loaded again for it. The node checks the token count in the answer;
+  without one, the text does not count as seen. This needs an Ollama that obeys `truncate: false`; tested
+  with 0.40. Text made mostly of brackets can need more than the default.
+- **A step that was not judged as a whole** gets a signed `judge` record: `state` (`judged`, `partly_judged`
+  or `not_judged`), `why`, `unseen_chars`, and `cleaned` when broken characters were replaced first. A
+  judged step gets one too when characters were replaced, or when the judge called it benign and named one
+  of its four reasons all the same (`contradicted`; small models do that often). `why` is `length`,
+  `context` (not shown to fit the model's context), `time`, `unavailable` or `unclear`.
+- **Alert `judge_incomplete`:** always `medium`: one when it starts, then at most one summary an hour (per
+  business unit), sent with the next step that comes in, and again after a restart. It says how much was
+  judged, not that somebody attacks; agents with very long conversations cause it in ordinary use. Each
+  such step has its own `judge` record; when that cannot be written, the sender gets an error. It does not
+  depend on `AGENTXDR_ALERT_THRESHOLD`.
+- **The judge never decides about holding on its own absence.** In enforce mode a step the judge did not judge
+  is held or let through by the other rules, as on a node without a judge.
+
 ## SIEM export
 
 Alerts can go to any SIEM that reads OpenTelemetry logs or syslog. Both exports are
@@ -299,8 +330,8 @@ not parse or has a value the node refuses, is skipped and logged, and the feed g
 - Rows not yet reported survive a restart (they are in `feeds.json`). The log names every one, and
   `/health` shows how many there were since the start.
 
-Events in event-router's log that the node does not take for agent steps are counted as `foreign` and
-logged. A row without a usable position is only counted as `skipped`.
+Events in event-router's log that the node does not take for agent steps are counted as `foreign`, logged, and
+shown in `/health`. A row without a usable position is only counted as `skipped`.
 
 Only mapping a row and writing its own record can skip it; any later error holds the feed. Some faults
 hold it earlier, for example an answer that does not parse as a whole.
@@ -634,7 +665,7 @@ triage and case controls, an operator also gets Release. Controls a role cannot 
 hidden or disabled; the node checks every request regardless.
 
 - **Status tiles**: alerts by severity, sessions with detections, judge health
-  (judged / unavailable / unparseable, model), webhook delivery, graph backend,
+  (judged / unavailable / unparseable / partly / not judged, model), webhook delivery, graph backend,
   and whether the ledger chain verifies.
 - **Alerts**: each alert's triage status; filter by severity and by triage
   status (on the alerts loaded, the newest 200); select a row to open its session.
@@ -1083,7 +1114,7 @@ and adds one thing:
 | authz-broker | `AGENTXDR_BROKER_URL`, `_TOKEN`, `_CONTAIN_TOKEN` | the decision feed, containment, verdicts (the broker's hold check calls `POST /v1/check` with an ingest token, and needs none of these) |
 | event-router | `AGENTXDR_ROUTER_URL`, `_TOKEN` | the routing-log feed |
 | Memgraph | `AGENTXDR_MEMGRAPH_URI`, `_USER`, `_PASSWORD` (the `memgraph` extra) | a shared correlation graph |
-| Ollama | `AGENTXDR_JUDGE_URL`, `_MODEL`, `_TIMEOUT_S` | the tier-3 judge |
+| Ollama | `AGENTXDR_JUDGE_URL`, `_MODEL`, `_TIMEOUT_S`, `_NUM_CTX` | the tier-3 judge |
 
 The alert webhook (`AGENTXDR_ALERT_WEBHOOK`, `_TOKEN`) and the SIEM export
 (`AGENTXDR_SIEM_*`) are outbound settings of the same kind.

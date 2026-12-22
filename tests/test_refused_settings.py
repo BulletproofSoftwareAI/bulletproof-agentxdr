@@ -14,6 +14,7 @@ BAD = [
     ("AGENTDR_MODE", "on", "shadow or enforce"),  # the old name, which is the one to look for
     ("AGENTXDR_MEMORY_ROLLBACK", "experimental", "set it to off"),
     ("AGENTXDR_JUDGE_TIMEOUT_S", "abc", "a number of seconds"),
+    *(("AGENTXDR_JUDGE_NUM_CTX", v, "a whole number from 1024 to 1048576") for v in ("abc", "8192.5", "1023", "0", "-1", "1048577")),
     ("AGENTXDR_FEED_INTERVAL_S", "5s", "a number of seconds"),
     ("AGENTXDR_CONSOLE_IDLE_MINUTES", "x", "a whole number from 0 to 1440"),
     ("AGENTXDR_CONSOLE_IDLE_MINUTES", "2000", "a whole number from 0 to 1440"),

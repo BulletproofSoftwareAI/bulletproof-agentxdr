@@ -236,7 +236,7 @@ def is_foreign_row(row: dict[str, Any]) -> bool:
         return True
     kinds = {k.value for k in SpanKind}
     return not (any(k.startswith(("bulletproof.", "gen_ai.")) for k in payload)
-                or any(isinstance(payload.get(k), str) and payload[k] in kinds for k in ("kind", "span_kind")))
+                or any(_norm(payload.get(k)) in kinds for k in ("kind", "span_kind") if isinstance(payload.get(k), str)))
 
 
 def from_broker_record(record: dict[str, Any],

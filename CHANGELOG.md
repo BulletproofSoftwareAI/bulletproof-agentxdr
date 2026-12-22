@@ -4,6 +4,33 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## 0.5.1 — 2026-12-22 — the judge says what it did not see; decimal token counts
+
+An update for every node with a judge (`AGENTXDR_JUDGE_URL`), and for senders that write token counts as decimals.
+With a judge, read this first:
+
+- You may see a new alert, `judge_incomplete`: `medium`, at most once an hour and after a restart. Agents with
+  very long conversations cause it in ordinary use.
+- The ledger gets one small `judge` record for each step that was not judged as a whole, that had broken characters
+  replaced, or that the judge called benign while it named one of its four reasons. Small models do the last often, so
+  expect more records with one. Only a step that was not judged as a whole counts for the alert.
+- The node now asks Ollama for a context of 8,192 tokens. A model that runs with another context is loaded again,
+  and may need more memory. On a small machine set `AGENTXDR_JUDGE_NUM_CTX` lower.
+
+### Fixed
+
+- **The judge sees more of a long step, and what it did not see is recorded.** Long texts are judged in up to four parts,
+  broken characters are replaced first, and an unclear answer is asked once more. A step that was not judged as a whole
+  gets a signed `judge` record and counts in `/health`, `GET /v1/stats` and the console. The alert `judge_incomplete`
+  reports such steps in groups.
+- `AGENTXDR_JUDGE_TIMEOUT_S` is for all judge calls of one step together.
+- **A decimal number in a field that is stored as it is, such as `gen_ai.usage.input_tokens: 5.0`, is kept as text.**
+  The step was answered with 500 and not recorded.
+- `/health` shows how many events of other senders the router feed did not read. An event that names a step kind in
+  another spelling and has a value the node refuses is reported as unreadable, no longer as another sender's.
+
+Details: `docs/OPERATIONS.md`, "Detection".
+
 ## 0.5.0 — 2026-12-22 — business units, alert export, cases and replay; one rule for the mode
 
 ### Before you upgrade: name the mode in only one place (breaking)

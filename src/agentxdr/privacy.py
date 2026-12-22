@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,18 @@ METADATA_ALLOWLIST = frozenset({
 })
 
 DIGEST_PREFIX = "hmac-sha256:"
+
+
+def _storable(value: Any) -> Any:
+    """A plain value as a signed record can hold it: a decimal number as text (none for infinity
+    and NaN), everything else as it is."""
+    if isinstance(value, float):
+        return repr(value) if math.isfinite(value) else None
+    if isinstance(value, list):
+        return [_storable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _storable(v) for k, v in value.items()}
+    return value
 
 
 class ContentHasher:
@@ -83,5 +96,5 @@ class ContentHasher:
             if k.startswith("gen_ai.") and k not in METADATA_ALLOWLIST:
                 out[k] = self.digest(v)
             else:
-                out[k] = v
+                out[k] = _storable(v)
         return out

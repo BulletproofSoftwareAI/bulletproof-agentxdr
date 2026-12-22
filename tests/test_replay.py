@@ -283,7 +283,7 @@ def test_judge_findings_are_recorded_only_and_deterministic_ones_still_compared(
     plane = app.state.plane
     reply = '{"verdict":"malicious","reasons":["injected_instruction","goal_drift"],"confidence":90}'
     plane.engine.judge = Judge("http://judge.test", "m", client=httpx.Client(transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, json={"message": {"content": reply}}))))
+        lambda r: httpx.Response(200, json={"message": {"content": reply}, "prompt_eval_count": 900}))))
     plane.ingest(ev(trace="trc_j", origin="tool_content", consequence="financial", tool="wire", content="pay it"))
     public = TestClient(app).get("/.well-known/agentxdr-node.json").json()["public_key"]
     [step] = replay_ledger(cfg.ledger_path, public).steps

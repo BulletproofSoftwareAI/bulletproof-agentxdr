@@ -250,6 +250,13 @@ def test_pulled_rows_of_other_senders_are_as_before(node, tmp_path):
     assert not node.records("hold") and not node.records("alert") and not node.records("unread_field")
 
 
+@pytest.mark.parametrize("kind, unreadable", [("tool_call", 1), ("Tool_Call", 1), (" llm ", 1), ("Deployment", 0), (None, 0)])
+def test_a_pulled_step_with_a_refused_label_is_unreadable_in_any_spelling_of_its_kind(node, tmp_path, kind, unreadable):
+    stats = pull(node, tmp_path, [routing_row(1, {"kind": kind, "tool": "m", "origin": "web"}, type_="x")])
+    assert (stats["unreadable"], stats["foreign"]) == (unreadable, 1 - unreadable)
+    assert len(node.records("feed_skip")) == len(node.records("alert")) == unreadable
+
+
 def test_the_ledger_keeps_none_of_it_and_replays(node):
     node.send("router", {"tool": "mail", "kind": "what-ever"})
     step, = node.records("agent_event")

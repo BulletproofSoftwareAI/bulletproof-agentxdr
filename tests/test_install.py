@@ -93,7 +93,7 @@ def test_compose_leaves_mode_and_timings_to_the_env_files():
     # service env_file of its own, as 0.4.5 allowed: enforcement would silently stop.
     for svc in _compose_services():
         env = svc["environment"]
-        for var in ("AGENTXDR_MODE", "AGENTDR_MODE", "AGENTXDR_FEED_INTERVAL_S", "AGENTXDR_JUDGE_TIMEOUT_S"):
+        for var in ("AGENTXDR_MODE", "AGENTDR_MODE", "AGENTXDR_FEED_INTERVAL_S", "AGENTXDR_JUDGE_TIMEOUT_S", "AGENTXDR_JUDGE_NUM_CTX"):
             assert var not in env, var
 
 
@@ -110,11 +110,11 @@ def test_compose_environment_keeps_its_listed_entries():
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
     from agentxdr.config import Config
     # Not the mode: an emptied one is refused when another place sets it (tests/test_compose_mode.py).
-    for name in ("FEED_INTERVAL_S", "JUDGE_TIMEOUT_S", "JUDGE_MODEL"):
+    for name in ("FEED_INTERVAL_S", "JUDGE_TIMEOUT_S", "JUDGE_NUM_CTX", "JUDGE_MODEL"):
         monkeypatch.setenv("AGENTXDR_" + name, "")
         monkeypatch.delenv("AGENTDR_" + name, raising=False)
     cfg = Config.from_env()
-    assert (cfg.feed_interval_s, cfg.judge_timeout_s, cfg.judge_model) == (5.0, 20.0, "llama3.2")
+    assert (cfg.feed_interval_s, cfg.judge_timeout_s, cfg.judge_num_ctx, cfg.judge_model) == (5.0, 20.0, 8192, "llama3.2")
     monkeypatch.setenv("AGENTDR_JUDGE_MODEL", "old-name")
     assert Config.from_env().judge_model == "old-name"
 

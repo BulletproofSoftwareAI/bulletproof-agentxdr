@@ -28,7 +28,8 @@ AGENTXDR_STATE_ROOT    when set, the node key, privacy key, ledger and tokens fi
                     start (the image sets /data, its volume; unset = no check)
 AGENTXDR_JUDGE_URL     Ollama base url for the tier-3 judge (unset = judge off)
 AGENTXDR_JUDGE_MODEL   model the judge uses (default llama3.2)
-AGENTXDR_JUDGE_TIMEOUT_S  seconds per judge call (default 20)
+AGENTXDR_JUDGE_TIMEOUT_S  seconds for all judge calls of one step (default 20)
+AGENTXDR_JUDGE_NUM_CTX  context in tokens the judge asks Ollama for (default 8192)
 AGENTXDR_MEMGRAPH_URI  bolt url of a shared Memgraph (unset = in-memory graph)
 AGENTXDR_MEMGRAPH_USER / AGENTXDR_MEMGRAPH_PASSWORD  Memgraph auth, if enabled
 AGENTXDR_ALERT_THRESHOLD  low | medium | high (default high)
@@ -94,6 +95,12 @@ def _seconds(name: str, value: str) -> float:
         return float(value)
     except ValueError:
         raise SettingError(f"{_named(name)} must be a number of seconds, not {value!r}") from None
+
+
+def _num_ctx(value: str) -> int:
+    if not (value.isascii() and value.isdigit() and len(value) < 9 and 1024 <= int(value) <= 1_048_576):
+        raise SettingError(f"{_named('JUDGE_NUM_CTX')} must be a whole number from 1024 to 1048576, not {value!r}")
+    return int(value)
 
 
 def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
@@ -343,6 +350,7 @@ class Config:
     judge_url: str | None = None
     judge_model: str = "llama3.2"
     judge_timeout_s: float = 20.0
+    judge_num_ctx: int = 8192
     memgraph_uri: str | None = None
     memgraph_user: str | None = None
     memgraph_password: str | None = None
@@ -620,6 +628,7 @@ class Config:
             judge_url=_env("JUDGE_URL") or None,
             judge_model=_env("JUDGE_MODEL", "llama3.2"),
             judge_timeout_s=_seconds("JUDGE_TIMEOUT_S", _env("JUDGE_TIMEOUT_S", "20")),
+            judge_num_ctx=_num_ctx(_env("JUDGE_NUM_CTX", "8192")),
             memgraph_uri=_env("MEMGRAPH_URI") or None,
             memgraph_user=_env("MEMGRAPH_USER") or None,
             memgraph_password=_env("MEMGRAPH_PASSWORD") or None,

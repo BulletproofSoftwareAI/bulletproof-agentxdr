@@ -312,6 +312,27 @@ class Config:
         if root:
             check_state_root(root, {"tenant folder": d, **{f"tenant {n}": d / n for n in TENANT_STATE_FILES}})
 
+    @staticmethod
+    def require_tenant_support() -> None:
+        """``ValueError`` where the node cannot tell who owns a folder (native Windows). Run
+        before any other tenant check, so nobody is sent to repair files that cannot help."""
+        if getattr(os, "geteuid", None) is None:
+            raise ValueError("business units (tokens with a tenant) are not supported on this platform: the node "
+                             "cannot check who owns a tenant's folder. Run it on Linux or macOS, or without tenants")
+
+    @staticmethod
+    def _unreadable(folder: Path, err: OSError) -> ValueError:
+        """The refusal for a tenant folder the node cannot read, with the remedy that fits its owner."""
+        try:
+            foreign = os.stat(folder).st_uid != os.geteuid()
+        except OSError:
+            foreign = False
+        if foreign:
+            return ValueError(f"{folder} belongs to another account; a tenant's folder must belong to the "
+                              f"account the node runs as (check what is in it, then chown it to that account)")
+        return ValueError(f"{folder} cannot be read: {err.strerror} (it must be a real folder "
+                          f"the node's account can read; mode 0700)")
+
     def secure_tenant_dir(self, tenant: str) -> None:
         """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
         other account can swap an entry between the checks and the opening. Run after
@@ -324,9 +345,7 @@ class Config:
         data folder itself."""
         if tenant == DEFAULT_TENANT:
             return
-        if getattr(os, "geteuid", None) is None:
-            raise ValueError("business units (tokens with a tenant) are not supported on this platform: the node "
-                             "cannot check who owns a tenant's folder. Run it on Linux or macOS, or without tenants")
+        self.require_tenant_support()
         parent: int | None = None
         try:
             for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
@@ -374,8 +393,7 @@ class Config:
                 dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
                          if d.name != tenant and d.is_dir() and not d.is_symlink()]
             except OSError as err:  # unreadable: cannot show nothing in it is shared
-                raise ValueError(f"{self.tenants_dir} cannot be read: {err.strerror} (it must be a real folder "
-                                 f"the node's account can read; mode 0700)") from None
+                raise self._unreadable(self.tenants_dir, err) from None
         files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
         files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]
 
@@ -385,6 +403,10 @@ class Config:
             except FileNotFoundError:
                 return None
             except OSError as err:  # unreadable: cannot show it is not shared
+                if isinstance(err, PermissionError) and self.tenants_dir in p.parents:
+                    for folder in (self.tenants_dir, p.parent):  # the outer one first: it hides the inner
+                        if not os.access(folder, os.R_OK | os.X_OK):
+                            raise self._unreadable(folder, err) from None
                 raise ValueError(f"cannot check {who}: {type(err).__name__}") from None
 
         mine_dir = stat(mine, f"tenant {tenant}'s folder") if tenant != DEFAULT_TENANT else None

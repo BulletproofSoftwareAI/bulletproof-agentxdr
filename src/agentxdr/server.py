@@ -787,8 +787,10 @@ class Tenants:
                  memory_client: httpx.Client | None = None):
         self.config = config
         # Before any plane opens a file; business units are known from the tokens.
-        config.check_tenant_files_unshared(
-            DEFAULT_TENANT, multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
+        multi_tenant = any(e.tenant != DEFAULT_TENANT for e in tokens.entries)
+        if multi_tenant:
+            config.require_tenant_support()
+        config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=multi_tenant)
         self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._lock = threading.Lock()
@@ -802,6 +804,7 @@ class Tenants:
                 # Its folder and files must be its own: no link, no other tenant's file
                 # (checked before anything is opened).
                 if tenant != DEFAULT_TENANT:
+                    self.config.require_tenant_support()
                     # A business unit admitted after start (a replaced token store) may be
                     # this node's first: the default tenant's state is held to the
                     # multi-tenant rule from now on.

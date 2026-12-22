@@ -83,8 +83,21 @@ def node(tmp_path):
     return TestClient(build_app(cfg), raise_server_exceptions=False), token
 
 
-def _body_routes(app) -> set[str]:
-    return {r.path for r in app.routes if getattr(r, "dependant", None) and r.dependant.body_params}
+def _body_routes(app) -> set[tuple[str, str]]:
+    return {(m, r.path) for r in app.routes if getattr(r, "dependant", None) and r.dependant.body_params
+            for m in r.methods}
+
+
+def holds(r, text: str) -> bool:
+    """Whether an answer holds ``text``: its body, or any header by its raw name and value
+    (httpx prints ``Authorization`` values as ``[secure]``)."""
+    return text in r.text or any(text.encode() in part for h in r.headers.raw for part in h)
+
+
+def test_the_check_sees_every_header():
+    for name in ("Authorization", "Proxy-Authorization", "X-Any"):
+        assert holds(httpx.Response(400, headers={name: "Bearer canary"}), "canary")
+    assert not holds(httpx.Response(400, headers={"X-Any": "other"}, text="other"), "canary")
 
 
 def _seed(client, token) -> tuple[dict[str, Any], dict[str, str]]:
@@ -99,7 +112,7 @@ def _seed(client, token) -> tuple[dict[str, Any], dict[str, str]]:
 
 def test_every_route_that_takes_a_body_is_covered(node):
     client, _ = node
-    assert _body_routes(client.app) == set(bodies())
+    assert _body_routes(client.app) == {("POST", path) for path in bodies()}
 
 
 @pytest.mark.parametrize("path", sorted(bodies()))
@@ -115,14 +128,17 @@ def test_no_error_answer_repeats_what_a_body_held(node, path):
     # The caller's own token, and a value that looks like nothing the node issues.
     for marker in (token, "SECRET-canary-value"):
         sent = [dict(json=b) for b in placed(valid[path], marker)]
-        sent += [dict(content=t) for t in ('{"a": "%s"' % marker, marker, '{"%s"}' % marker)]
-        sent += [dict(content='{"a": "%s"}' % marker, headers={"Content-Type": "text/plain"})]
+        malformed = [dict(content=t, headers={"Content-Type": "application/json"})
+                     for t in ('{"a": "%s"' % marker, marker, '{"%s"}' % marker)]
+        sent += malformed + [{**m, "headers": {"Content-Type": "text/plain"}} for m in malformed]
         for kw in sent:
             r = client.post(url, **{**kw, "headers": {**headers, **kw.get("headers", {})}})
             assert r.status_code != 500, (path, kw.keys())
             if r.status_code >= 400:
                 answers.append(r.text)
-                assert marker not in r.text and marker not in str(r.headers), (path, r.status_code)
+                assert not holds(r, marker), (path, r.status_code)
+            if kw in malformed:
+                assert r.status_code == 422 and r.json()["detail"][0]["type"] == "json_invalid", r.text
     assert answers, "no request was refused, so nothing was checked"
     for want in REACHED.get(path, []):
         assert any(want in a for a in answers), f"no refusal reached {want}"
@@ -178,7 +194,7 @@ def test_a_broker_that_repeats_a_release_is_not_repeated(tmp_path, status):
                     json={"agent_class": MARK, "step_up": {"token": mine, "reason": f"{MARK} reason"}})
     assert r.status_code == 502 and asked, r.text
     for sent in (MARK, mine, "contain-credential"):
-        assert sent not in r.text and sent not in str(r.headers)
+        assert not holds(r, sent)
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 409, 422, 429, 500, 503])
@@ -193,7 +209,7 @@ def test_a_bridge_that_repeats_an_undo_is_not_repeated(tmp_path, status):
                     json={"step_up": {"token": mine, "reason": f"{MARK} reason"}})
     assert r.status_code == 502 and asked, r.text
     for sent in (MARK, mine, "bridge-credential"):
-        assert sent not in r.text and sent not in str(r.headers)
+        assert not holds(r, sent)
 
 
 def test_a_case_that_exists_repeats_nothing_in_an_error(node):
@@ -225,6 +241,6 @@ def test_no_error_answer_repeats_a_path_or_query_value(node):
                 assert r.status_code != 500, (method, route.path)
                 if r.status_code >= 400:
                     refused.add((route.path, tuple(params)))
-                    assert MARK not in r.text and MARK not in str(r.headers), (method, route.path, r.text)
+                    assert not holds(r, MARK), (method, route.path, r.text)
     assert {("/v1/records/{record_id}", ()), ("/v1/cases/{case_id}", ()), ("/v1/feed", ("limit",)),
             ("/v1/alerts", ("status",))} <= refused

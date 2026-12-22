@@ -336,7 +336,8 @@ tenant: one node key signs every tenant's ledger.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
-  (`tenants/` and each tenant folder made 0700 at start). A folder the node will not use
+  (`tenants/` and each tenant folder made 0700 at start). Keep the data dir itself
+  writable by the node's account only: whoever can write it can replace `tenants/`. A folder the node will not use
   stops the start and is left as it is. If it belongs to another account than the node's,
   check what is in it, then give that one folder to the node's account as an administrator
   (`chown <node account> <folder>`, not `-R`: a file inside may be a hard link to one

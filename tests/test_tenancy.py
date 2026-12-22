@@ -1579,7 +1579,7 @@ def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
 
 
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
-@pytest.mark.parametrize("which,mode", [("tenants", 0o300), ("tenants", 0o600), ("tenants/acme", 0o300)])
+@pytest.mark.parametrize("which,mode", [(w, m) for w in ("tenants", "tenants/acme") for m in (0o000, 0o300, 0o400, 0o600)])
 def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path, which, mode):
     cfg = _two_tenants(tmp_path)
     folder = cfg.data_dir / which
@@ -1588,6 +1588,28 @@ def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_pat
         build_app(cfg)
     os.chmod(folder, 0o700)
     TestClient(build_app(cfg))
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
+@pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
+def test_an_unreadable_folder_of_another_account_is_refused_with_its_owner(tmp_path, monkeypatch, which):
+    """The usual case: another account's folder is 0700, so the node cannot look inside."""
+    cfg = _two_tenants(tmp_path)
+    folder = cfg.data_dir / which
+    foreign, real = folder.stat().st_ino, os.stat
+    os.chmod(folder, 0)
+
+    def stat(p, *a, **kw):
+        st = real(p, *a, **kw)
+        return os.stat_result([*st[:4], st.st_uid + 1, *st[5:10]]) if st.st_ino == foreign else st
+
+    monkeypatch.setattr("agentxdr.config.os.stat", stat)
+    try:
+        with pytest.raises(ValueError, match="belongs to another account.*chown"):
+            build_app(cfg)
+    finally:
+        monkeypatch.undo()
+        os.chmod(folder, 0o700)
 
 
 @pytest.mark.parametrize("which", ["tenants", "acme"])
@@ -1636,3 +1658,10 @@ def test_business_units_are_refused_where_folder_owners_cannot_be_checked(tmp_pa
     with pytest.raises(ValueError, match="not supported on this platform"):
         build_app(cfg)
     assert not (cfg.data_dir / "tenants").exists()
+    # Said first: a file fault, here a linked ledger, is not what stops this node.
+    (cfg.data_dir / "tenants" / "acme").mkdir(parents=True)
+    (cfg.data_dir / "tenants" / "acme" / "ledger.db").touch()
+    for ledger in (cfg.data_dir / "tenants" / "acme" / "ledger.db", cfg.data_dir / "ledger.db"):
+        os.link(ledger, tmp_path / f"other-{ledger.parent.name}")
+    with pytest.raises(ValueError, match="not supported on this platform"):
+        build_app(cfg)

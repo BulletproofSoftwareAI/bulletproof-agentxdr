@@ -304,6 +304,8 @@ A sound event of another sender in event-router's log, which uses a name like `o
 something else, or whose payload is no object, is no agent step: it is counted as `foreign` and logged,
 with no alert. A row without a usable position is only counted as `skipped`.
 
+Only mapping a row and writing its own record can skip it; any later error holds the feed.
+
 A feed that is down is counted and retried on the next pull, and never stops the node. When the node
 itself cannot finish a step (the ledger does not write, or Memgraph is gone), the feed waits at that row
 and `/health` says `degraded`; the step may then be in the ledger more than once.

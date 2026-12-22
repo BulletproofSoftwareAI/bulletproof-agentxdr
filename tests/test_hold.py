@@ -123,7 +123,7 @@ def test_judge_is_told_a_step_is_unlabeled(monkeypatch):
 
     def handler(request):
         calls.append(json.loads(request.content))
-        return httpx.Response(200, json={"message": {"content": '{"verdict":"benign","reasons":[],"confidence":10}'}})
+        return httpx.Response(200, json={"message": {"content": '{"verdict":"benign","reasons":[],"confidence":10}'}, "prompt_eval_count": 900})
 
     eng = Engine(graph=InMemoryGraph(),
                  judge=Judge("http://judge.test", "m", client=httpx.Client(transport=httpx.MockTransport(handler))))

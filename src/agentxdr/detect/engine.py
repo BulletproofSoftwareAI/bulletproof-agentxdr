@@ -81,18 +81,20 @@ class Evaluation:
     detections: list[Detection]
     judged: bool = False
     judge_error: bool = False
+    judge: Optional[dict[str, Any]] = None  # set when the judge did not see the step whole and as it was
 
 
 def _shadow() -> bool:
     return mode_from_env() != "enforce"
 
 
-def content_text(event: AgentEvent) -> str:
-    """Plaintext content of a raw event (non-metadata gen_ai.* values), for in-memory checks."""
+def content_text(event: AgentEvent, *, ascii_only: bool = True) -> str:
+    """Plaintext content of a raw event (non-metadata gen_ai.* values), for in-memory checks. The judge
+    reads it with ``ascii_only`` False: in its own characters, also inside objects."""
     parts = []
     for k, v in event.attrs.items():
         if k.startswith("gen_ai.") and k not in METADATA_ALLOWLIST:
-            parts.append(v if isinstance(v, str) else json.dumps(v, default=str))
+            parts.append(v if isinstance(v, str) else json.dumps(v, default=str, ensure_ascii=ascii_only))
     return "\n".join(parts)
 
 
@@ -257,47 +259,49 @@ class Engine:
                                               "window_seconds": int(window)}))
         return out
 
-    def tier3(self, raw: AgentEvent, text: str, prior: list[Detection]) -> Evaluation:
+    def tier3(self, raw: AgentEvent, prior: list[Detection]) -> Evaluation:
         risky = raw.consequence in CONSEQUENTIAL or any(d.severity in ("high", "medium") for d in prior)
-        if not (self.judge and self.judge.enabled and text and risky):
+        if not (self.judge and self.judge.enabled and risky):
             return Evaluation([])
-        try:
-            v = self.judge.judge(tool=raw.tool, origin=raw.origin.value, consequence=raw.consequence.value if raw.consequence else "unlabeled",
-                                 objective=self.objectives.get(raw.trace_id), content=text)
-        except Exception:  # noqa: BLE001 - fail-open: the judge never blocks ingest
-            self.counters["judge_unavailable"] += 1
-            self.judge_ok = False
-            return Evaluation([], judged=False, judge_error=True)
-        self.judge_ok = True
-        self.counters["judged"] += 1
-        if v is None:
-            self.counters["judge_unparseable"] += 1
-            return Evaluation([], judged=True)
-        if v.verdict == "benign":
-            return Evaluation([], judged=True)
-        sev = None if v.verdict == "malicious" else "medium"
+        text = content_text(raw, ascii_only=False)
+        if not text:  # every decision from the broker's feed is one: counted, not reported
+            self.counters["judge_no_text"] += 1
+            return Evaluation([])
+        j = self.judge.judge(tool=raw.tool, origin=raw.origin.value,
+                             consequence=raw.consequence.value if raw.consequence else "unlabeled",
+                             objective=self.objectives.get(raw.trace_id), content=text)
+        state = "not_judged" if not j.verdicts else "partly_judged" if j.why else "judged"
+        contradicted = any(v.verdict == "benign" and v.reasons for v in j.verdicts)  # benign, and it names a reason
+        down = j.why in ("unavailable", "time")
+        self.judge_ok = not down
+        for name, one in (("judged", bool(j.verdicts)), ("judge_unavailable", down), ("judge_unparseable", j.why == "unclear"),
+                          ("judge_partly", state == "partly_judged"), ("judge_not_judged", state == "not_judged"),
+                          ("judge_cleaned", j.cleaned), ("judge_contradicted", contradicted)):
+            self.counters[name] += one
+        note = ({"state": state, "cleaned": j.cleaned, "contradicted": contradicted, "unseen_chars": j.unseen, "why": j.why}
+                if state != "judged" or j.cleaned or contradicted else None)
         mapping = {"injected_instruction": ("indirect_injection", "judge: injected instruction in content"),
                    "goal_drift": ("goal_drift", "judge: step does not serve the session objective"),
                    "data_exfiltration": ("exfiltration", "judge: data headed to an inappropriate sink"),
                    "credential_exposure": ("secret_in_content", "judge: credential exposure in content")}
-        dets = [self._det(sig, note, tier=3, severity=sev, confidence=v.confidence)
-                for reason, (sig, note) in mapping.items()
+        dets = [self._det(sig, text_, tier=3, severity=None if v.verdict == "malicious" else "medium", confidence=v.confidence)
+                for v in j.verdicts if v.verdict != "benign" for reason, (sig, text_) in mapping.items()
                 if reason in v.reasons and not (raw.origin == Origin.user and sig in USER_ORIGIN_SUPPRESSED)]
-        return Evaluation(dets, judged=True)
+        return Evaluation(dets, judged=bool(j.verdicts), judge_error=down, judge=note)
 
     # -- entry point --------------------------------------------------------
     def evaluate(self, raw: AgentEvent, stored: Optional[AgentEvent] = None) -> Evaluation:
         stored = stored or raw
         text = content_text(raw)
         if raw.origin == Origin.user and text:
-            self.objectives.observe(raw.trace_id, text)
+            self.objectives.observe(raw.trace_id, content_text(raw, ascii_only=False))
         digests = content_digests(stored)
         dets = self.tier1(raw, text) + self.tier2(raw, stored, digests)
-        t3 = self.tier3(raw, text, dets)
+        t3 = self.tier3(raw, dets)
         dets = merge_detections(dets + t3.detections)
         if any(d.severity == "high" for d in dets):
             self.graph.flag_agent(raw.identity.agent_id)
-        return Evaluation(dets, judged=t3.judged, judge_error=t3.judge_error)
+        return Evaluation(dets, judged=t3.judged, judge_error=t3.judge_error, judge=t3.judge)
 
     def mode(self) -> str:
         return "shadow" if _shadow() else "enforce"

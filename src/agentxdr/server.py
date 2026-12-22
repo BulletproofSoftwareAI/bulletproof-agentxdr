@@ -80,6 +80,7 @@ from .config import Config, normalize_origin
 from .detect import Engine, Judge, detection_dict
 from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
+from .notices import Notices
 from .normalizer import from_otel_span, from_router_event
 from .privacy import ContentHasher
 from .respond.actions import Responder, broker_refusal
@@ -296,7 +297,8 @@ class Plane:
             raise ValueError(f"{privacy_path} cannot be used: {getattr(err, 'strerror', None) or 'not a privacy key'}") from None
         self.collector = Collector(self.ledger, hasher)
         self.graph = self._graph(config, tenant)
-        judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
+        judge = (Judge(config.judge_url, config.judge_model, config.judge_timeout_s, num_ctx=config.judge_num_ctx)
+                 if config.judge_url else None)
         self.engine = Engine(graph=self.graph, judge=judge)
         # The alert webhook is the operator's channel, the default tenant's: it may be an
         # event-router this node pulls, so a business unit's alert sent there could come back
@@ -326,8 +328,8 @@ class Plane:
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
-        # Steps with a value that is none of ours, since the last alert about them (under the lock).
-        self._clock, self._unread, self._unread_sent = time.time, [0, set()], 0.0
+        self._clock = time.time
+        self.notices = Notices(self._send_notice, lambda: self._clock())  # used under the lock
         # C2.5: verdicts already recorded, by the broker record they came from,
         # so a page re-read after a crash never records one twice.
         self._verdicts_seen: set[str] = set()
@@ -443,24 +445,26 @@ class Plane:
         if raw.unread:
             self.ledger.append("unread_field", {"record_id": record["record_id"], "fields": raw.unread})
             self._report_unread(record["record_id"], raw)
+        self._report_judge(record["record_id"], evaluation.judge)
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
+
+    def _report_judge(self, record_id: str, judge: dict[str, Any] | None) -> None:
+        """Sign what of a step the judge did not see or saw cleaned, and send the summaries that are due."""
+        if judge:
+            self.ledger.append("judge", {"record_id": record_id, **judge})
+            if judge["state"] != "judged":
+                # It says how much was checked, not that anybody attacks: never high.
+                self.notices.add("judge", record_id, judge["why"], can_flood=False)
+        for name in ("judge", "fields"):
+            self.notices.report(name)
 
     def _report_unread(self, record_id: str, raw) -> None:
         """Count a step with a value that is none of ours, and alert at most once an hour. An unknown kind
         on a step that names no tool is ordinary: it is recorded and counted only."""
         self.engine.counters["unread_field"] += 1
-        if not raw.unsaid_tool_call and set(raw.unread) <= {"kind", "gen_ai.operation.name"}:
-            return
-        self._unread[0] += 1
-        self._unread[1].update(raw.unread)
-        now = self._clock()
-        if 0 <= now - self._unread_sent < 3600:
-            return
-        n, fields = self._unread
-        self._alert_notice(record_id, "node:fields", "unknown_field_value", "medium", "detection coverage",
-                           f"{n} step{'s' * (n > 1)} with a value that is none of ours in: {', '.join(sorted(fields))}")
-        self._unread, self._unread_sent = [0, set()], now
+        if raw.unsaid_tool_call or not set(raw.unread) <= {"kind", "gen_ai.operation.name"}:
+            self.notices.add("fields", record_id, *raw.unread, can_flood=False)
 
     def _alert_notice(self, record_id: str, trace: str, signal: str, severity: str, maps_to: str, note: str) -> None:
         """An alert about the node's own sight, whatever the alert threshold."""
@@ -483,6 +487,13 @@ class Plane:
         with self._ingest_lock:
             record = self.ledger.append("feed_skip", {"feed": feed, **rows})
             self._alert_notice(record["record_id"], f"feed:{feed}", "unreadable_feed_row", severity, "feed integrity", note)
+
+    def _send_notice(self, name: str, rows: dict[str, Any], severity: str) -> None:
+        """The alert for steps that were not fully checked; each has its own signed record already."""
+        n = f"{rows['count']} step{'s' * (rows['count'] > 1)}"
+        signal, note = {"judge": ("judge_incomplete", f"{n} not or only partly judged ({', '.join(rows['errors'])})"),
+                        "fields": ("unknown_field_value", f"{n} with a value that is none of ours in: {', '.join(rows['errors'])}")}[name]
+        self._alert_notice(rows["last"], f"node:{name}", signal, severity, "detection coverage", note)
 
     def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
         """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
@@ -586,15 +597,18 @@ class Plane:
         except Exception as exc:  # noqa: BLE001 - a health probe reports, it does not raise
             checks.append({"name": "ledger", "status": "down", "detail": f"unreadable ({type(exc).__name__})"})
         judge = self.engine.judge
+        no, partly = (self.engine.counters[k] for k in ("judge_not_judged", "judge_partly"))
+        gaps = "" if not (no or partly) else (f"; {no} step{'s' * (no != 1)} not judged, {partly} only partly" if counts
+                                              else "; not all steps were fully judged")
         if not (judge and judge.enabled):
             checks.append({"name": "judge", "status": "off", "detail": "not configured"})
         elif self.engine.judge_ok is False:
             checks.append({"name": "judge", "status": "degraded",
-                           "detail": "last call failed; tier 3 is skipped until it answers"})
+                           "detail": "last call failed; tier 3 is skipped until it answers" + gaps})
         else:
             checks.append({"name": "judge", "status": "ok",
                            "detail": f"{judge.model}" + ("" if self.engine.judge_ok or not counts
-                                                         else ", not called yet")})
+                                                         else ", not called yet") + gaps})
         feeds = self.feeds.stats()
         for name, label in (("broker", "broker_feed"), ("event_router", "router_feed")):
             f = feeds.get(name)
@@ -608,6 +622,8 @@ class Plane:
                 n = f["unreadable"]
                 skipped = "" if not n else (f"; {n} unreadable row{'s' * (n > 1)} skipped, last at {f['last_unreadable']}"
                                             if counts else "; unreadable rows skipped")
+                if f["foreign"]:
+                    skipped += f"; {f['foreign']} events of other senders not read" if counts else "; events of other senders not read"
                 checks.append({"name": label, "status": "ok",
                                "detail": (f"cursor {f['cursor']}" if counts else "pulling") + skipped})
         link = self.responses.link

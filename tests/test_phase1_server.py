@@ -62,7 +62,7 @@ def test_judge_sees_plaintext_but_ledger_never_does(node):
 
     def handler(request):
         seen.append(json.loads(request.content)["messages"][1]["content"])
-        return httpx.Response(200, json={"message": {"content": '{"verdict":"malicious","reasons":["injected_instruction"],"confidence":88}'}})
+        return httpx.Response(200, json={"message": {"content": '{"verdict":"malicious","reasons":["injected_instruction"],"confidence":88}'}, "prompt_eval_count": 900})
 
     app.state.plane.engine.judge = Judge("http://judge.test", "m", client=httpx.Client(transport=httpx.MockTransport(handler)))
     r = client.post("/v1/ingest/otel", json=_span(SECRET), headers=ing).json()

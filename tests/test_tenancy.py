@@ -23,6 +23,7 @@ node's default plane, and with a new route that has no probe, the same sweep fai
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ from typing import Any, Callable, get_args
 import httpx
 import pytest
 import yaml
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -476,7 +477,41 @@ def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:
     return failures
 
 
+class _Handlers:
+    """Counts the calls that reach each route's own handler, past validation, its dependencies
+    and the middleware, while the ``with`` block runs."""
+
+    def __init__(self, app):
+        self.count = 0
+        self._routes = [r for r in app.routes if getattr(r, "dependant", None)]
+        self._calls = [r.dependant.call for r in self._routes]
+        self.paths = {(m, r.path) for r in self._routes for m in r.methods}
+
+    def __enter__(self):
+        for r, call in zip(self._routes, self._calls):
+            r.dependant.call = self._counting(call)
+        return self
+
+    def __exit__(self, *exc):
+        for r, call in zip(self._routes, self._calls):
+            r.dependant.call = call
+
+    def _counting(self, call):
+        @functools.wraps(call)
+        def counted(*args, **kwargs):
+            self.count += 1
+            return call(*args, **kwargs)
+
+        return counted
+
+
 def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, failures: list[str]) -> None:
+    with _Handlers(app) as handlers:
+        _sweep_routes(client, seeds, tenants, app, failures, handlers)
+
+
+def _sweep_routes(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, failures: list[str],
+                  handlers: _Handlers) -> None:
     for me in seeds.values():
         others = [o for o in seeds.values() if o.tenant != me.tenant]
         hidden = {o.tenant: o.secrets() | ledger_secrets(client, o) for o in others}
@@ -514,9 +549,12 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         failures.append(f"the probes for {method} {path} never send its {name} input")
                 for probe in probes:
                     own_before = tenants.get(me.tenant).ledger.head()
+                    reached = handlers.count
                     resp = _call(client, me, method, path, probe)
-                    if resp.status_code == 422:  # refused before the handler ran: it proves nothing
-                        failures.append(f"a probe for {method} {path} is malformed (422): the route never ran")
+                    if handlers.count == reached and (method, path) in handlers.paths:
+                        # Refused by validation, a dependency or the middleware: it proves nothing.
+                        failures.append(f"a probe for {method} {path} as {me.tenant} never reached the route "
+                                        f"({resp.status_code})")
                     if probe.foreign:
                         if resp.status_code not in REFUSED:
                             failures.append(f"{method} {path} as {me.tenant} answered {other.tenant}'s id with "
@@ -539,7 +577,7 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         for flag in ("containment_link", "memory_link"):
                             if resp.json().get(flag):
                                 failures.append(f"{method} {path} as {me.tenant} shows the default's {flag}")
-                    if method == "GET" and "{" not in path and resp.status_code != 200:
+                    if method == "GET" and "{" not in path and not probe.foreign and resp.status_code != 200:
                         failures.append(f"{method} {path} as {me.tenant} answered {resp.status_code}, not 200")
                     if (method, path) in OWN_DATA:
                         seen_own[(method, path)] = seen_own.get((method, path), False) or me.marker in resp.text
@@ -965,8 +1003,6 @@ def test_negative_control_a_route_that_answers_differently_for_a_foreign_id_fail
     app = client.app
     seeds = seed_all(client, tokens)
     owners = {i: s.tenant for s in seeds.values() for i in s.ids}
-
-    from fastapi import HTTPException
 
     @app.get("/v1/records/{record_id}/owner")
     def owner(record_id: str):
@@ -1788,10 +1824,62 @@ def test_negative_control_a_probe_the_route_refuses_as_malformed_fails(tmp_path)
 
     PROBES[("POST", "/v1/both")] = lambda me, o: [Probe(body={"note": "x"}), Probe(body={"record_id": "x"})]
     try:
-        assert "a probe for POST /v1/both is malformed (422): the route never ran" in \
+        assert "a probe for POST /v1/both as acme never reached the route (422)" in \
             sweep(client, seed_all(client, tokens), app)
     finally:
         del PROBES[("POST", "/v1/both")]
+
+
+def test_negative_control_a_probe_the_middleware_refuses_fails(tmp_path):
+    from fastapi import Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/from")
+    def sent_from(s=operator, origin: str | None = Header(default=None)):
+        return {"from": origin}
+
+    PROBES[("POST", "/v1/from")] = lambda me, o: [Probe(headers={"Origin": "https://elsewhere.invalid"})]
+    try:
+        assert "a probe for POST /v1/from as acme never reached the route (403)" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/from")]
+
+
+@pytest.mark.parametrize("scoped_lookup", [True, False], ids=["isolated", "tells-them-apart"])
+@pytest.mark.parametrize("kind", ["header", "cookie"])
+def test_a_get_that_takes_an_id_in_a_header_or_cookie_is_held_to_the_unknown_id_answer(tmp_path, kind, scoped_lookup):
+    """Isolated: a foreign id and an unknown one both answer 404, and the sweep passes. Negative
+    control: a route that answers 403 for another tenant's id and 404 for an unknown one fails."""
+    from fastapi import Cookie, Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = Header(default=None, alias="X-Pick") if kind == "header" else Cookie(default=None, alias="X-Pick")
+
+    @app.get("/v1/picked")
+    def picked(s=reader, pick: str | None = source):
+        if any(r["record_id"] == pick for r in s.plane.ledger):
+            return {"picked": pick}
+        elsewhere = any(r["record_id"] == pick for p in app.state.tenants.planes() for r in p.ledger)
+        raise HTTPException(403 if elsewhere and not scoped_lookup else 404, "no such record")
+
+    def named(value, **kw):
+        return Probe(headers={"X-Pick": value}, **kw) if kind == "header" else Probe(cookies={"X-Pick": value}, **kw)
+
+    PROBES[("GET", "/v1/picked")] = lambda me, o: [named(o.alert_id, foreign=(o.alert_id,)), named(me.alert_id)]
+    try:
+        failures = sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/picked")]
+    if scoped_lookup:
+        assert failures == []
+    else:
+        assert any("GET /v1/picked as acme: default's id answers (403" in f for f in failures), failures[:5]
 
 
 def test_the_mode_is_set_on_the_folder_whose_owner_was_checked(tmp_path, monkeypatch):
@@ -1838,11 +1926,11 @@ def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
-@pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
-def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path, which):
+@pytest.mark.parametrize("which,mode", [("tenants", 0o300), ("tenants", 0o600), ("tenants/acme", 0o300)])
+def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path, which, mode):
     cfg = _two_tenants(tmp_path)
     folder = cfg.data_dir / which
-    os.chmod(folder, 0o300)
+    os.chmod(folder, mode)
     with pytest.raises(ValueError, match="node's account can read; mode 0700"):
         build_app(cfg)
     os.chmod(folder, 0o700)

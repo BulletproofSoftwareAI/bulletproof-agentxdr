@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
+import httpx
 import yaml
 
 from ..detect.catalog import Catalog
@@ -219,7 +220,7 @@ class MemoryLink:
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
     last_refusal: Optional[str] = None  # MemoryBridgeError.refusal of the last refusal
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off
-    # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state}
+    # Retires still owed after an outage, by request_id: {playbook, ids, record_id, rollback_id, state, narrowed (optional)}
     # (state: INTENDED, SENT or ANSWERED).
     pending: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Rollbacks this node made and has not undone, rebuilt from the ledger at start:
@@ -547,14 +548,17 @@ class PlaybookRunner:
         # Once sent, only a bridge answer naming its rollback makes the outcome known.
         order = {**order, "state": ANSWERED if state == ANSWERED else SENT}
         try:
-            doc = m.client.retire(order["ids"], actor=f"agentxdr:playbook/{order['playbook']}"[:MAX_ACTOR_LEN],
+            doc = m.client.retire(order["ids"], actor=rollback_actor(order["playbook"]),
                                   reason=rollback_reason(order["playbook"], order["record_id"]), request_id=req_id)
             rid = doc.get("rollback_id")
             if rid is not None and clean_id(rid) is None:
                 raise ValueError("memory bridge answered an unusable rollback_id")
         except MemoryBridgeError as exc:
             if probe and exc.name == "RequestConflict" and exc.detail.get("rollback_id"):
-                return {**out, **self._reconciled(req_id, order, exc.detail["rollback_id"])}
+                known = self._reconciled(req_id, order, exc.detail["rollback_id"])
+                if known is not None:
+                    return {**out, **known}
+                # Someone else's rollback under this request_id: as any conflict, permanent.
             return {**out, **self._retire_failed(req_id, order, exc)}
         except Exception as exc:  # noqa: BLE001 - never raised into ingest; the retry is the same request_id
             m.last_ok, m.last_refusal, m.failed_at = False, None, self._clock()
@@ -618,10 +622,14 @@ class PlaybookRunner:
         self._counters["rollback_failed"] += 1
         return res
 
-    def _reconciled(self, req_id: str, order: dict[str, Any], rid: str) -> dict[str, Any]:
+    def _reconciled(self, req_id: str, order: dict[str, Any], rid: str) -> Optional[dict[str, Any]]:
         """A probe answered RequestConflict naming a rollback: the bridge had bound ``req_id`` (the
         retire whose answer this node never had reached it). That rollback is now held here, so it
-        can be undone; nothing was retired by the probe."""
+        can be undone; nothing was retired by the probe.
+
+        None when the bridge says another actor made it, or for another reason, than this node
+        sends for ``order``: it is not this retire's, and must not be undone from here. A read
+        that fails in passing (no answer, a 5xx) leaves the retire owed, to be probed again."""
         m = self.memory
         m.last_ok, m.last_refusal, m.failed_at = True, None, None
         candidates: list[str] = []
@@ -629,6 +637,10 @@ class PlaybookRunner:
         named = clean_ids(order.get("ids"))
         try:
             answer = m.client.get(rid)
+            ours = {"retired_by": rollback_actor(order["playbook"]),
+                    "retired_reason": rollback_reason(order["playbook"], order["record_id"])}
+            if answer.get("rollback_id") == rid and any(answer.get(k, v) != v for k, v in ours.items()):
+                return None
             got = answer.get("retired")  # the bridge's get names them `retired`
             held = clean_ids(got)
             # A rollback holds at least one id, all of them ids this retire named, and the bridge
@@ -642,6 +654,12 @@ class PlaybookRunner:
                     or not distinct <= {canonical_id(i) for i in named}):
                 raise ValueError("memory bridge answered a get with no usable retired list")
         except Exception as exc:  # noqa: BLE001 - the rollback is still held; its ids come with an undo
+            if isinstance(exc, httpx.HTTPError) or (isinstance(exc, MemoryBridgeError) and exc.transient):
+                m.last_ok, m.failed_at = False, self._clock()
+                self._owe_rollback(req_id, order)
+                self._counters["rollback_failed"] += 1
+                return {"outcome": "failed", "error": exc.name if isinstance(exc, MemoryBridgeError)
+                        else type(exc).__name__, **self._owed_fields(req_id)}
             # The bridge confirmed the rollback but not its ids. The ids this retire named are
             # candidates: they guard an undo of it whose answer is lost, never count as restored.
             held, candidates = [], named
@@ -918,6 +936,11 @@ def undo_settled(error: Optional[str]) -> bool:
         return False
     return (error in BRIDGE_ERROR_NAMES - {"Partial"} or error == ACCESS_DENIED  # ACCESS_DENIED: only ever a 403
             or re.fullmatch(r"http_4\d\d", error) is not None)
+
+
+def rollback_actor(playbook: str) -> str:
+    """The actor a retire names at the bridge (its ``retired_by``)."""
+    return f"agentxdr:playbook/{playbook}"[:MAX_ACTOR_LEN]
 
 
 def rollback_reason(playbook: str, record_id: str) -> str:

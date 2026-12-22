@@ -1478,6 +1478,69 @@ def test_a_conflict_on_a_retire_never_narrowed_is_final_even_after_a_lost_answer
     assert r.memory.rolled_back == {} and r.memory.pending == {} and len(fake.retires()) == 2
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])
+@pytest.mark.parametrize("held", [IDS[4], IDS[1]], ids=["foreign-id", "an-id-this-retire-named"])
+def test_a_narrowed_probe_does_not_adopt_a_rollback_someone_else_made(held, restart):
+    # The request_id is bound to another actor's rollback; that conflict's answer is lost, an undo
+    # narrows the retire, and the probe's answer is lost too. The bridge says who made the rollback
+    # it names: not this node, so it is never offered for undo here.
+    fake = FakeBridge()
+    clock = Clock()
+    x, y, other = IDS[0], IDS[1], str(uuid.uuid4())
+    fake.request_ids["agentxdr:rec_b"] = ("another predicate", other)
+    fake.rollbacks[other] = {"retired_at": "2026-12-19T09:00:00Z", "retired_by": "someone-else",
+                             "retired_reason": "their own cleanup", "undone": False, "seq": 0}
+    fake.memories[held] = other
+    r, records, _ = mrunner(fake, clock)
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    assert rb(poison(r, record_id="rec_b", ids=[x, y]))["state"] == "sent"
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    fake.lose_answer = {"retire"}
+    r.retry_pending("enforce")
+    if restart:
+        r, _, _ = mrunner(fake, clock)
+        r.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert other not in r.memory.rolled_back and r.memory.pending == {}
+    with pytest.raises(NotRolledBackHere):
+        r.undo(other, actor="oncall", reason="restore it")
+    assert fake.memories[held] == other
+
+
+@pytest.mark.parametrize("fail", ["timeout", "5xx"])
+def test_a_probe_whose_read_of_the_rollback_fails_in_passing_stays_owed_and_is_probed_again(fail):
+    fake = FakeBridge()
+    clock = Clock()
+    r, records, _ = mrunner(fake, clock)
+    x, y = IDS[0], IDS[1]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    fake.lose_answer = {"retire"}
+    rb(poison(r, record_id="rec_b", ids=[x, y]))
+    hidden = fake.memories[y]
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    if fail == "timeout":
+        fake.lose_answer = {"get"}
+    else:
+        fake.op_get = lambda b: fake._json(503, {"error": "store down"})
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["pending"] is True and step["state"] == "sent"
+    assert hidden not in r.memory.rolled_back
+    fake.op_get = type(fake).op_get.__get__(fake)
+    r, _, _ = mrunner(fake, clock)
+    r.restore(p for kind, p in records if kind in ("response", "memory_intent"))
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    assert retry["steps"][0]["outcome"] == "reconciled" and retry["steps"][0]["retired"] == [y]
+    assert r.undo(hidden, actor="oncall", reason="restore it")["restored"] == [y]
+
+
 def test_a_reissued_retire_does_not_inherit_the_probe_status_of_the_one_it_replaces():
     # A narrowed probe is answered Partial (its rollback is known), another undo narrows it again,
     # and the rest goes under a fresh request_id. That id was never sent with a wider set, so a

@@ -27,8 +27,8 @@ required, and the top-level `reason` moves to `step_up.reason`:
   nothing, and repeats the rejected input, the token included, in that answer. A caller
   that must work across the upgrade can read `version` from `GET /health`: 0.4.5 (the
   first release with this route) to 0.4.9 take the old body, the release that carries this
-  note and later ones the new. (A build
-  from main before that release also says 0.4.9 and takes the new body.)
+  note and later ones the new. A build from main since step-up landed (#9) takes the new
+  body whatever version it reports.
 - After the upgrade an old body is refused and nothing is released: 403 `step-up required`
   without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
   new body, or the console, releases it. No setting restores the old body.
@@ -44,7 +44,14 @@ need a contain token with the `responder` role only (see Changed, below).
   to learn what the bridge did. When that probe's answer was lost too, the next retry went
   out as a plain retire: the bridge's `RequestConflict` was taken as final, and the
   rollback it named was neither held nor undoable here. A narrowed retire now stays a
-  probe until the bridge answers. Ledgers written before this fix are read the same way.
+  probe until the bridge answers, also when rebuilt from an older ledger that still owes
+  it. Where an older node already recorded that conflict as final, the rollback is not
+  rediscovered: find it with the bridge's `list` and undo it there (`docs/OPERATIONS.md`,
+  "Memory rollback: known gaps").
+- **A probe adopts only this node's own rollback.** When the bridge names a rollback for a
+  probe's request_id, its `retired_by` and `retired_reason` must be the ones this node sent
+  for that retire; otherwise the conflict is final and nothing is held. When that read gets
+  no answer or a 5xx, the retire stays owed and is probed again.
 - **Tenant folders are made 0700 by handle, and only when they are the node's own.**
   `tenants/` and each tenant folder are opened without following a symbolic link, must
   belong to the account the node runs as, and the mode is set on the folder opened. A
@@ -55,7 +62,8 @@ need a contain token with the `responder` role only (see Changed, below).
 - **The tenant route sweep requires header, cookie and body inputs to be probed.** Probes
   that never send a header, cookie or body parameter their route reads fail the sweep, as
   does a route whose inputs cannot be matched by name (the raw request, a model of query,
-  header or cookie parameters, a validation alias).
+  header or cookie parameters, a validation alias), and a probe the route's handler never
+  sees (refused by validation, a dependency or middleware).
 
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 

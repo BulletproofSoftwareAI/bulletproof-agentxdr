@@ -368,12 +368,11 @@ class Config:
             dirs.append((DEFAULT_TENANT, self.data_dir))
         if self.tenants_dir.is_dir():
             try:
-                entries = sorted(self.tenants_dir.iterdir())
+                dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
+                         if d.name != tenant and d.is_dir() and not d.is_symlink()]
             except OSError as err:  # unreadable: cannot show nothing in it is shared
                 raise ValueError(f"{self.tenants_dir} cannot be read: {err.strerror} (it must be a real folder "
                                  f"the node's account can read; mode 0700)") from None
-            dirs += [(d.name, d) for d in entries
-                     if d.name != tenant and d.is_dir() and not d.is_symlink()]
         files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
         files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]
 

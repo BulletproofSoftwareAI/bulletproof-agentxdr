@@ -903,7 +903,9 @@ retired ids under a rollback this node has not heard of, so it first goes again
 under its own request_id with only the ids not restored: a request_id the bridge
 had bound answers `RequestConflict` naming that rollback, which the step records as
 `reconciled` (with `rollback_id` and the ids it holds, now undoable here; the probe
-retires nothing), and the rest is then re-issued as above; a request_id the bridge
+retires nothing) when the bridge's `retired_by` and `retired_reason` for it are the ones
+this node sent, and as a final `RequestConflict` when they are not (someone else's
+rollback; a read of it that gets no answer or a 5xx leaves the retire owed), and the rest is then re-issued as above; a request_id the bridge
 never bound is simply that retire. A probe whose own answer is lost stays owed and
 `sent`, and is sent again as a probe. It also covers an undo answered `already_undone`,
 including one whose earlier answer was lost (the ids that rollback held count as
@@ -1052,10 +1054,16 @@ poisoned), so a retire of one that was waiting is sent: it can hide again a memo
 that undo restored. It is recorded like any rollback and can be undone again. This
 node fails toward retiring there; "restored ids stay restored" holds for the ids
 an undo or the bridge confirmed.
-One such case leaves a rollback the bridge made for a first attempt neither held
-nor owed here; find it with the bridge's `list` operation (its `retired_by` names
-the playbook) and undo it there: a retire whose answer was lost and whose retry is
-then refused for good (the key lost its grant, a 401 or 403) is dropped, not owed.
+These cases leave a rollback the bridge made neither held nor owed here; find it with
+the bridge's `list` operation (its `retired_by` names the playbook) and undo it there:
+
+- A retire whose answer was lost and whose retry is then refused for good (the key lost
+  its grant, a 401 or 403) is dropped, not owed.
+- A part-way (`Partial`) rollback, narrowed by an undo of another, has its rest re-issued
+  under a fresh request_id and that answer is lost. An undo of the part-way rollback then
+  drops every retire owed for the same step, the re-issued one included.
+- A node before the fix for #19 item 2 resent a timed-out probe as a plain retire and
+  recorded the bridge's `RequestConflict` as final (`pending: false`).
 
 ### The broker's check (`POST /v1/check`)
 

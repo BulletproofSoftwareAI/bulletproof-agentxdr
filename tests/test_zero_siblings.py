@@ -109,7 +109,7 @@ def test_a_sibling_setting_counts_even_empty_or_under_the_old_name(tmp_path, nam
 
 
 # Config.from_env settings that are the node's own and reach no other service.
-NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "ALERT_THRESHOLD",
+NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "COMPOSE_MODE", "ALERT_THRESHOLD",
               "CONSOLE_IDLE_MINUTES", "CONSOLE_ORIGINS"}
 
 

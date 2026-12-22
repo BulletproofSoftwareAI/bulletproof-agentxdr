@@ -114,7 +114,9 @@ def test_every_read_route_admits_every_reader_role(node):
         if path == "/v1/ledger/export":
             continue  # rate-limited per token; covered above
         for who in ("auditor", "analyst", "operator"):
-            assert c.get(path, headers=H(t[who])).status_code == 200, (path, who)
+            # Memory rollback is not available in this version: its list says so, to every reader role.
+            want = 501 if path == "/v1/memory/rollbacks" else 200
+            assert c.get(path, headers=H(t[who])).status_code == want, (path, who)
         assert c.get(path).status_code == 401, path
 
 

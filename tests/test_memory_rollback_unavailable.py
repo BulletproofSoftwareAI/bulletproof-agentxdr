@@ -47,7 +47,7 @@ def test_any_other_value_is_refused_and_says_what_to_do(monkeypatch, name, value
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError) as err:
         Config.from_env()
-    assert GONE in str(err.value) and "remove AGENTXDR_MEMORY_ROLLBACK or set it to off" in str(err.value)
+    assert GONE in str(err.value) and f"remove {name} or set it to off" in str(err.value)
 
 
 @pytest.mark.parametrize("setting,part", [({"AGENTXDR_MEMORY_ROLLBACK": "experimental"}, GONE),

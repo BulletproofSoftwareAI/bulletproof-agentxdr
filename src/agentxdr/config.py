@@ -74,12 +74,34 @@ DEFAULT_CASE_WRITES_PER_MINUTE = 120
 TENANT_STATE_FILES = ("ledger.db", "ledger.db-wal", "ledger.db-shm", "ledger.db-journal", "privacy.key")
 
 
-def parse_mode(value: str | None) -> str:
+#: Ends every line about a refused setting: often the log is all the operator sees.
+WHERE_TO_CHANGE = ("Change it in the settings file (.env beside compose.yaml) or wherever this node gets its "
+                   "environment, then start it again.")
+
+
+class SettingError(ValueError):
+    """A setting the node refuses. The message names it and what is allowed; the CLI adds where to change it."""
+
+
+def _named(name: str) -> str:
+    """The variable :func:`_env` takes ``name`` from, so a message names the one that is set."""
+    old = f"AGENTDR_{name}"
+    return old if os.environ.get(old) and not os.environ.get(f"AGENTXDR_{name}") else f"AGENTXDR_{name}"
+
+
+def _seconds(name: str, value: str) -> float:
+    try:
+        return float(value)
+    except ValueError:
+        raise SettingError(f"{_named(name)} must be a number of seconds, not {value!r}") from None
+
+
+def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
     """``shadow`` or ``enforce``; empty = shadow. Anything else is refused, so a typo
     never leaves AgentXDR watching only while the operator believes it enforces."""
     mode = (value or "").strip().lower() or "shadow"
     if mode not in ("shadow", "enforce"):
-        raise ValueError(f"AGENTXDR_MODE must be shadow or enforce, not {value!r}")
+        raise SettingError(f"{name} must be shadow or enforce, not {value!r}")
     return mode
 
 
@@ -88,12 +110,13 @@ def mode_from_env() -> str:
     second over as ``AGENTXDR_COMPOSE_MODE``; it never reaches the service otherwise. Two
     different ones are refused: neither may win without a word."""
     named, compose = _env("MODE"), (_env("COMPOSE_MODE") or "").strip()
+    name = _named("MODE")
     if not compose:
-        return parse_mode(named)
+        return parse_mode(named, name)
     mode = parse_mode(compose)
-    if named and parse_mode(named) != mode:
-        raise ValueError(f"the compose command says AGENTXDR_MODE={mode}, the settings file says {parse_mode(named)}: "
-                         "set the mode in one place, or the same in both")
+    if named and parse_mode(named, name) != mode:
+        raise SettingError(f"the compose command says AGENTXDR_MODE={mode}, the settings file says "
+                           f"{name}={parse_mode(named, name)}: set the mode in one place, or the same in both")
     return mode
 
 
@@ -101,8 +124,8 @@ def refuse_memory_rollback(value: str | None) -> bool:
     """Memory rollback is not available in this version: always False, and any value but
     empty or ``off`` is refused, so nobody believes it runs."""
     if (value or "").strip().lower() not in ("", "off"):
-        raise ValueError(f"memory rollback is not available in this version: remove AGENTXDR_MEMORY_ROLLBACK or set it "
-                         f"to off (it is {value!r})")
+        raise SettingError(f"memory rollback is not available in this version: remove {_named('MEMORY_ROLLBACK')} "
+                           f"or set it to off (it is {value!r})")
     return False
 
 
@@ -110,9 +133,12 @@ def parse_idle_minutes(value: str | None) -> int:
     """Whole minutes to seconds; empty = the default, 0 turns idle sign-out off, at most 24 hours."""
     if value is None or value.strip() == "":
         return DEFAULT_CONSOLE_IDLE_S
-    minutes = int(value)
+    try:
+        minutes = int(value)
+    except ValueError:
+        minutes = -1
     if not 0 <= minutes <= 1440:
-        raise ValueError("AGENTXDR_CONSOLE_IDLE_MINUTES must be 0 to 1440")
+        raise SettingError(f"{_named('CONSOLE_IDLE_MINUTES')} must be a whole number from 0 to 1440, not {value!r}")
     return minutes * 60
 
 
@@ -135,9 +161,14 @@ def parse_origins(value: str | None) -> frozenset[str]:
         item = item.strip()
         if not item:
             continue
-        parts = urlsplit(item)
+        bad = SettingError(f"{_named('CONSOLE_ORIGINS')} must be origins (scheme://host[:port], http or https, no "
+                           f"path) separated by commas; this one is not: {item!r}")
+        try:
+            parts = urlsplit(item)
+        except ValueError:
+            raise bad from None
         if parts.scheme not in ("http", "https") or not parts.netloc or parts.path or parts.query or parts.fragment:
-            raise ValueError(f"not an origin (scheme://host[:port]): {item!r}")
+            raise bad
         out.add(normalize_origin(parts.scheme, parts.netloc))
     return frozenset(out)
 
@@ -563,7 +594,7 @@ class Config:
             tokens_file=Path(tokens_file) if tokens_file else None,
             judge_url=_env("JUDGE_URL") or None,
             judge_model=_env("JUDGE_MODEL", "llama3.2"),
-            judge_timeout_s=float(_env("JUDGE_TIMEOUT_S", "20")),
+            judge_timeout_s=_seconds("JUDGE_TIMEOUT_S", _env("JUDGE_TIMEOUT_S", "20")),
             memgraph_uri=_env("MEMGRAPH_URI") or None,
             memgraph_user=_env("MEMGRAPH_USER") or None,
             memgraph_password=_env("MEMGRAPH_PASSWORD") or None,
@@ -577,7 +608,7 @@ class Config:
             siem_syslog_ca_file=_env("SIEM_SYSLOG_CA_FILE") or None,
             router_url=_env("ROUTER_URL") or None,
             router_token=_env("ROUTER_TOKEN") or None,
-            feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),
+            feed_interval_s=_seconds("FEED_INTERVAL_S", _env("FEED_INTERVAL_S", "5")),
             broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
             memory_url=_env("MEMORY_URL") or None,
             memory_key=_env("MEMORY_KEY") or None,

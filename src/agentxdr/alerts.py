@@ -17,6 +17,8 @@ from typing import Any, Optional
 
 import httpx
 
+from .config import SettingError
+
 RANK = {"low": 0, "medium": 1, "high": 2}
 
 
@@ -25,7 +27,7 @@ class Alerter:
                  token: Optional[str] = None, max_queue: int = 1000,
                  client: Optional[httpx.Client] = None):
         if threshold not in RANK:
-            raise ValueError(f"alert threshold must be one of {sorted(RANK)}")
+            raise SettingError(f"AGENTXDR_ALERT_THRESHOLD must be low, medium or high, not {threshold!r}")
         self.threshold = threshold
         self.webhook = webhook
         self.counters: dict[str, int] = defaultdict(int)

@@ -70,6 +70,10 @@ anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can
 in shadow while you think it enforces. With any version, check the `mode` that `/health`
 reports after a change.
 
+A refused setting is one `error:` line that names the setting, what is allowed and where to
+change it. A container restarts until the setting is right, so look in `docker compose logs`
+when the node does not answer after a change.
+
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `AGENTXDR_DATA_DIR` | `.agentxdr` | node key, privacy key, tokens + ledger location |

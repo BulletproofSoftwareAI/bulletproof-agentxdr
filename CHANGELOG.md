@@ -58,7 +58,9 @@ remove it or set it to `off`: with any other value the node does not start, and 
 
 - **The pre-0.4.0 `AGENTDR_*` names stay until 0.6.0**, not 0.5.0 as announced: the variables, the
   `agentdr` command and import, the `.agentdr` data dir and `/.well-known/agentdr-node.json`.
-- **A setting the node refuses at the start is one `error:` line** and exit 2, not a traceback.
+- **A setting the node refuses at the start is one `error:` line** and exit 2, not a traceback. It names
+  the setting, what is allowed and where to change it. In a container it repeats in the log
+  (`docker compose logs`) until the setting is right, because the container keeps restarting.
 
 ### Fixed (mode in front of the compose command)
 

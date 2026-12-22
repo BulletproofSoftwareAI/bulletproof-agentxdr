@@ -34,6 +34,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from . import __version__
+from .config import SettingError
 
 #: OTLP severity numbers (logs data model): INFO, WARN, ERROR.
 OTLP_SEVERITY = {"low": 9, "medium": 13, "high": 17}
@@ -64,7 +65,7 @@ _C1 = re.compile(r"[\x7f-\x9f]")
 _CONTROL = re.compile(r"[\x00-\x20\x7f-\x9f]")
 
 
-class SiemConfigError(ValueError):
+class SiemConfigError(SettingError):
     pass
 
 

@@ -660,9 +660,9 @@ class Plane:
     def open_case(self, title: str, alert_ids: list[str], trace_ids: list[str], note: str | None,
                   caller: TokenEntry) -> dict[str, Any]:
         """Open a case (one signed ``case`` record); KeyError for an unknown alert or session."""
-        alert_ids, trace_ids = list(dict.fromkeys(alert_ids)), list(dict.fromkeys(trace_ids))
         with self._case_lock:
-            self._check_links(alert_ids, trace_ids)
+            self._check_links(alert_ids, trace_ids)  # as sent, so a refusal names the caller's own place
+            alert_ids, trace_ids = list(dict.fromkeys(alert_ids)), list(dict.fromkeys(trace_ids))
             rec = self._case_append({"event": "open", "title": title, "alert_ids": alert_ids,
                                      "trace_ids": trace_ids, "note": note, **self._who(caller)})
             case = case_summary(self._cases[rec["record_id"]])
@@ -1039,14 +1039,15 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         plane = s.plane
         return {"alerts": plane.alerts(max(1, min(limit, 1000)), status)}
 
-    def triage_answer(plane: Plane, ids: list[str], b: TriageBody, caller: TokenEntry) -> dict[str, Any]:
+    def triage_answer(plane: Plane, ids: list[str], b: TriageBody, caller: TokenEntry,
+                      unknown: str | None = None) -> dict[str, Any]:
         note = b.note.strip() if b.note else None
         # Each distinct alert named counts against the token's budget, recorded or not.
         charge_triage(caller, len(set(ids)))
         try:
             return {"triaged": plane.triage(ids, b.status, note or None, caller)}
         except UnknownId as err:
-            raise HTTPException(404, f"no {err.args[0]}; nothing was recorded") from None
+            raise HTTPException(404, f"no {unknown or err.args[0]}; nothing was recorded") from None
 
     @app.post("/v1/alerts/triage")
     def triage_bulk(body: dict, s: Scope = triager) -> dict[str, Any]:
@@ -1059,7 +1060,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def triage_one(alert_id: str, body: dict, s: Scope = triager) -> dict[str, Any]:
         caller, plane = s.caller, s.plane
         b = parse_body(TriageBody, body)
-        return triage_answer(plane, [alert_id], b, caller)
+        return triage_answer(plane, [alert_id], b, caller, unknown="such alert")
 
     @app.get("/v1/holds")
     def holds(limit: int = 100, s: Scope = reader) -> dict[str, Any]:

@@ -1630,7 +1630,7 @@ def test_business_units_are_refused_where_folder_owners_cannot_be_checked(tmp_pa
     single-tenant node still starts."""
     cfg = _cfg(tmp_path)
     add_token(cfg.tokens_path, "ops", ALL_ROLES)
-    monkeypatch.delattr(os, "geteuid")
+    monkeypatch.delattr(os, "geteuid", raising=False)
     TestClient(build_app(cfg))
     add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
     with pytest.raises(ValueError, match="not supported on this platform"):

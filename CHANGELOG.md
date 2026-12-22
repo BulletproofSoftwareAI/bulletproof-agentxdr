@@ -52,6 +52,7 @@ need a contain token with the `responder` role only (see Changed, below).
   requests answered `no alert '<what was sent>'`, so a token pasted into `alert_ids` came
   back in the answer. The answer now gives the place in the list, as in
   `no alert at alert_ids[2]; nothing was recorded`.
+- **An OTel span whose `context` is not an object answers 422.** It answered 500.
 
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 

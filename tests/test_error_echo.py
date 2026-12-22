@@ -4,12 +4,14 @@ for a step-up or pasted into the wrong field.
 Every ``/v1`` route that takes a body is called with a marker put in each place of a valid
 body in turn (each value, each list item, an extra field's name and value at each level),
 as the whole body, and in a body that is not JSON. No answer of 400 or more may hold the
-marker, in its text or its headers. A new body route needs an entry in ``BODIES``.
+marker, in its text or its headers. A new body route needs an entry in ``bodies``.
 """
 
 import copy
+import re
 from typing import Any, Iterator
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,23 +19,42 @@ from agentxdr.auth import add_token
 from agentxdr.config import Config
 from agentxdr.server import build_app
 
-STEP_UP = {"token": "<token>", "reason": "a reason long enough"}
-ROUTER = {"decision_id": "d-1", "agent_class": "agent-a", "category": "agent", "action": "tool_call",
-          "context": {"trace_id": "t-1", "tool": "x"}}
-SPAN = {"trace_id": "t-1", "span_id": "s-1", "name": "execute_tool x", "attributes": {"gen_ai.agent.id": "agent-a"}}
-BODIES: dict[str, Any] = {
-    "/v1/ingest/router": ROUTER,
-    "/v1/check": ROUTER,
-    "/v1/ingest/otel": SPAN,
-    "/v1/alerts/triage": {"status": "acknowledged", "alert_ids": ["a", "b"], "note": "n"},
-    "/v1/alerts/{alert_id}/triage": {"status": "acknowledged", "note": "n"},
-    "/v1/release": {"agent_class": "agent-a", "step_up": STEP_UP},
-    "/v1/memory/rollbacks/{rollback_id}/undo": {"step_up": STEP_UP},
-    "/v1/cases": {"title": "t", "alert_ids": ["a"], "trace_ids": ["t-1"], "note": "n"},
-    "/v1/cases/{case_id}/notes": {"text": "n"},
-    "/v1/cases/{case_id}/links": {"alert_ids": ["a"], "trace_ids": ["t-1"]},
-    "/v1/cases/{case_id}/status": {"status": "closed", "note": "n"},
-    "/v1/console/signout": {"cause": "user"},
+SPAN = {"context": {"trace_id": "trc_1", "span_id": "spn_1"}, "start_time": "2026-12-14T00:00:00Z",
+        "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "upload",
+                       "gen_ai.agent.id": "agent-x", "bulletproof.token_id": "tok_1",
+                       "bulletproof.consequence": "reversible", "bulletproof.sink_trust": "untrusted",
+                       "bulletproof.data_sensitivity": "secret"}}
+ROUTER = {"category": "agent", "type": "tool_call", "source": "router", "timestamp": "2026-12-14T00:00:00Z",
+          "payload": {"kind": "tool_call", "tool": "upload", "agent_id": "agent-x", "consequence": "reversible"}}
+
+
+def bodies(token: str = "", alert: str = "", trace: str = "") -> dict[str, Any]:
+    """A body each route accepts, naming an alert and a session that exist."""
+    step_up = {"token": token, "reason": "a reason long enough"}
+    return {
+        "/v1/ingest/router": ROUTER,
+        "/v1/check": ROUTER,
+        "/v1/ingest/otel": SPAN,
+        "/v1/alerts/triage": {"status": "acknowledged", "alert_ids": [alert, alert], "note": "n"},
+        "/v1/alerts/{alert_id}/triage": {"status": "acknowledged", "note": "n"},
+        "/v1/release": {"agent_class": "agent-a", "step_up": step_up},
+        "/v1/memory/rollbacks/{rollback_id}/undo": {"step_up": step_up},
+        "/v1/cases": {"title": "t", "alert_ids": [alert], "trace_ids": [trace], "note": "n"},
+        "/v1/cases/{case_id}/notes": {"text": "n"},
+        "/v1/cases/{case_id}/links": {"alert_ids": [alert], "trace_ids": [trace]},
+        "/v1/cases/{case_id}/status": {"status": "closed", "note": "n"},
+        "/v1/console/signout": {"cause": "user"},
+    }
+
+
+#: Accepted up to the link, which this node does not have (the linked cases are further down).
+NOT_LINKED = {"/v1/release", "/v1/memory/rollbacks/{rollback_id}/undo"}
+#: Refusals past validation that a changed body must also have reached.
+REACHED = {
+    "/v1/alerts/triage": ["alert_ids[0]", "alert_ids[1]"],
+    "/v1/cases": ["alert_ids[0]", "alert_ids[1]", "trace_ids[0]", "trace_ids[1]"],
+    "/v1/cases/{case_id}/links": ["alert_ids[0]", "alert_ids[1]", "trace_ids[0]", "trace_ids[1]"],
+    "/v1/release": ["step-up"], "/v1/memory/rollbacks/{rollback_id}/undo": ["step-up"],
 }
 
 
@@ -66,26 +87,144 @@ def _body_routes(app) -> set[str]:
     return {r.path for r in app.routes if getattr(r, "dependant", None) and r.dependant.body_params}
 
 
+def _seed(client, token) -> tuple[dict[str, Any], dict[str, str]]:
+    """An alert, its session and an open case; the bodies naming them, and the ids for paths."""
+    h = {"Authorization": f"Bearer {token}"}
+    alert = client.post("/v1/ingest/otel", json=SPAN, headers=h).json()["alert"]
+    assert alert, "the seeding span raised no alert"
+    alert_id = client.get("/v1/alerts", headers=h).json()["alerts"][0]["alert_id"]
+    case = client.post("/v1/cases", json={"title": "t"}, headers=h).json()["case"]["case_id"]
+    return bodies(token, alert_id, "trc_1"), {"alert_id": alert_id, "case_id": case, "rollback_id": "rb_x"}
+
+
 def test_every_route_that_takes_a_body_is_covered(node):
     client, _ = node
-    assert _body_routes(client.app) == set(BODIES)
+    assert _body_routes(client.app) == set(bodies())
 
 
-@pytest.mark.parametrize("path", sorted(BODIES))
+@pytest.mark.parametrize("path", sorted(bodies()))
 def test_no_error_answer_repeats_what_a_body_held(node, path):
     client, token = node
-    url = path.replace("{alert_id}", "rec_x").replace("{case_id}", "rec_x").replace("{rollback_id}", "rb_x")
+    valid, ids = _seed(client, token)
+    url = path.format(**ids)
     headers = {"Authorization": f"Bearer {token}"}
-    refused = 0
+    # The body before any change is accepted, so each change is judged by what it changed.
+    r = client.post(url, json=valid[path], headers=headers)
+    assert r.status_code == (409 if path in NOT_LINKED else 200), r.text
+    answers = []
     # The caller's own token, and a value that looks like nothing the node issues.
     for marker in (token, "SECRET-canary-value"):
-        sent = [dict(json=b) for b in placed(BODIES[path], marker)]
+        sent = [dict(json=b) for b in placed(valid[path], marker)]
         sent += [dict(content=t) for t in ('{"a": "%s"' % marker, marker, '{"%s"}' % marker)]
         sent += [dict(content='{"a": "%s"}' % marker, headers={"Content-Type": "text/plain"})]
         for kw in sent:
             r = client.post(url, **{**kw, "headers": {**headers, **kw.get("headers", {})}})
             assert r.status_code != 500, (path, kw.keys())
             if r.status_code >= 400:
-                refused += 1
+                answers.append(r.text)
                 assert marker not in r.text and marker not in str(r.headers), (path, r.status_code)
-    assert refused, "no request was refused, so nothing was checked"
+    assert answers, "no request was refused, so nothing was checked"
+    for want in REACHED.get(path, []):
+        assert any(want in a for a in answers), f"no refusal reached {want}"
+
+
+@pytest.mark.parametrize("context", ["text", 7, ["a"], None])
+def test_a_span_whose_context_is_not_an_object_is_the_callers_error(node, context):
+    client, token = node
+    r = client.post("/v1/ingest/otel", json={**SPAN, "context": context}, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 422 and r.json()["detail"] == "invalid event: TypeError"
+
+
+def test_a_refusal_names_the_place_the_caller_sent(node):
+    client, token = node
+    valid, ids = _seed(client, token)
+    h = {"Authorization": f"Bearer {token}"}
+    known = ids["alert_id"]
+    for url, extra in (("/v1/cases", {"title": "t"}), (f"/v1/cases/{ids['case_id']}/links", {}),
+                       ("/v1/alerts/triage", {"status": "acknowledged"})):
+        r = client.post(url, json={**extra, "alert_ids": [known, known, "missing"]}, headers=h)
+        assert r.status_code == 404 and r.json()["detail"].startswith("no alert at alert_ids[2];"), (url, r.text)
+    r = client.post("/v1/cases", json={"title": "t", "trace_ids": ["trc_1", "trc_1", "missing"]}, headers=h)
+    assert r.status_code == 404 and r.json()["detail"].startswith("no session at trace_ids[2];")
+    r = client.post("/v1/alerts/missing/triage", json={"status": "acknowledged"}, headers=h)
+    assert r.status_code == 404 and r.json()["detail"] == "no such alert; nothing was recorded"
+
+
+# The caller's input where a body alone does not reach: a linked broker or memory bridge
+# that repeats all it was sent, a case that exists, and path and query values.
+
+MARK = "canary-value-0123456789"
+
+
+def _echo(status: int, asked: list) -> httpx.Client:
+    """An upstream that refuses with everything it received, in each field a refusal may use."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        got = " ".join([request.content.decode(), str(request.url), *request.headers.values()])
+        doc = {"detail": f"step-up required {got}", "error": f"{got}: {got}", "rollback_id": MARK}
+        return httpx.Response(status, json=doc)
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422, 429, 500, 503])
+def test_a_broker_that_repeats_a_release_is_not_repeated(tmp_path, status):
+    asked: list = []
+    cfg = Config(data_dir=tmp_path / "n", mode="enforce", broker_url="http://broker", broker_token=None,
+                 broker_contain_token="contain-credential")
+    mine = add_token(cfg.tokens_path, "ops", ["operator"])
+    client = TestClient(build_app(cfg, broker_client=_echo(status, asked)))
+    client.app.state.plane.responses.link.contained.add(MARK)
+    r = client.post("/v1/release", headers={"Authorization": f"Bearer {mine}"},
+                    json={"agent_class": MARK, "step_up": {"token": mine, "reason": f"{MARK} reason"}})
+    assert r.status_code == 502 and asked, r.text
+    for sent in (MARK, mine, "contain-credential"):
+        assert sent not in r.text and sent not in str(r.headers)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 409, 422, 429, 500, 503])
+def test_a_bridge_that_repeats_an_undo_is_not_repeated(tmp_path, status):
+    asked: list = []
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None,
+                 memory_url="http://bridge", memory_key="bridge-credential", memory_rollback=True)
+    mine = add_token(cfg.tokens_path, MARK, ["operator"])  # the caller's name is sent as the actor
+    client = TestClient(build_app(cfg, memory_client=_echo(status, asked)))
+    client.app.state.plane.responses.memory.rolled_back[MARK] = {"playbook": "p", "record_id": "r"}
+    r = client.post(f"/v1/memory/rollbacks/{MARK}/undo", headers={"Authorization": f"Bearer {mine}"},
+                    json={"step_up": {"token": mine, "reason": f"{MARK} reason"}})
+    assert r.status_code == 502 and asked, r.text
+    for sent in (MARK, mine, "bridge-credential"):
+        assert sent not in r.text and sent not in str(r.headers)
+
+
+def test_a_case_that_exists_repeats_nothing_in_an_error(node):
+    client, mine = node
+    h = {"Authorization": f"Bearer {mine}"}
+    made = client.post("/v1/cases", json={"title": "t"}, headers=h)
+    assert made.status_code == 200, made.text
+    case = made.json()["case"]["case_id"]
+    r = client.post(f"/v1/cases/{case}/links", json={"trace_ids": [MARK]}, headers=h)
+    assert r.status_code == 404 and MARK not in r.text
+    assert client.post(f"/v1/cases/{case}/status", json={"status": "closed"}, headers=h).status_code == 200
+    r = client.post(f"/v1/cases/{case}/notes", json={"text": MARK}, headers=h)
+    assert r.status_code == 409 and MARK not in r.text
+
+
+def test_no_error_answer_repeats_a_path_or_query_value(node):
+    client, mine = node
+    h = {"Authorization": f"Bearer {mine}"}
+    refused = set()
+    for route in client.app.routes:
+        if not getattr(route, "dependant", None):
+            continue
+        url = re.sub(r"\{[^}]+\}", MARK, route.path)
+        for method in route.methods:
+            body = {"json": copy.deepcopy(bodies().get(route.path, {}))} if method == "POST" else {}
+            sent = [{}] + [{p.alias: MARK} for p in route.dependant.query_params]
+            for params in sent:
+                r = client.request(method, url, params=params, headers=h, **body)
+                assert r.status_code != 500, (method, route.path)
+                if r.status_code >= 400:
+                    refused.add((route.path, tuple(params)))
+                    assert MARK not in r.text and MARK not in str(r.headers), (method, route.path, r.text)
+    assert {("/v1/records/{record_id}", ()), ("/v1/cases/{case_id}", ()), ("/v1/feed", ("limit",)),
+            ("/v1/alerts", ("status",))} <= refused

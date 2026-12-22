@@ -134,6 +134,8 @@ def from_otel_span(span: dict[str, Any], emitter: str = "otel") -> AgentEvent:
     op = attrs.get("gen_ai.operation.name", "")
     kind = _OTEL_OP_KIND.get(op, SpanKind.reason)
     ctx = span.get("context", {})
+    if not isinstance(ctx, dict):
+        raise TypeError("a span's context must be an object")
     return AgentEvent(
         trace_id=str(ctx.get("trace_id") or span.get("trace_id") or new_id("trc")),
         span_id=str(ctx.get("span_id") or span.get("span_id") or new_id("spn")),

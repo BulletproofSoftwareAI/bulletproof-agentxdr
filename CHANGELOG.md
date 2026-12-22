@@ -25,8 +25,9 @@ required, and the top-level `reason` moves to `step_up.reason`:
 - **No body works on both versions.** Prepare the callers beforehand, upgrade the node,
   then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
   nothing, and repeats the rejected input, the token included, in that answer. A caller
-  that must work across the upgrade can read `version` from `GET /health`: 0.4.9 or lower
-  takes the old body, the release that carries this note and later ones the new. (A build
+  that must work across the upgrade can read `version` from `GET /health`: 0.4.5 (the
+  first release with this route) to 0.4.9 take the old body, the release that carries this
+  note and later ones the new. (A build
   from main before that release also says 0.4.9 and takes the new body.)
 - After the upgrade an old body is refused and nothing is released: 403 `step-up required`
   without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a

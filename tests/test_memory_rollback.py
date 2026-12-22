@@ -35,7 +35,7 @@ from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMO
                                      MemoryBridgeError, MemoryLinkOff,
                                      MemoryRollback, NotRolledBackHere, bridge_error)
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
-                                        Playbooks, undo_settled)
+                                        Playbooks, reissued_request_id, undo_settled)
 from agentxdr.server import build_app
 
 CATALOG = Catalog.load()
@@ -1476,6 +1476,41 @@ def test_a_conflict_on_a_retire_never_narrowed_is_final_even_after_a_lost_answer
     [step] = retry["steps"]
     assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
     assert r.memory.rolled_back == {} and r.memory.pending == {} and len(fake.retires()) == 2
+
+
+def test_a_reissued_retire_does_not_inherit_the_probe_status_of_the_one_it_replaces():
+    # A narrowed probe is answered Partial (its rollback is known), another undo narrows it again,
+    # and the rest goes under a fresh request_id. That id was never sent with a wider set, so a
+    # conflict on it, even after a lost answer, is final: the rollback it names is not ours.
+    fake = FakeBridge()
+    clock = Clock()
+    r, _, _ = mrunner(fake, clock)
+    x, y, z, w = IDS[:4]
+    a = rb(poison(r, record_id="rec_a", ids=[x]))["rollback_id"]
+    c = rb(poison(r, record_id="rec_c", ids=[z]))["rollback_id"]
+    fake.down = True
+    assert rb(poison(r, record_id="rec_b", ids=[x, y, z, w]))["state"] == "sent"
+    fake.down = False
+    r.undo(a, actor="oncall", reason="restore it")
+    clock.t += BACKOFF_S + 1
+    fake.fail_after = 1
+    [part] = r.retry_pending("enforce")
+    assert part["steps"][0]["error"] == "Partial" and part["steps"][0]["state"] == "answered"
+    assert r.memory.pending["agentxdr:rec_b"]["narrowed"] is True
+    fake.fail_after = None
+    r.undo(c, actor="oncall", reason="restore it")
+    fresh_id, other = reissued_request_id("agentxdr:rec_b", [y, w]), str(uuid.uuid4())
+    fake.request_ids[fresh_id] = ("another predicate", other)
+    fake.rollbacks[other] = {"undone": False, "seq": 0}
+    clock.t += BACKOFF_S + 1
+    fake.lose_answer = {"retire"}
+    [lost] = r.retry_pending("enforce")
+    assert lost["steps"][0]["request_id"] == fresh_id and lost["steps"][0]["state"] == "sent"
+    clock.t += BACKOFF_S + 1
+    [retry] = r.retry_pending("enforce")
+    [step] = retry["steps"]
+    assert step["outcome"] == "failed" and step["error"] == "RequestConflict" and step["pending"] is False
+    assert other not in r.memory.rolled_back and r.memory.pending == {}
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restarted"])

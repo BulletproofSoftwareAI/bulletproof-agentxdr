@@ -745,7 +745,7 @@ class PlaybookRunner:
                 elif extra:
                     del self.memory.pending[req_id]
                     extra["replaces"] = req_id
-                    order = {**order, "ids": kept, "rollback_id": None, "state": INTENDED}
+                    order = {**order, "ids": kept, "rollback_id": None, "state": INTENDED, "narrowed": False}
                     outcome = self._retire(reissued_request_id(req_id, kept), order, retry=True)
                 else:
                     outcome = self._retire(req_id, order, retry=True)

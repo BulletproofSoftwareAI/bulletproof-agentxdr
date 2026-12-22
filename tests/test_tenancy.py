@@ -299,7 +299,7 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
                           (*d.query_params, *d.header_params, *d.cookie_params, *d.body_params) if _renamed(p)}
                 if ((d.request_param_name or d.http_connection_param_name)
                         and not (getattr(d.call, "__module__", "") == server_mod.__name__
-                                 and d.call.__qualname__.startswith(("scoped.<locals>.", "role.<locals>.")))):
+                                 and getattr(d.call, "__qualname__", "").startswith(("scoped.<locals>.", "role.<locals>.")))):
                     names.add(RAW_REQUEST)
                 stack.extend(d.dependencies)
     return names
@@ -515,6 +515,8 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                 for probe in probes:
                     own_before = tenants.get(me.tenant).ledger.head()
                     resp = _call(client, me, method, path, probe)
+                    if resp.status_code == 422:  # refused before the handler ran: it proves nothing
+                        failures.append(f"a probe for {method} {path} is malformed (422): the route never ran")
                     if probe.foreign:
                         if resp.status_code not in REFUSED:
                             failures.append(f"{method} {path} as {me.tenant} answered {other.tenant}'s id with "
@@ -1770,6 +1772,48 @@ def test_negative_control_each_parameter_of_a_keyed_body_must_be_sent(tmp_path, 
         assert sweep(client, seeds, app) == []  # positive control: both sent, nothing leaked
     finally:
         del PROBES[("POST", "/v1/keyed")]
+
+
+def test_negative_control_a_probe_the_route_refuses_as_malformed_fails(tmp_path):
+    """Two probes with one required key each cover both keys between them and run nothing."""
+    from fastapi import Body, Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/both")
+    def both(s=operator, note: str = Body(), record_id: str = Body()):
+        return {"picked": record_id}
+
+    PROBES[("POST", "/v1/both")] = lambda me, o: [Probe(body={"note": "x"}), Probe(body={"record_id": "x"})]
+    try:
+        assert "a probe for POST /v1/both is malformed (422): the route never ran" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/both")]
+
+
+def test_the_mode_is_set_on_the_folder_whose_owner_was_checked(tmp_path, monkeypatch):
+    """The folder is swapped for a link after it was opened, as its owner is being checked."""
+    cfg = _two_tenants(tmp_path)
+    victim, acme = tmp_path / "victim", cfg.data_dir / "tenants" / "acme"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    os.chmod(acme, 0o600)  # readable, so it can be opened; not 0700 yet
+    ino, real = acme.stat().st_ino, os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        if st.st_ino == ino and not acme.is_symlink():
+            os.rename(acme, tmp_path / "moved")
+            os.symlink(victim, acme)
+        return st
+
+    monkeypatch.setattr("agentxdr.config.os.fstat", fstat)
+    cfg.secure_tenant_dir("acme")
+    assert acme.is_symlink() and victim.stat().st_mode & 0o777 == 0o500
+    assert (tmp_path / "moved").stat().st_mode & 0o777 == 0o700
 
 
 def test_a_plane_built_on_its_own_does_not_follow_a_swapped_tenant_folder(tmp_path):

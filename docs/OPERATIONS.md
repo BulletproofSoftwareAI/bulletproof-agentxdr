@@ -410,8 +410,16 @@ and the node's stderr names the file.
   earlier record is damaged, its content is still proven that way: the node starts, and
   `verify-ledger`, which checks every signature, names the record. Keep the
   file, and put back a backup that `verify-ledger` calls intact. A node without business units
-  starts and goes on recording, and `verify-ledger` and the console show the break. A record it
-  cannot read back is left out of its triage, case, verdict and response state.
+  starts on a damaged record and goes on recording; `verify-ledger` and `GET /v1/ledger/verify` show
+  the break. (One exception: a record number changed to the highest possible value leaves no room
+  for a next record, and the start is refused in one line.) Known limits there:
+  - A list that contains a damaged record can answer 500 (`/v1/alerts`, `/v1/holds`, `/v1/verdicts`,
+    `/v1/responses`, `/v1/cases`, `/v1/feed`), and `GET /v1/ledger/export` can end before the last
+    record although it answered 200. The web console loads all these lists at sign-in, so it may not open: use
+    `agentxdr verify-ledger` on the node.
+  - A record the node cannot read back is left out of its triage, case, verdict and response state,
+    as if it had not been written, without a message. In enforce mode an owed freeze whose
+    cancellation is the damaged record can be sent to the broker again.
 - A folder or file of another account: do not repair the files in place, copy them. A copy is a
   new file with no other name, so nothing outside changes owner.
   1. Stop the node.

@@ -60,8 +60,12 @@ need a contain token with the `responder` role only (see Changed, below).
   out of the folder, and the node starts a new one.
 - **A node with business units does not start on a ledger whose chain is broken**, the default
   tenant's included: records put in from another ledger would be served under its owner's name.
-  A node without business units still starts, as before, and shows the break, whatever the damage: a
-  record it cannot read back is left out of the triage, case, verdict and response state.
+  If only the signature of an earlier record is damaged it does start: the later records still prove
+  the content, and `verify-ledger` names the record. A node without business units starts on a
+  damaged record of any kind, goes on recording, and `verify-ledger` and `GET /v1/ledger/verify` show
+  the break. A record it cannot read back is left out of the triage, case, verdict and response state.
+  **Known limit:** a list or feed that contains a damaged record can answer 500, and the web console,
+  which loads them all, may then not open. See "A ledger or folder the node refuses" in `docs/OPERATIONS.md`.
 - **Nodes that start at the same moment on a new data dir keep one node key and one privacy key.**
   Each made its own, and a ledger could be signed with the key that was lost. Key files are now
   written whole, never half. Native Windows has no such lock: run one process at the first start there.

@@ -72,8 +72,8 @@ need care:
 From the first release after 0.4.5, AgentXDR refuses to start when `AGENTXDR_MODE` is
 anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can't leave it
 in shadow while you think it enforces. With any version, check the `mode` that `/health`
-reports after a change. At every start the log has one line with the mode and the places it
-came from, for example `mode: enforce, from AGENTXDR_MODE (in this node's environment)`.
+reports after a change. At every start `agentxdr serve`, which the container runs,
+logs one line with the mode and the places it came from, for example `mode: enforce, from AGENTXDR_MODE (in this node's environment)`.
 
 A refused setting is one `error:` line that names the setting, what is allowed and where to
 change it. A container restarts until the setting is right, so look in `docker compose logs`
@@ -286,29 +286,29 @@ those feeds in the background and runs every step through the same ingest as
   `event-router`.
 
 The last ingested position of each feed is in `<data dir>/feeds.json`, written
-after every page, so a restart neither skips nor repeats rows. A row that cannot
-be read is skipped, counted and logged, and the feed goes on. That is a row that does not parse, holds
-characters no record can carry, or is an agent step with a wrong value. Such rows are reported in groups,
-each with a signed `feed_skip` record and an alert `unreadable_feed_row`:
+after every page, so a restart goes on from there. A step that cannot be read, for example because it does
+not parse or has a value the node refuses, is skipped and logged, and the feed goes on. Rows counted as
+`unreadable` are reported in groups, each with a signed `feed_skip` record and an alert `unreadable_feed_row`:
 
 - The first one is reported at once, with severity `medium`. After that there is at most one summary an
   hour, with the number of rows, the positions of the first five and the last one.
 - 20 or more within 10 minutes are severity `high` and are reported at once, at most once an hour: somebody
   may be blinding the feed on purpose. Look at the rows at their source.
-- These alerts do not depend on `AGENTXDR_ALERT_THRESHOLD`. In the webhook and SIEM queues they only take
-  the first half, so they do not push out a detection.
-- Rows not yet reported survive a restart (they are in `feeds.json`). The log names every row, and
+- These alerts do not depend on `AGENTXDR_ALERT_THRESHOLD`. They are only put in a webhook or SIEM
+  queue that is at most half full.
+- Rows not yet reported survive a restart (they are in `feeds.json`). The log names every one, and
   `/health` shows how many there were since the start.
 
-A sound event of another sender in event-router's log, which uses a name like `origin` or `tool` for
-something else, or whose payload is no object, is no agent step: it is counted as `foreign` and logged,
-with no alert. A row without a usable position is only counted as `skipped`.
+Events in event-router's log that the node does not take for agent steps are counted as `foreign` and
+logged. A row without a usable position is only counted as `skipped`.
 
-Only mapping a row and writing its own record can skip it; any later error holds the feed.
+Only mapping a row and writing its own record can skip it; any later error holds the feed. Some faults
+hold it earlier, for example an answer that does not parse as a whole.
 
 A feed that is down is counted and retried on the next pull, and never stops the node. When the node
-itself cannot finish a step (the ledger does not write, or Memgraph is gone), the feed waits at that row
-and `/health` says `degraded`; the step may then be in the ledger more than once.
+itself cannot finish a step, the feed waits at that row; the step may then be in the ledger more than once.
+`/health` says `degraded`, for example when Memgraph is gone, or `down` when the ledger could not be
+written, for example because the disk is full.
 `GET /v1/stats` shows, per feed, `pulled`, `ingested`, `ignored`, `skipped`,
 `foreign`, `unreadable`, `errors`, `cursor`, `last_error` and `last_unreadable`.
 

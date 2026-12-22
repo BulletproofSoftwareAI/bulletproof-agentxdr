@@ -4,7 +4,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.5.0 — 2026-12-22 — business units, alert export, cases and replay; one rule for the mode
 
 ### Before you upgrade: name the mode in only one place (breaking)
 
@@ -45,7 +45,8 @@ docker compose exec agentxdr cp /data/tokens.yaml /data/tokens-0.4.yaml
 
 With `AGENTXDR_TOKENS_FILE` set, use that path instead of `/data/tokens.yaml`. To go back, put the copy in
 place while the new version still runs, then run the `install.sh` of the release v0.4.9 again.
-Tokens made since the copy are gone then; the ledger stays as it is.
+Tokens made since the copy are gone then, and tokens you removed since are valid again: remove those from
+the file again before you start 0.4.9. The ledger stays as it is.
 
 ```bash
 docker compose exec agentxdr cp /data/tokens-0.4.yaml /data/tokens.yaml
@@ -60,7 +61,7 @@ required, and the top-level `reason` moves to `step_up.reason`:
 ```jsonc
 // 0.4.x
 {"agent_class": "research", "reason": "cleared after review"}
-// from this release
+// from 0.5.0
 {"agent_class": "research",
  "step_up": {"token": "<the caller's own bearer token, again>", "reason": "cleared after review"}}
 ```
@@ -71,8 +72,7 @@ required, and the top-level `reason` moves to `step_up.reason`:
   then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
   nothing, and repeats the rejected input, the token included, in that answer. A caller
   that must work across the upgrade can read `version` from `GET /health`: 0.4.5 (the
-  first release with this route) to 0.4.9 take the old body, the release that carries this
-  note and later ones the new. A build from main since step-up landed (#9) takes the new
+  first release with this route) to 0.4.9 take the old body, 0.5.0 and later the new. A build from main since step-up landed (#9) takes the new
   body whatever version it reports.
 - After the upgrade an old body is refused and nothing is released: 403 `step-up required`
   without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
@@ -80,6 +80,12 @@ required, and the top-level `reason` moves to `step_up.reason`:
 - The role (`operator`) and the success answer are unchanged.
 
 Details: `docs/OPERATIONS.md`, "Step-up on destructive requests".
+
+### Upgrading your own image with Memgraph
+
+Only if you run your own image with the Memgraph driver: move `AGENTXDR_MEMGRAPH_URI` from `.env` to
+`environment:` in `compose.override.yaml` before you update. The new `compose.yaml` ignores the one in
+`.env`, and the node would use its in-memory graph.
 
 ### Upgrading with a broker after 0.4.0: the contain token
 
@@ -96,8 +102,9 @@ broker after 0.3.1; with an older one, upgrade the broker first. Then:
 
 ### Not included: memory rollback
 
-Memory rollback is not included in this release. A poisoned memory write is detected and
-alerted on, as before; `GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo`
+Memory rollback is not included in this release. Memory written from tool content is
+recorded as a detection (`medium`), and an alert follows when that content is read again (`high`), as before;
+`GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo`
 answer 501. No release had it. If you built from main and set `AGENTXDR_MEMORY_ROLLBACK`,
 remove it or set it to `off`: with any other value the node does not start, and says so. Memories
 such a build hid stay hidden, and this version cannot bring them back: undo them before you upgrade.
@@ -115,18 +122,19 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
 - **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
   other way round, without a word. It now counts, and two different modes stop the start (see
   "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
-- At every start the log has one line with the mode and the places it came from.
+- `agentxdr serve`, which the container runs, logs one line at every start: the mode and the places it
+  came from.
 - `install.sh` also reads the mode in `.env` itself and stops when the node would run in the
   other one. Compose does not tell the node about that line when your override and the front
   of the command both name a mode.
 
 ### Fixed (feeds and alert export)
 
-- **An unreadable feed row is skipped, counted and reported; the feed goes on.** The rows are reported in
-  groups: a signed `feed_skip` record and an alert `unreadable_feed_row` when it starts (`medium`), then at
-  most one summary an hour; 20 or more within 10 minutes are `high`. The log names every row, and
-  `/health` and `GET /v1/stats` count them. Events of other senders in event-router's log raise no alert
-  (counter `foreign`). See "Feeds" in `docs/OPERATIONS.md`.
+- **A step in a feed that cannot be read no longer stops the feed.** It is skipped and logged. Rows counted
+  as `unreadable` are reported in groups: a signed `feed_skip` record and an alert `unreadable_feed_row` when
+  it starts (`medium`), then at most one summary an hour; 20 or more within 10 minutes are `high`. `/health`
+  and `GET /v1/stats` count them. Events the node does not take for agent steps are counted as `foreign`. See
+  "Feeds" in `docs/OPERATIONS.md`.
 - A feed that answers again is no longer shown as failed until its next new row.
 - **An alert the OTLP collector rejects counts as failed**, not as sent, and `/health` shows it. A
   collector can answer 200 and say in the body that it took nothing.

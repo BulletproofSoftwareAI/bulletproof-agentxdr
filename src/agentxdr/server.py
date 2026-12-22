@@ -269,9 +269,9 @@ class Plane:
         node_links = tenant == DEFAULT_TENANT
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if not node_links:
-            # 0700 whether new or already there: one tenant's folder names and files are
-            # nobody else's on the host.
-            config.secure_tenant_dir(tenant)
+            # Its folder and files must be its own (no link, no other tenant's file) and its
+            # folder 0700, whether new or already there; checked before anything is opened.
+            config.check_tenant(tenant, start=True)
         if key is not None:
             self.key = key
         elif config.key_path.exists():
@@ -630,13 +630,13 @@ class Plane:
     def _check_links(self, alert_ids: list[str], trace_ids: list[str]) -> None:
         """Every id names an alert record or a session this ledger has seen, or KeyError."""
         with self.ledger.snapshot() as view:
-            for i, aid in enumerate(alert_ids):
+            for aid in dict.fromkeys(alert_ids):  # each id is read once, however often it is named
                 rec = view.get(aid)
                 if rec is None or rec["kind"] != "alert":
-                    raise UnknownId(f"alert at alert_ids[{i}]")
-            for i, tid in enumerate(trace_ids):
+                    raise UnknownId(f"alert at alert_ids[{alert_ids.index(aid)}]")
+            for tid in dict.fromkeys(trace_ids):
                 if not view.exists("trace_id", tid):
-                    raise UnknownId(f"session at trace_ids[{i}]")
+                    raise UnknownId(f"session at trace_ids[{trace_ids.index(tid)}]")
 
     def _case_append(self, payload: dict[str, Any]) -> dict[str, Any]:
         rec = self.ledger.append(CASE_KIND, payload)
@@ -787,10 +787,8 @@ class Tenants:
                  memory_client: httpx.Client | None = None):
         self.config = config
         # Before any plane opens a file; business units are known from the tokens.
-        multi_tenant = any(e.tenant != DEFAULT_TENANT for e in tokens.entries)
-        if multi_tenant:
-            config.require_tenant_support()
-        config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=multi_tenant)
+        config.check_tenant(DEFAULT_TENANT, start=True,
+                            multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
         self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._lock = threading.Lock()
@@ -801,22 +799,10 @@ class Tenants:
         with self._lock:
             plane = self._planes.get(tenant)
             if plane is None:
-                # Its folder and files must be its own: no link, no other tenant's file
-                # (checked before anything is opened).
-                if tenant != DEFAULT_TENANT:
-                    self.config.require_tenant_support()
-                    # A business unit admitted after start (a replaced token store) may be
-                    # this node's first: the default tenant's state is held to the
-                    # multi-tenant rule from now on.
-                    self.config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=True)
-                self.config.check_tenant_paths(tenant)
-                self.config.check_tenant_files_unshared(tenant)
-                if tenant != DEFAULT_TENANT:
-                    # Owner-only (a folder already shown to be its own), then check again:
-                    # nothing can be swapped in between.
-                    self.config.secure_tenant_dir(tenant)
-                    self.config.check_tenant_paths(tenant)
-                    self.config.check_tenant_files_unshared(tenant)
+                # A business unit admitted after start (a replaced token store) may be this
+                # node's first: the default tenant's state is held to the multi-tenant rule
+                # from now on. The plane checks its own.
+                self.config.check_tenant(DEFAULT_TENANT, start=True)
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
             return plane

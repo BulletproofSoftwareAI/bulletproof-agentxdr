@@ -13,6 +13,7 @@ from typing import Any, Iterator
 
 import httpx
 import pytest
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from agentxdr.auth import add_token
@@ -84,8 +85,25 @@ def node(tmp_path):
 
 
 def _body_routes(app) -> set[tuple[str, str]]:
-    return {(m, r.path) for r in app.routes if getattr(r, "dependant", None) and r.dependant.body_params
-            for m in r.methods}
+    # body_field, not dependant.body_params: it counts a body that a dependency declares too.
+    return {(m, r.path) for r in app.routes if getattr(r, "body_field", None) is not None for m in r.methods}
+
+
+def test_a_body_declared_by_a_dependency_counts():
+    app = FastAPI()
+
+    def told(body: dict) -> dict:
+        return body
+
+    @app.post("/through-a-dependency")
+    def through(b: dict = Depends(told)) -> dict:
+        return b
+
+    @app.post("/none")
+    def none() -> None:
+        return None
+
+    assert _body_routes(app) == {("POST", "/through-a-dependency")}
 
 
 def holds(r, text: str) -> bool:

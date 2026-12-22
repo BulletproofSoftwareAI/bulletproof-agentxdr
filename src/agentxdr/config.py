@@ -294,7 +294,31 @@ class Config:
         check_tenant_id(tenant)
         return self.data_dir if tenant == DEFAULT_TENANT else self.tenants_dir / tenant
 
-    def check_tenant_paths(self, tenant: str) -> None:
+    def check_tenant(self, tenant: str, *, multi_tenant: bool = True, start: bool = False) -> None:
+        """The one check of a tenant's folder and files, run before any of them is opened;
+        the node and ``verify-ledger`` both use it, so neither can skip a step or change the
+        order: platform, links and paths, owner, then sharing. ``ValueError`` at the first refusal.
+
+        ``start``: the node is about to use them. Then the tenant's folders must also belong
+        to its account, are made 0700, and are checked again, since nothing can be swapped
+        in after that. Without it nothing is changed, and another account (root, say) may
+        look. The default tenant is held to this only on a node with business units
+        (``multi_tenant``), so a single-tenant node is unchanged."""
+        if tenant == DEFAULT_TENANT and not multi_tenant:
+            return
+        if tenant != DEFAULT_TENANT or start:
+            self._require_tenant_support()
+        self._check_tenant_paths(tenant)
+        if start and tenant != DEFAULT_TENANT:
+            for folder in (self.tenants_dir, self.tenant_dir(tenant)):
+                self._refuse_foreign(folder)
+        self._check_tenant_files_unshared(tenant)
+        if start and tenant != DEFAULT_TENANT:
+            self._secure_tenant_dir(tenant)
+            self._check_tenant_paths(tenant)
+            self._check_tenant_files_unshared(tenant)
+
+    def _check_tenant_paths(self, tenant: str) -> None:
         """Refuse a business unit's state that is not plainly its own: a symbolic link at
         the tenants folder, the tenant's folder or any of its files, a folder that resolves
         anywhere but ``<tenants folder>/<id>``, or (with ``AGENTXDR_STATE_ROOT``) state off the
@@ -313,7 +337,7 @@ class Config:
             check_state_root(root, {"tenant folder": d, **{f"tenant {n}": d / n for n in TENANT_STATE_FILES}})
 
     @staticmethod
-    def require_tenant_support() -> None:
+    def _require_tenant_support() -> None:
         """``ValueError`` where the node cannot tell who owns a folder (native Windows). Run
         before any other tenant check, so nobody is sent to repair files that cannot help."""
         if getattr(os, "geteuid", None) is None:
@@ -321,31 +345,36 @@ class Config:
                              "cannot check who owns a tenant's folder. Run it on Linux or macOS, or without tenants")
 
     @staticmethod
-    def _unreadable(folder: Path, err: OSError) -> ValueError:
+    def _refuse_foreign(folder: Path) -> None:
+        """``ValueError`` if a tenant folder is there and is another account's."""
+        if getattr(os, "geteuid", None) is None:
+            return  # nobody can tell; a tenant is refused before this (_require_tenant_support)
+        try:
+            owner = os.stat(folder, follow_symlinks=False).st_uid
+        except OSError:
+            return  # not there yet, or behind a folder the node cannot read: refused as such
+        if owner != os.geteuid():
+            raise ValueError(f"{folder} belongs to another account; a tenant's folder must belong to the "
+                             f"account the node runs as (check what is in it, then chown it to that account)")
+
+    @classmethod
+    def _unreadable(cls, folder: Path, err: OSError) -> ValueError:
         """The refusal for a tenant folder the node cannot read, with the remedy that fits its owner."""
         try:
-            foreign = os.stat(folder).st_uid != os.geteuid()
-        except OSError:
-            foreign = False
-        if foreign:
-            return ValueError(f"{folder} belongs to another account; a tenant's folder must belong to the "
-                              f"account the node runs as (check what is in it, then chown it to that account)")
+            cls._refuse_foreign(folder)
+        except ValueError as foreign:
+            return foreign
         return ValueError(f"{folder} cannot be read: {err.strerror} (it must be a real folder "
                           f"the node's account can read; mode 0700)")
 
-    def secure_tenant_dir(self, tenant: str) -> None:
+    def _secure_tenant_dir(self, tenant: str) -> None:
         """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
-        other account can swap an entry between the checks and the opening. Run after
-        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow.
+        other account can swap an entry between the checks and the opening.
 
         Each folder is opened first (never through a symbolic link, the tenant's from its
         open parent) and must belong to the account this node runs as; the mode is then set
         on what was opened, so a folder swapped in since the checks is never changed.
-        ``ValueError`` otherwise. Nothing is done for the default tenant, whose folder is the
-        data folder itself."""
-        if tenant == DEFAULT_TENANT:
-            return
-        self.require_tenant_support()
+        ``ValueError`` otherwise."""
         parent: int | None = None
         try:
             for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
@@ -369,7 +398,7 @@ class Config:
             if parent is not None:
                 os.close(parent)
 
-    def check_tenant_files_unshared(self, tenant: str, multi_tenant: bool = True) -> None:
+    def _check_tenant_files_unshared(self, tenant: str) -> None:
         """Refuse a tenant whose folder or state (ledger, SQLite side files, privacy key)
         could be another's:
         - a state file with more than one hard link (another name for it exists somewhere:
@@ -378,12 +407,7 @@ class Config:
           any tenant folder's under ``tenants/`` (one with no tokens left included), the node
           key or the tokens file, which also catches a bind mount, where the link count
           does not rise;
-        - for the default tenant, a state file that is a symbolic link.
-        The default tenant is checked only on a node with business units (``multi_tenant``:
-        decided from the tokens, before any folder exists), so a single-tenant node is
-        unchanged. ``ValueError``. Run before anything is opened."""
-        if tenant == DEFAULT_TENANT and not multi_tenant:
-            return
+        - for the default tenant, a state file that is a symbolic link."""
         mine = self.tenant_dir(tenant)
         dirs: list[tuple[str, Path]] = []
         if tenant != DEFAULT_TENANT:

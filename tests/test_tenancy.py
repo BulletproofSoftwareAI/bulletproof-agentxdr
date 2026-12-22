@@ -1191,16 +1191,22 @@ def test_a_refused_tenant_opens_nothing(tmp_path, monkeypatch):
     os.unlink(acme)
     os.link(cfg.data_dir / "tenants" / "globex" / "ledger.db", acme)
     opened = []
-    real = srv.Plane.__init__
+    for name in ("Ledger", "ContentHasher"):
+        real = getattr(srv, name)
 
-    def spy(self, config, *a, **k):
-        opened.append(k.get("tenant", DEFAULT_TENANT))
-        real(self, config, *a, **k)
+        class Spy(real):
+            def __init__(self, path, *a, **k):
+                opened.append(Path(path).parent.name)
+                super().__init__(path, *a, **k)
 
-    monkeypatch.setattr(srv.Plane, "__init__", spy)
+        if name == "Ledger":
+            monkeypatch.setattr(srv, name, Spy)
+        else:
+            monkeypatch.setattr(real, "load_or_create", classmethod(
+                lambda cls, path, _real=real.load_or_create: (opened.append(Path(path).parent.name), _real(path))[1]))
     with pytest.raises(ValueError, match="has 2 hard links"):
         build_app(cfg)
-    assert "acme" not in opened
+    assert opened and "acme" not in opened
 
 
 def test_existing_tenant_folders_are_made_private(tmp_path):
@@ -1499,14 +1505,14 @@ def test_tenant_folders_are_secured_before_the_identity_checks(tmp_path, monkeyp
     for d in (cfg.data_dir / "tenants", cfg.data_dir / "tenants" / "acme"):
         os.chmod(d, 0o500)  # not 0700: the node must set it first
     seen = []
-    real = Config.check_tenant_files_unshared
+    real = Config._check_tenant_files_unshared
 
     def spy(self, tenant, *a, **kw):
         if tenant == "acme":
             seen.append(os.stat(self.tenant_dir(tenant)).st_mode & 0o777)
         return real(self, tenant, *a, **kw)
 
-    monkeypatch.setattr(Config, "check_tenant_files_unshared", spy)
+    monkeypatch.setattr(Config, "_check_tenant_files_unshared", spy)
     TestClient(build_app(cfg))
     assert seen == [0o500, 0o700]  # checked as found, then again once owner-only
 
@@ -1552,7 +1558,7 @@ def test_the_mode_is_set_on_the_folder_whose_owner_was_checked(tmp_path, monkeyp
         return st
 
     monkeypatch.setattr("agentxdr.config.os.fstat", fstat)
-    cfg.secure_tenant_dir("acme")
+    cfg._secure_tenant_dir("acme")
     assert acme.is_symlink() and victim.stat().st_mode & 0o777 == 0o500
     assert (tmp_path / "moved").stat().st_mode & 0o777 == 0o700
 
@@ -1565,16 +1571,16 @@ def test_a_plane_built_on_its_own_does_not_follow_a_swapped_tenant_folder(tmp_pa
     os.chmod(victim, 0o500)
     os.rename(acme, tmp_path / "moved")
     os.symlink(victim, acme)
-    with pytest.raises(ValueError, match="cannot be opened as a folder"):
+    with pytest.raises(ValueError, match="is a symbolic link"):
         server_mod.Plane(cfg, tenant="acme", key=key)
     assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []
 
 
-def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
+def test_checking_the_default_tenant_changes_nothing(tmp_path):
     cfg = _cfg(tmp_path)
     cfg.data_dir.mkdir(parents=True)
     os.chmod(cfg.data_dir, 0o500)
-    cfg.secure_tenant_dir(DEFAULT_TENANT)
+    cfg.check_tenant(DEFAULT_TENANT, start=True)
     assert list(cfg.data_dir.iterdir()) == [] and cfg.data_dir.stat().st_mode & 0o777 == 0o500
 
 
@@ -1591,13 +1597,14 @@ def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_pat
 
 
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
+@pytest.mark.parametrize("mode", [0o000, 0o100])  # 0o100: its files can be checked, but not listed
 @pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
-def test_an_unreadable_folder_of_another_account_is_refused_with_its_owner(tmp_path, monkeypatch, which):
+def test_an_unreadable_folder_of_another_account_is_refused_with_its_owner(tmp_path, monkeypatch, which, mode):
     """The usual case: another account's folder is 0700, so the node cannot look inside."""
     cfg = _two_tenants(tmp_path)
     folder = cfg.data_dir / which
     foreign, real = folder.stat().st_ino, os.stat
-    os.chmod(folder, 0)
+    os.chmod(folder, mode)
 
     def stat(p, *a, **kw):
         st = real(p, *a, **kw)
@@ -1643,7 +1650,7 @@ def test_a_folder_swapped_for_a_link_after_the_checks_changes_nothing_elsewhere(
     os.rename(folder, tmp_path / "moved")
     os.symlink(victim, folder)
     with pytest.raises(ValueError, match="cannot be opened as a folder"):
-        cfg.secure_tenant_dir("acme")
+        cfg._secure_tenant_dir("acme")
     assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []
 
 
@@ -1665,3 +1672,40 @@ def test_business_units_are_refused_where_folder_owners_cannot_be_checked(tmp_pa
         os.link(ledger, tmp_path / f"other-{ledger.parent.name}")
     with pytest.raises(ValueError, match="not supported on this platform"):
         build_app(cfg)
+
+
+@pytest.mark.parametrize("fault", [None, "unreadable", "linked"])
+def test_verify_ledger_refuses_a_tenant_where_folder_owners_cannot_be_checked(tmp_path, monkeypatch, capsys, fault):
+    """The offline check says so first too, whatever else is wrong with the tenant's files."""
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme"
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    assert cli_main(["verify-ledger", "--tenant", "acme"]) == 0  # control: supported here
+    if fault == "unreadable":
+        os.chmod(acme, 0)
+    elif fault == "linked":
+        os.link(acme / "ledger.db", tmp_path / "other")
+    monkeypatch.delattr(os, "geteuid", raising=False)
+    capsys.readouterr()
+    try:
+        assert cli_main(["verify-ledger", "--tenant", "acme"]) == 2
+        assert "not supported on this platform" in capsys.readouterr().err
+        # The default tenant's ledger still verifies, unless what it may share cannot be read.
+        assert cli_main(["verify-ledger"]) == (2 if fault == "unreadable" else 0)
+    finally:
+        os.chmod(acme, 0o700)
+
+
+def test_verify_ledger_changes_no_mode_and_lets_another_account_look(tmp_path, monkeypatch):
+    """An administrator (root, say) checks a ledger the node's account owns."""
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme"
+    os.chmod(acme, 0o500)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    uid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+    cfg.check_tenant("acme")
+    assert acme.stat().st_mode & 0o777 == 0o500
+    with pytest.raises(ValueError, match="belongs to another account"):
+        cfg.check_tenant("acme", start=True)
+    os.chmod(acme, 0o700)

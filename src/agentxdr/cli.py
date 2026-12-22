@@ -70,12 +70,11 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         print(f"error: --tenant: {err}", file=sys.stderr)
         return 2
     try:
-        config.check_tenant_paths(tenant)
         try:  # as `serve` decides it: from the tokens
             multi = any(e.tenant != DEFAULT_TENANT for e in TokenStore.load_or_empty(config.tokens_path).entries)
         except Exception:  # noqa: BLE001 - unreadable or malformed: `serve` would refuse it
             multi = True  # cannot tell: the stricter rule
-        config.check_tenant_files_unshared(tenant, multi_tenant=multi)
+        config.check_tenant(tenant, multi_tenant=multi)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

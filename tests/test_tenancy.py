@@ -31,13 +31,14 @@ import secrets
 import sqlite3
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, get_args
 
 import httpx
 import pytest
 import yaml
 from fastapi import Request
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 import agentxdr.server as server_mod
 
@@ -260,6 +261,18 @@ def _query_params(app, method: str, path: str) -> set[str]:
 RAW_REQUEST = "raw request"
 
 
+def _is_model(param) -> bool:
+    """True for a query, header or cookie parameter that is a pydantic model: FastAPI reads the
+    model's fields, not the parameter's name, so a probe cannot be matched to it by name."""
+    stack = [param.field_info.annotation]
+    while stack:
+        t = stack.pop()
+        if isinstance(t, type) and issubclass(t, BaseModel):
+            return True
+        stack.extend(get_args(t))
+    return False
+
+
 def _other_inputs(app, method: str, path: str) -> set[str]:
     """Every body, header (but the bearer token) and cookie input the route reads, its
     dependencies' included: a route with any needs a probe that sends them. A raw
@@ -274,8 +287,11 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
                 names |= {f"header {p.alias or p.name}" for p in d.header_params
                           if (p.alias or p.name).lower() != "authorization"}
                 names |= {f"cookie {p.alias or p.name}" for p in d.cookie_params}
+                names |= {f"model {p.name}" for p in (*d.query_params, *d.header_params, *d.cookie_params)
+                          if _is_model(p)}
                 if ((d.request_param_name or d.http_connection_param_name)
-                        and not getattr(d.call, "__qualname__", "").startswith(("scoped.<locals>.", "role.<locals>."))):
+                        and not (getattr(d.call, "__module__", "") == server_mod.__name__
+                                 and d.call.__qualname__.startswith(("scoped.<locals>.", "role.<locals>.")))):
                     names.add(RAW_REQUEST)
                 stack.extend(d.dependencies)
     return names
@@ -459,6 +475,11 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                 for name in sorted(_other_inputs(app, method, path)):
                     if name == RAW_REQUEST:
                         failures.append(f"{method} {path} reads the raw request: declare its inputs as parameters")
+                    elif name.startswith("model "):
+                        failures.append(f"{method} {path} reads its inputs through the {name}: declare each one as a "
+                                        "parameter of its own")
+                    elif name.startswith("body ") and all(pr.body is None for pr in probes):
+                        failures.append(f"the probes for {method} {path} never send its {name} input")
                     elif name.startswith("header ") and name.lower() not in sent_inputs or (
                             name.startswith("cookie ") and name not in sent_inputs):
                         failures.append(f"the probes for {method} {path} never send its {name} input")
@@ -1621,6 +1642,74 @@ def test_negative_control_a_route_that_reads_the_raw_request_fails_the_sweep(tmp
             sweep(client, seed_all(client, tokens), app)
     finally:
         del PROBES[("GET", "/v1/raw")]
+
+
+class _Picks(BaseModel):
+    pick: str | None = None
+
+
+@pytest.mark.parametrize("kind", ["query", "header", "cookie"])
+def test_negative_control_a_route_that_reads_its_inputs_through_a_model_fails_the_sweep(tmp_path, kind):
+    """FastAPI reads the model's fields, so a probe that sends the parameter's name sends nothing."""
+    from fastapi import Cookie, Depends, Header, Query
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = {"query": Query, "header": Header, "cookie": Cookie}[kind]
+    labels_default = source()
+
+    def modelled(s=reader, labels=labels_default):
+        return {"picked": labels.pick}
+
+    modelled.__annotations__["labels"] = _Picks
+    app.get("/v1/modelled")(modelled)
+    sends_the_name = {"query": Probe(query="labels=x"), "header": Probe(headers={"labels": "x"}),
+                      "cookie": Probe(cookies={"labels": "x"})}[kind]
+    PROBES[("GET", "/v1/modelled")] = lambda me, o: [sends_the_name]
+    try:
+        assert "GET /v1/modelled reads its inputs through the model labels: declare each one as a parameter " \
+            "of its own" in sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/modelled")]
+
+
+def test_negative_control_a_probed_route_whose_body_is_never_sent_fails(tmp_path):
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/optional")
+    def optional(body: dict | None = None, s=operator):
+        return {"picked": body}
+
+    PROBES[("POST", "/v1/optional")] = lambda me, o: [Probe()]
+    try:
+        assert "the probes for POST /v1/optional never send its body body input" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/optional")]
+
+
+def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.data_dir.mkdir(parents=True)
+    os.chmod(cfg.data_dir, 0o750)
+    cfg.secure_tenant_dir(DEFAULT_TENANT)
+    assert list(cfg.data_dir.iterdir()) == [] and cfg.data_dir.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
+def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme"
+    os.chmod(acme, 0o300)
+    with pytest.raises(ValueError, match="node's account can read; mode 0700"):
+        build_app(cfg)
+    os.chmod(acme, 0o700)
+    TestClient(build_app(cfg))
 
 
 @pytest.mark.parametrize("which", ["tenants", "acme"])

@@ -8,9 +8,9 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
 
-A script or tool that calls `POST /v1/release` must change its request body before the
-node is upgraded; the console already sends the new one. A step-up is now required, and
-the top-level `reason` moves to `step_up.reason`:
+A script or tool that calls `POST /v1/release` must change its request body together with
+the node upgrade; the console comes with the node and needs nothing. A step-up is now
+required, and the top-level `reason` moves to `step_up.reason`:
 
 ```jsonc
 // 0.4.x
@@ -22,9 +22,13 @@ the top-level `reason` moves to `step_up.reason`:
 
 - `step_up.token` must be the same token as the request's `Authorization` bearer.
   `step_up.reason` is 8 to 500 characters once stripped; 0.4.x also accepted a shorter one or none.
-- An old body is refused and nothing is released: 403 `step-up required` without
-  `step_up`, 422 when `reason` is sent beside it. The class stays frozen, so change
-  callers first. No setting restores the old body.
+- **No body works on both versions.** Prepare the callers beforehand, upgrade the node,
+  then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
+  nothing, and repeats the rejected input, the token included, in that answer. A caller
+  that must work across the upgrade can read `version` from `GET /health` and pick the body.
+- After the upgrade an old body is refused and nothing is released: 403 `step-up required`
+  without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
+  new body, or the console, releases it. No setting restores the old body.
 - The role (`operator`) and the success answer are unchanged.
 
 Details: `docs/OPERATIONS.md`, "Step-up on destructive requests". Brokers after 0.4.0 also

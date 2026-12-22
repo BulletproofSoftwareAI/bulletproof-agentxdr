@@ -320,7 +320,10 @@ class Config:
         Each folder is opened first (never through a symbolic link, the tenant's from its
         open parent) and must belong to the account this node runs as; the mode is then set
         on what was opened, so a folder swapped in since the checks is never changed.
-        ``ValueError`` otherwise."""
+        ``ValueError`` otherwise. Nothing is done for the default tenant, whose folder is the
+        data folder itself."""
+        if tenant == DEFAULT_TENANT:
+            return
         parent: int | None = None
         try:
             for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
@@ -331,8 +334,8 @@ class Config:
                 try:
                     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
                 except OSError as err:
-                    raise ValueError(f"{d} cannot be opened as a folder of this node's own: "
-                                     f"{type(err).__name__}: {err.strerror}") from None
+                    raise ValueError(f"{d} cannot be opened as a folder of this node's own: {err.strerror} "
+                                     f"(it must be a real folder the node's account can read; mode 0700)") from None
                 if parent is not None:
                     os.close(parent)
                 parent = fd

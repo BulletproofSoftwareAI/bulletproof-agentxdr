@@ -111,7 +111,7 @@ def test_these_tests_use_no_shared_port(collector, tcp, udp):
 class Collector:
     """A local OTLP/HTTP collector stand-in: records every POST."""
 
-    def __init__(self, status=200):
+    def __init__(self, status=200, answer=b"{}"):
         self.posts: list[dict] = []
         self.peers: list[int] = []
         outer = self
@@ -123,9 +123,9 @@ class Collector:
                 outer.posts.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
                                     "body": json.loads(body)})
                 self.send_response(status)
-                self.send_header("content-length", "2")
+                self.send_header("content-length", str(len(answer)))
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(answer)
 
             def log_message(self, *a):
                 pass
@@ -902,3 +902,58 @@ def test_two_slow_sinks_share_one_shutdown_deadline(udp):
     t0 = time.monotonic()
     exp.close(timeout_s=0.5)
     assert time.monotonic() - t0 < 0.7  # one deadline for both, not 0.5 s each
+
+
+@pytest.mark.parametrize("answer,sent", [
+    (b'{"partialSuccess": {"rejectedLogRecords": "1", "errorMessage": "no"}}', False),
+    (b'{"partialSuccess": {"rejectedLogRecords": 1}}', False),
+    (b'{"partialSuccess": {"rejectedLogRecords": "0", "errorMessage": "a hint"}}', True),
+    (b'{"partialSuccess": {}}', True), (b'{"partialSuccess": null}', True), (b"{}", True), (b"", True),
+    (b"[]", True), (b"\x0a\x00", True), (b'{"partialSuccess": {"rejectedLogRecords": "many"}}', True)])
+def test_an_alert_the_collector_rejects_counts_as_failed(answer, sent):
+    # OTLP answers 200 and says in the body that it took nothing. Anything else unclear stays "sent".
+    collector = Collector(answer=answer)
+    exp = SiemExporter(otlp_url=collector.url)
+    try:
+        exp.emit(ALERT, _rec(1))
+        exp.drain()
+        assert exp.stats() == ({"siem_otlp_sent": 1} if sent else {"siem_otlp_failed": 1})
+        check, = [c for c in exp.health() if c["name"] == "siem_otlp"]
+        assert check["status"] == ("ok" if sent else "degraded")
+    finally:
+        exp.close()
+        collector.close()
+
+
+@pytest.mark.parametrize("queue", ["webhook", "siem"])
+def test_a_notice_stays_out_of_a_queue_that_is_more_than_half_full(queue):
+    """Only a detection may take the second half: a notice about the feed never costs a detection its place."""
+    from agentxdr.alerts import Alerter
+    from agentxdr.siem import _Sink
+
+    busy, hold, sent, dropped = threading.Event(), threading.Event(), [], []
+
+    def send(what):
+        busy.set()
+        hold.wait(20)
+        sent.append(what)
+
+    if queue == "siem":
+        sink = _Sink("otlp", lambda doc: send(doc["n"]), 10, dropped.append)
+        put, wait = (lambda n, notice=False: sink.put({"n": n}, notice)), sink.join
+    else:
+        alerter = Alerter("high", "http://hook.test", max_queue=10, client=httpx.Client(transport=httpx.MockTransport(
+            lambda r: (send(json.loads(r.content)["payload"]["n"]), httpx.Response(200))[1])))
+        put, wait = (lambda n, notice=False: alerter.emit({"n": n, "trace_id": "t"}, notice)), alerter.drain
+    put(0)
+    assert busy.wait(5)  # the worker holds this one; the queue itself is empty
+    for n in range(1, 6):
+        put(n)
+    put("fits", True)
+    put("too late", True)
+    for n in range(6, 10):
+        put(n)
+    hold.set()
+    wait(20)
+    assert sent == [0, 1, 2, 3, 4, 5, "fits", 6, 7, 8, 9]
+    assert (dropped.count("siem_otlp_dropped") if queue == "siem" else alerter.counters["alerts_dropped"]) == 1

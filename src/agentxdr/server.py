@@ -3,7 +3,7 @@
 Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /health                         public (health/v1: status ok, degraded or down, per-check detail)
   GET  /.well-known/agentxdr-node.json  public
-  GET  /.well-known/agentdr-node.json   public, same document (pre-0.4.0 path, until 0.5.0)
+  GET  /.well-known/agentdr-node.json   public, same document (pre-0.4.0 path, until 0.6.0)
   GET  /console                        public page; it asks for a token
   GET  /console/cases                  the same page, opened on the Cases view
   GET  /console/{app.js,console.css}   public static assets (strict CSP)
@@ -24,8 +24,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
   GET  /v1/playbooks       reader              the loaded response playbooks
   POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
-  GET  /v1/memory/rollbacks  reader            memory rollbacks this node made and holds, and retires owed
-  POST /v1/memory/rollbacks/{id}/undo  operator + step-up  restore what one of this node's rollbacks retired
+  GET  /v1/memory/rollbacks, POST /v1/memory/rollbacks/{id}/undo  501: memory rollback is not available in this version
   GET  /v1/cases           reader              cases (?status= open | closed)
   POST /v1/cases           analyst | operator  open a case from alerts and/or sessions (signed case record)
   GET  /v1/cases/{id}      reader              one case: state, notes, and its timeline from the ledger
@@ -69,13 +68,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger, verify_row, verify_rows
-from .alerts import Alerter
-from .siem import SiemExporter
+from .alerts import Alerter, check_threshold
+from .siem import SiemExporter, check_siem_settings
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
                     timeline_entry)
 from .collector import Collector
-from .collector.feeds import FeedPuller
+from .collector.feeds import ROW_ERRORS, FeedPuller, UnrecordableRow
 from .respond.verdicts import BrokerVerdict
 from .config import Config, normalize_origin
 from .detect import Engine, Judge, detection_dict
@@ -316,9 +315,8 @@ class Plane:
         if node_links and config.broker_url and config.broker_contain_token:
             link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
                                        client=broker_client)
-        # Memory rollback (C2.4) needs both a memory URL and the bridge key; without
-        # them the rollback action records not_acted and the node calls nothing. It is
-        # experimental and off unless AGENTXDR_MEMORY_ROLLBACK=experimental.
+        # Memory rollback (C2.4) is not available in this version: no setting makes
+        # config.memory_rollback true, no shipped playbook names it, and both routes answer 501.
         memory = MemoryLink(enabled=config.memory_rollback)
         if node_links and config.memory_url and config.memory_key:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
@@ -340,7 +338,7 @@ class Plane:
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
-                                verdict=self.record_verdict)
+                                verdict=self.record_verdict, unreadable=self.record_unreadable_rows)
         # The broker and event-router feeds are the operator's: they feed the default tenant.
         if node_links and config.broker_url:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
@@ -386,7 +384,12 @@ class Plane:
         # A freeze an earlier broker outage left owed (no-op unless one is
         # pending and the back-off window has passed).
         self.responses.retry_pending(self.engine.mode())
-        stored, record = self.collector.ingest_event(raw)
+        try:
+            stored, record = self.collector.ingest_event(raw)
+        except ROW_ERRORS as exc:
+            if inline:
+                raise
+            raise UnrecordableRow("the step cannot be recorded") from exc
         self.graph.add_event(stored)
         evaluation = self.engine.evaluate(raw, stored)
         detections = [detection_dict(d) for d in evaluation.detections]
@@ -438,6 +441,24 @@ class Plane:
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
 
+    def record_unreadable_rows(self, feed: str, rows: dict[str, Any], severity: str) -> None:
+        """Sign that feed rows were skipped, and alert, whatever the alert threshold: somebody may send
+        such rows on purpose. ``rows``: ``count``, the ``first`` few, the ``last`` and the ``errors``."""
+        n = rows["count"]
+        note = (f"row {rows['last']} of the feed {feed} could not be read and was skipped" if n == 1 else
+                f"{n} rows of the feed {feed} could not be read and were skipped; the first: "
+                f"{', '.join(map(str, rows['first']))}; the last: {rows['last']}")
+        with self._ingest_lock:
+            record = self.ledger.append("feed_skip", {"feed": feed, **rows})
+            alert = self.alerter.build(
+                record_id=record["record_id"], trace_id=f"feed:{feed}", agent_id="unknown", mode=self.engine.mode(),
+                detections=[{"signal": "unreadable_feed_row", "severity": severity, "maps_to": "feed integrity",
+                             "note": note, "tier": 1,
+                             "catalog_version": self.engine.catalog.version, "tiers": [1]}])
+            alert_record = self.ledger.append("alert", alert)
+            self.alerter.emit(alert, notice=True)
+            self.siem.emit(alert, alert_record, notice=True)
+
     def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
         """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
 
@@ -463,9 +484,12 @@ class Plane:
             checks = self.ledger.find("check", "$.payload.span_id", v.decision_id)
             check_id = checks[0]["record_id"] if checks else None
             holds = self.ledger.find("hold", "$.payload.record_id", check_id) if check_id else []
-            record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
-                                                    "check_candidates": len(checks),
-                                                    "hold_record_id": holds[0]["record_id"] if holds else None})
+            try:
+                record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
+                                                        "check_candidates": len(checks),
+                                                        "hold_record_id": holds[0]["record_id"] if holds else None})
+            except ROW_ERRORS as exc:
+                raise UnrecordableRow("the verdict cannot be recorded") from exc
             self._verdicts_seen.add(v.broker_record_id)
             self.engine.counters["verdict_" + v.verdict] += 1
             return record
@@ -553,7 +577,11 @@ class Plane:
                                "detail": f"last pull failed ({f['last_error']})"
                                          + (f"; cursor {f['cursor']}" if counts else "")})
             else:
-                checks.append({"name": label, "status": "ok", "detail": f"cursor {f['cursor']}" if counts else "pulling"})
+                n = f["unreadable"]
+                skipped = "" if not n else (f"; {n} unreadable row{'s' * (n > 1)} skipped, last at {f['last_unreadable']}"
+                                            if counts else "; unreadable rows skipped")
+                checks.append({"name": label, "status": "ok",
+                               "detail": (f"cursor {f['cursor']}" if counts else "pulling") + skipped})
         link = self.responses.link
         if not link.configured:
             checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
@@ -569,7 +597,7 @@ class Plane:
         memory = self.responses.memory
         if not memory.enabled:
             checks.append({"name": "memory_rollback", "status": "off",
-                           "detail": "experimental, off (AGENTXDR_MEMORY_ROLLBACK=experimental turns it on)"})
+                           "detail": "not available in this version"})
         elif not memory.configured:
             checks.append({"name": "memory_rollback", "status": "off", "detail": "not configured (no memory link)"})
         elif memory.last_ok is False:
@@ -885,12 +913,22 @@ def scoped(*allowed: str):
     return dep
 
 
+def check_settings(config: Config) -> None:
+    """Refuse the settings :meth:`Config.from_env` does not check itself. ``install.sh`` asks this too."""
+    check_threshold(config.alert_threshold)
+    check_siem_settings(config)
+    if config.memgraph_uri:
+        from .graph.memgraph import require_driver
+        require_driver()
+
+
 def build_app(config: Config | None = None, tokens: TokenStore | None = None,
               broker_client: httpx.Client | None = None, memory_client: httpx.Client | None = None) -> FastAPI:
     config = config or Config.from_env()
     # The same AGENTXDR_STATE_ROOT check as `agentxdr serve`, before any state is opened, so
     # starting this as a Uvicorn factory (agentxdr.server:build_app) cannot skip it.
     config.check_state_paths()
+    check_settings(config)  # a refused setting stops the node before it makes a key or a ledger
     # Fail-closed: with no tokens file, no token authenticates.
     tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
     tenants = Tenants(config, tokens, broker_client=broker_client, memory_client=memory_client)
@@ -1021,7 +1059,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/.well-known/agentxdr-node.json")
-    @app.get("/.well-known/agentdr-node.json")  # pre-0.4.0 path, kept until 0.5.0
+    @app.get("/.well-known/agentdr-node.json")  # pre-0.4.0 path, kept until 0.6.0
     def node() -> dict[str, Any]:
         # Every tenant's ledger is signed with this one node key.
         return {"component": "agentxdr", "version": __version__, "public_key": default_plane.key.public_hex()}
@@ -1247,10 +1285,15 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
 
+    def memory_rollback_or_501() -> None:
+        if not config.memory_rollback:
+            raise HTTPException(501, "memory rollback is not available in this version")
+
     @app.get("/v1/memory/rollbacks")
     def memory_rollbacks(s: Scope = reader) -> dict[str, Any]:
         """Memory rollbacks this node made and has not undone (what undo can restore here), and
         retires still owed after a bridge failure; rebuilt from the ledger at start (C2.4)."""
+        memory_rollback_or_501()
         plane = s.plane
         held, owed = plane.responses.memory_snapshot()
         return {"memory_link": plane.responses.memory.configured,
@@ -1261,6 +1304,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.post("/v1/memory/rollbacks/{rollback_id}/undo")
     def undo_rollback(rollback_id: str, body: dict, s: Scope = operator) -> dict[str, Any]:
+        memory_rollback_or_501()
         caller, plane = s.caller, s.plane
         # A human's call, with step-up, like a release: restore at the memory bridge what one of
         # this node's rollbacks retired, recorded as a signed response naming the caller and reason.
@@ -1274,8 +1318,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             raise HTTPException(409, "not rolled back by this node; undo a rollback made elsewhere "
                                      "at the memory bridge") from None
         except MemoryRollbackOff:
-            raise HTTPException(409, "memory rollback is off: it is experimental and undo runs only with "
-                                     "AGENTXDR_MEMORY_ROLLBACK=experimental") from None
+            raise HTTPException(409, "memory rollback is off") from None
         except MemoryLinkOff:
             raise HTTPException(409, "memory link not configured (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY)") from None
         except MemoryBridgeError as err:

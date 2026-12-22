@@ -1,4 +1,5 @@
-"""C2.4: memory rollback as a response playbook action.
+"""C2.4: memory rollback as a response playbook action. Not available in this version: no
+setting and no shipped playbook reaches this code (test_memory_rollback_unavailable.py).
 
 A memory write sourced from tool content (``memory_poisoning`` on a ``memory_write``
 step) retires the memory ids that write names, through the memory governance
@@ -37,10 +38,10 @@ from agentxdr.respond.memory import (MEMORY_ACCESS_DENIED, MEMORY_NO_GRANT, MEMO
 from agentxdr.respond.playbooks import (ACTIONS, BACKOFF_S, Link, MemoryLink, PlaybookError, PlaybookRunner,
                                         Playbooks, undo_settled)
 from agentxdr.server import build_app
+from rollback_playbooks import PB, with_rollback
 
 CATALOG = Catalog.load()
-PLAYBOOKS = Playbooks.load(CATALOG)
-PB = "rollback-memory-poisoning"
+PLAYBOOKS = with_rollback(CATALOG)
 CREDENTIAL = "EXAMPLE-bridge-credential"  # a fixture, not a real key
 OTHER_CREDENTIAL = "EXAMPLE-other-credential"
 IDS = [str(uuid.UUID(int=i + 1)) for i in range(5)]
@@ -55,6 +56,11 @@ OPS = {"retire": ({"operation", "predicate", "actor", "reason"}, {"dry_run", "ma
        "undo": ({"operation", "rollback_id", "actor"}, set()),
        "get": ({"operation", "rollback_id"}, set()),
        "list": ({"operation"}, {"limit"})}
+
+
+@pytest.fixture(autouse=True)
+def _nodes_with_the_rollback_playbook(monkeypatch):
+    monkeypatch.setattr("agentxdr.server.Playbooks.load", with_rollback)
 
 
 class FakeBridge:
@@ -223,7 +229,7 @@ def mrunner(fake=None, clock=None, link=True, enabled=True):
         return {"record_id": f"rec_{len(records)}"}
 
     counters = defaultdict(int)
-    memory = MemoryLink(enabled=enabled)  # AGENTXDR_MEMORY_ROLLBACK=experimental unless a test turns it off
+    memory = MemoryLink(enabled=enabled)  # on, which no setting does, unless a test turns it off
     if link:
         memory.client = MemoryRollback("http://memory", CREDENTIAL, client=(fake or FakeBridge()).client())
     return (PlaybookRunner(PLAYBOOKS, Link(), append, counters, clock=clock or Clock(), memory=memory),
@@ -254,8 +260,7 @@ def test_actions_are_alert_rollback_contain_in_order_of_force():
     assert ACTIONS == ("alert", "rollback", "contain")
 
 
-def test_playbooks_version_3_rolls_back_memory_poisoning_and_still_covers_the_catalog():
-    assert PLAYBOOKS.version == 3
+def test_the_rollback_playbook_answers_memory_poisoning_and_the_catalog_stays_covered():
     pb = {p.id: p for p in PLAYBOOKS.playbooks}
     assert "alert-memory-poisoning" not in pb
     assert pb[PB].signals == ("memory_poisoning",) and pb[PB].actions == ("alert", "rollback")
@@ -1580,18 +1585,7 @@ def test_a_reconciled_step_recorded_with_no_ids_replays_its_target_as_candidates
     assert r.memory.guard_ids("rb_old") == {canonical_id(y)}
 
 
-# -- experimental: off unless AGENTXDR_MEMORY_ROLLBACK=experimental -----------------
-
-
-def test_the_setting_turns_rollback_on_only_when_it_is_experimental(monkeypatch):
-    monkeypatch.delenv("AGENTDR_MEMORY_ROLLBACK", raising=False)
-    monkeypatch.delenv("AGENTXDR_MEMORY_ROLLBACK", raising=False)
-    assert Config.from_env().memory_rollback is False and MemoryLink().enabled is False
-    for value in ("", "on", "true", "1", "Experimental", " experimental"):
-        monkeypatch.setenv("AGENTXDR_MEMORY_ROLLBACK", value)
-        assert Config.from_env().memory_rollback is False, value
-    monkeypatch.setenv("AGENTXDR_MEMORY_ROLLBACK", "experimental")
-    assert Config.from_env().memory_rollback is True
+# -- off, as every node of this version is -------------------------------------------
 
 
 def test_off_the_playbook_records_not_acted_and_calls_no_bridge():
@@ -1614,7 +1608,6 @@ def test_a_node_left_at_the_default_never_calls_the_bridge(tmp_path, monkeypatch
     feed(c, _write(IDS[:2]))
     assert node_rb(c, {"auditor": auditor})[0]["why"] == ["memory_rollback_off"] and fake.requests == []
     assert health(c)["memory_rollback"]["status"] == "off"
-    assert "AGENTXDR_MEMORY_ROLLBACK" in health(c)["memory_rollback"]["detail"]
 
 
 def test_off_owed_retires_replay_but_are_not_sent(tmp_path, monkeypatch):
@@ -1628,21 +1621,17 @@ def test_off_owed_retires_replay_but_are_not_sent(tmp_path, monkeypatch):
     assert set(plane.responses.memory.pending) == {f"agentxdr:{rid}"}  # the ledger still replays
     c2.post("/v1/ingest/router", json=_write(span="spn_other", kind="tool_call"), headers=H(t2["ingest"]))
     assert len(fake.retires()) == 1 and set(plane.responses.memory.pending) == {f"agentxdr:{rid}"}
-    owed = c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).json()["owed"]
-    assert [o["request_id"] for o in owed] == [f"agentxdr:{rid}"]
+    assert c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).status_code == 501
 
 
-def test_off_the_console_undo_is_refused_and_the_list_stays_readable(tmp_path, monkeypatch):
+def test_off_the_undo_and_the_list_are_not_available_and_change_nothing(tmp_path, monkeypatch):
     c, t, fake = node(tmp_path, monkeypatch)
     feed(c, _write(IDS[:2]))
     rid = node_rb(c, t)[0]["rollback_id"]
     c2, t2, _ = node(tmp_path, monkeypatch, fake=fake, tag="-2", rollback=False)
     before = len(responses(c2, t2))
-    listing = c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).json()
-    assert [h["rollback_id"] for h in listing["held"]] == [rid]
-    r = _undo(c2, rid, t2["operator"])
-    assert r.status_code == 409 and "memory rollback is off" in r.json()["detail"]
-    assert "AGENTXDR_MEMORY_ROLLBACK=experimental" in r.json()["detail"]
+    assert c2.get("/v1/memory/rollbacks", headers=H(t2["auditor"])).status_code == 501
+    assert _undo(c2, rid, t2["operator"]).status_code == 501
     assert not [b for _, _, b in fake.requests if b and b.get("operation") == "undo"]
     assert len(responses(c2, t2)) == before and fake.held(rid) == IDS[:2]
     assert rid in c2.app.state.plane.responses.memory.rolled_back

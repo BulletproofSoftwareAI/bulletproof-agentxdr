@@ -7,20 +7,15 @@
 #
 #   alert     record that the step was alerted on (or that its detections were
 #             below AGENTXDR_ALERT_THRESHOLD); runs in every deployment
-#   rollback  retire, at the memory governance bridge (POST /memory/rollback),
-#             exactly the memory ids a poisoned memory_write step names
-#             (bulletproof.memory_ids); never by time window or source. It is
-#             reversible: an operator's undo restores the same id set. Only
-#             acts in enforce mode with AGENTXDR_MEMORY_URL and
-#             AGENTXDR_MEMORY_KEY set; otherwise it is recorded as not acted.
+#   rollback  memory rollback: not available in this version, and named by no playbook
 #   contain   freeze the caller's agent class at the authz broker
 #             (POST /v1/freeze). Only acts in enforce mode with
 #             AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN set;
 #             otherwise it is recorded as would_contain / not acted, so a
 #             standalone node is alert-only.
 #
-# Order of force: alert, rollback (reversible), contain (not). The rest of the
-# PRD's ladder (revoke, quarantine) arrives with the tasks that build it; an
+# Order of force: alert, contain. The rest of the
+# PRD's ladder (memory rollback, revoke, quarantine) arrives with the tasks that build it; an
 # action name this version cannot run is refused when the file loads, never
 # skipped silently. Human step-up (C2.5) is the broker's escalation, recorded
 # from its feed, not an action here.
@@ -40,10 +35,9 @@
 # and goal_drift (PRD: "freeze session") are alert-only: a loop threshold or an
 # LLM judge verdict is not trusted to freeze an identity on its own. The
 # delegation-abuse rows (C3.1) are alert-only for the same reason as the cascade:
-# a delegation edge can be asserted by any ingest caller. memory_poisoning rolls
-# back (C2.4) only on the write itself: the ids that step names, from an
-# attributable writer; a recall of a tainted write (memory_read) alerts only.
-version: 3
+# a delegation edge can be asserted by any ingest caller. memory_poisoning is
+# alert-only.
+version: 4
 playbooks:
   - id: contain-exfiltration
     signals: [exfiltration]
@@ -75,10 +69,10 @@ playbooks:
     actions: [alert]
     description: Judge-raised; alert-only until judge verdicts are trusted to freeze.
 
-  - id: rollback-memory-poisoning
+  - id: alert-memory-poisoning
     signals: [memory_poisoning]
-    actions: [alert, rollback]
-    description: A memory write sourced from tool content. Retire the memory ids that write names (undo restores them).
+    actions: [alert]
+    description: A memory write sourced from tool content.
 
   - id: alert-runaway-loop
     signals: [runaway_loop]

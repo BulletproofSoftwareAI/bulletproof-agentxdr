@@ -106,7 +106,8 @@ def placed(body: Any, marker: str) -> Iterator[Any]:
 @pytest.fixture()
 def node(tmp_path):
     cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None,
-                 triage_per_minute=0, case_writes_per_minute=0)
+                 triage_per_minute=0, case_writes_per_minute=0,
+                 memory_rollback=True)  # else its undo route answers 501 to everything, whatever it is sent
     # Every role, so each request gets as far into its route as its body allows.
     token = add_token(cfg.tokens_path, "ops", ["ingest", "auditor", "analyst", "operator"])
     return TestClient(build_app(cfg), raise_server_exceptions=False), token

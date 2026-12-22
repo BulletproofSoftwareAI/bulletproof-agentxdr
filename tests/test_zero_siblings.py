@@ -108,8 +108,9 @@ def test_a_sibling_setting_counts_even_empty_or_under_the_old_name(tmp_path, nam
     assert f"zero-siblings: {name} is set" in out
 
 
-# Config.from_env settings that are the node's own and reach no other service.
-NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "MODE", "ALERT_THRESHOLD",
+# Config.from_env settings that are the node's own and reach no other service. The mode is one too;
+# config.mode_from_env reads it from every place itself (tests/test_compose_mode.py).
+NODE_LOCAL = {"STATE_ROOT", "DATA_DIR", "TOKENS_FILE", "ALERT_THRESHOLD",
               "CONSOLE_IDLE_MINUTES", "CONSOLE_ORIGINS"}
 
 

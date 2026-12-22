@@ -1,11 +1,14 @@
 """Runtime configuration, from environment with safe defaults.
 
 Each AGENTXDR_<NAME> below is also read as AGENTDR_<NAME> (the pre-0.4.0 name)
-when the new one is unset; that fallback is removed in 0.5.0.
+when the new one is unset; that fallback is removed in 0.6.0.
 
 AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
                     or ./.agentdr when only that one exists)
 AGENTXDR_MODE       shadow | enforce (default shadow)
+AGENTXDR_COMPOSE_MODE, AGENTXDR_COMPOSE_OLD_MODE  set by the standalone compose file only:
+                    AGENTXDR_MODE and AGENTDR_MODE as named in front of the compose command,
+                    else in .env. Places that name different modes are refused at startup
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
 AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
@@ -14,16 +17,8 @@ AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
                     but its unfreeze needs a step-up AgentXDR cannot send, so release
                     fails; operator on 0.3.1 and older. Unset = alert-only; with it,
                     the broker URL and enforce mode, playbooks can freeze an agent
-AGENTXDR_MEMORY_URL    the memory governance bridge base url (its POST
-                    /memory/rollback, from bulletproof-memory) for the rollback
-                    playbook action (unset = rollback off)
-AGENTXDR_MEMORY_KEY    the bridge's x-api-key: a principal with the read and rollback grants.
-                    Unset = rollback off; with it, the memory URL and enforce
-                    mode, playbooks can retire the memory ids a poisoned write names
-AGENTXDR_MEMORY_ROLLBACK  experimental turns the memory rollback on (it is
-                    experimental); any other value or unset = off: the rollback
-                    action records not_acted and no retire, owed retry or undo
-                    reaches the bridge (existing records still replay)
+AGENTXDR_MEMORY_ROLLBACK  memory rollback is not available in this version: unset
+                    or off; any other value is refused at startup
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
@@ -79,22 +74,96 @@ DEFAULT_CASE_WRITES_PER_MINUTE = 120
 TENANT_STATE_FILES = ("ledger.db", "ledger.db-wal", "ledger.db-shm", "ledger.db-journal", "privacy.key")
 
 
-def parse_mode(value: str | None) -> str:
+#: Ends every line about a refused setting: often the log is all the operator sees.
+WHERE_TO_CHANGE = ("Change it in the settings file (.env beside compose.yaml) or wherever this node gets its "
+                   "environment, then start it again.")
+
+
+class SettingError(ValueError):
+    """A setting the node refuses. The message names it and what is allowed; the CLI adds where to change it."""
+
+
+def _named(name: str) -> str:
+    """The variable :func:`_env` takes ``name`` from, so a message names the one that is set."""
+    old = f"AGENTDR_{name}"
+    return old if os.environ.get(old) and not os.environ.get(f"AGENTXDR_{name}") else f"AGENTXDR_{name}"
+
+
+def _seconds(name: str, value: str) -> float:
+    try:
+        return float(value)
+    except ValueError:
+        raise SettingError(f"{_named(name)} must be a number of seconds, not {value!r}") from None
+
+
+def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
     """``shadow`` or ``enforce``; empty = shadow. Anything else is refused, so a typo
     never leaves AgentXDR watching only while the operator believes it enforces."""
     mode = (value or "").strip().lower() or "shadow"
     if mode not in ("shadow", "enforce"):
-        raise ValueError(f"AGENTXDR_MODE must be shadow or enforce, not {value!r}")
+        raise SettingError(f"{name} must be shadow or enforce, not {value!r}")
     return mode
+
+
+def mode_and_places() -> tuple[str, list[str]]:
+    """The mode, and the places that name it (none = the default). Every place counts, under the current name and the pre-0.4.0 one.
+
+    One rule: places that name different modes are refused, and so is a name that was emptied
+    while another place sets a mode. None wins without a word, not the current name either.
+
+    The standalone compose file hands over what stands in front of its command, or else in
+    ``.env``, as ``AGENTXDR_COMPOSE_MODE`` (current name) and ``AGENTXDR_COMPOSE_OLD_MODE``. The
+    names themselves reach the container from an override, or else from ``.env``. So ``.env`` under
+    both others is not seen, nor is an empty variable in the shell."""
+    env = os.environ
+    front = "in front of the compose command, or else in .env"
+    inside = ("in compose.override.yaml or an env_file it names, or else in .env" if "AGENTXDR_COMPOSE_MODE" in env
+              else "in this node's environment")
+    places = [("AGENTXDR_MODE", env.get("AGENTXDR_COMPOSE_MODE") or None, front),
+              ("AGENTDR_MODE", env.get("AGENTXDR_COMPOSE_OLD_MODE") or None, front),
+              ("AGENTXDR_MODE", env.get("AGENTXDR_MODE"), inside), ("AGENTDR_MODE", env.get("AGENTDR_MODE"), inside)]
+    found = [(name, parse_mode(value, name) if value.strip() else "empty", where)
+             for name, value, where in places if value is not None]
+    named = [p for p in found if p[1] != "empty"]
+    if not named:
+        return "shadow", []
+    other = next((p for p in found if p[1] != named[0][1]), None)
+    if other is not None:
+        said = [f"{name} is {value} ({where})" for name, value, where in (named[0], other)]
+        raise SettingError(f"two different modes: {said[0]}, and {said[1]}. Name the mode in only one of these places")
+    return named[0][1], [f"{name} ({where})" for name, _, where in named]
+
+
+def mode_from_env() -> str:
+    """The mode by the rule of :func:`mode_and_places`."""
+    return mode_and_places()[0]
+
+
+def mode_line() -> str:
+    """The log line of every start: the mode and where it came from, no other setting."""
+    mode, places = mode_and_places()
+    return f"mode: {mode}, from {' and '.join(places)}" if places else f"mode: {mode} (the default; no place names a mode)"
+
+
+def refuse_memory_rollback(value: str | None) -> bool:
+    """Memory rollback is not available in this version: always False, and any value but
+    empty or ``off`` is refused, so nobody believes it runs."""
+    if (value or "").strip().lower() not in ("", "off"):
+        raise SettingError(f"memory rollback is not available in this version: remove {_named('MEMORY_ROLLBACK')} "
+                           f"or set it to off (it is {value!r})")
+    return False
 
 
 def parse_idle_minutes(value: str | None) -> int:
     """Whole minutes to seconds; empty = the default, 0 turns idle sign-out off, at most 24 hours."""
     if value is None or value.strip() == "":
         return DEFAULT_CONSOLE_IDLE_S
-    minutes = int(value)
+    try:
+        minutes = int(value)
+    except ValueError:
+        minutes = -1
     if not 0 <= minutes <= 1440:
-        raise ValueError("AGENTXDR_CONSOLE_IDLE_MINUTES must be 0 to 1440")
+        raise SettingError(f"{_named('CONSOLE_IDLE_MINUTES')} must be a whole number from 0 to 1440, not {value!r}")
     return minutes * 60
 
 
@@ -113,19 +182,24 @@ def normalize_origin(scheme: str, netloc: str) -> str:
 def parse_origins(value: str | None) -> frozenset[str]:
     """Comma-separated exact origins (scheme://host[:port]), no paths."""
     out = set()
-    for item in (value or "").split(","):
+    for n, item in enumerate((value or "").split(","), 1):
         item = item.strip()
         if not item:
             continue
-        parts = urlsplit(item)
+        bad = SettingError(f"{_named('CONSOLE_ORIGINS')} must be origins (scheme://host[:port], http or https, no "
+                           f"path) separated by commas; entry {n} is not")
+        try:
+            parts = urlsplit(item)
+        except ValueError:
+            raise bad from None
         if parts.scheme not in ("http", "https") or not parts.netloc or parts.path or parts.query or parts.fragment:
-            raise ValueError(f"not an origin (scheme://host[:port]): {item!r}")
+            raise bad
         out.add(normalize_origin(parts.scheme, parts.netloc))
     return frozenset(out)
 
 
 def _env(name: str, default: str | None = None) -> str | None:
-    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``.
+    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.6.0), else ``default``.
 
     An empty value counts as unset: the standalone compose file passes every setting as
     ``${AGENTXDR_<name>:-}``, so a setting the operator left out arrives empty. It must
@@ -286,7 +360,7 @@ class Config:
     broker_contain_token: str | None = None
     memory_url: str | None = None
     memory_key: str | None = field(default=None, repr=False)  # can retire any memory at the bridge (read + rollback grants)
-    memory_rollback: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental only; off by default
+    memory_rollback: bool = False  # not available in this version: no setting turns it on (tests of the code do)
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
     export_min_interval_s: float = 10.0
@@ -539,13 +613,13 @@ class Config:
         tokens_file = _env("TOKENS_FILE")
         return cls(
             data_dir=Path(data_dir) if data_dir else _default_data_dir(),
-            mode=parse_mode(_env("MODE")),
+            mode=mode_from_env(),
             broker_url=_env("BROKER_URL"),
             broker_token=_env("BROKER_TOKEN"),
             tokens_file=Path(tokens_file) if tokens_file else None,
             judge_url=_env("JUDGE_URL") or None,
             judge_model=_env("JUDGE_MODEL", "llama3.2"),
-            judge_timeout_s=float(_env("JUDGE_TIMEOUT_S", "20")),
+            judge_timeout_s=_seconds("JUDGE_TIMEOUT_S", _env("JUDGE_TIMEOUT_S", "20")),
             memgraph_uri=_env("MEMGRAPH_URI") or None,
             memgraph_user=_env("MEMGRAPH_USER") or None,
             memgraph_password=_env("MEMGRAPH_PASSWORD") or None,
@@ -559,11 +633,11 @@ class Config:
             siem_syslog_ca_file=_env("SIEM_SYSLOG_CA_FILE") or None,
             router_url=_env("ROUTER_URL") or None,
             router_token=_env("ROUTER_TOKEN") or None,
-            feed_interval_s=float(_env("FEED_INTERVAL_S", "5")),
+            feed_interval_s=_seconds("FEED_INTERVAL_S", _env("FEED_INTERVAL_S", "5")),
             broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
             memory_url=_env("MEMORY_URL") or None,
             memory_key=_env("MEMORY_KEY") or None,
-            memory_rollback=_env("MEMORY_ROLLBACK") == "experimental",
+            memory_rollback=refuse_memory_rollback(_env("MEMORY_ROLLBACK")),
             console_idle_s=parse_idle_minutes(_env("CONSOLE_IDLE_MINUTES")),
             console_origins=parse_origins(_env("CONSOLE_ORIGINS")),
         )

@@ -34,6 +34,8 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from . import __version__
+from .alerts import room_for_notice
+from .config import SettingError
 
 #: OTLP severity numbers (logs data model): INFO, WARN, ERROR.
 OTLP_SEVERITY = {"low": 9, "medium": 13, "high": 17}
@@ -64,7 +66,7 @@ _C1 = re.compile(r"[\x7f-\x9f]")
 _CONTROL = re.compile(r"[\x00-\x20\x7f-\x9f]")
 
 
-class SiemConfigError(ValueError):
+class SiemConfigError(SettingError):
     pass
 
 
@@ -354,8 +356,10 @@ class _Sink:
         self._thread = threading.Thread(target=self._worker, name=f"agentxdr-siem-{name}", daemon=True)
         self._thread.start()
 
-    def put(self, doc: dict[str, Any]) -> None:
+    def put(self, doc: dict[str, Any], notice: bool = False) -> None:
         try:
+            if notice and not room_for_notice(self._q):
+                raise queue.Full
             self._q.put_nowait(doc)
         except queue.Full:
             self._count(f"siem_{self.name}_dropped")
@@ -463,17 +467,23 @@ class SiemExporter:
         with self._lock:
             return dict(self.counters)
 
-    def emit(self, alert: dict[str, Any], record: dict[str, Any]) -> None:
+    def emit(self, alert: dict[str, Any], record: dict[str, Any], notice: bool = False) -> None:
         """Queue one alert on each sink (``record``: its signed ledger record). A no-op when off."""
         if not self._sinks:
             return
         doc = export_document(alert, record)
         for sink in self._sinks.values():
-            sink.put(doc)
+            sink.put(doc, notice)
 
     def _send_otlp(self, doc: dict[str, Any]) -> None:
         assert self._client is not None and self.otlp_url is not None
-        self._client.post(self.otlp_url, json=otlp_body(doc, self._host), headers=self._headers).raise_for_status()
+        r = self._client.post(self.otlp_url, json=otlp_body(doc, self._host), headers=self._headers).raise_for_status()
+        try:  # a collector can answer 200 and say in the body that it took nothing
+            rejected = int(r.json()["partialSuccess"]["rejectedLogRecords"])
+        except (ValueError, TypeError, LookupError):
+            return  # no such statement
+        if rejected > 0:
+            raise ValueError("the collector rejected the alert")
 
     def _send_syslog(self, doc: dict[str, Any]) -> None:
         assert self._syslog is not None
@@ -510,3 +520,13 @@ class SiemExporter:
             else:
                 checks.append({"name": f"siem_{name}", "status": "ok", "detail": "exporting"})
         return checks
+
+
+def check_siem_settings(config: Any) -> None:
+    """Refuse a bad SIEM setting, opening nothing: the checks :class:`SiemExporter` makes itself."""
+    check_otlp_url(config.siem_otlp_url)
+    parse_otlp_headers(config.siem_otlp_headers)
+    parse_facility(config.siem_syslog_facility)
+    target = parse_syslog_url(config.siem_syslog_url)
+    if target is not None and target.transport == "tls":
+        tls_context(config.siem_syslog_ca_file)

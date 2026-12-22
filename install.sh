@@ -12,7 +12,7 @@
 # upgrades in place and keeps the data volume. Needs Docker with the compose plugin.
 set -eu
 
-VERSION=0.4.9
+VERSION=0.5.0
 IMAGE=ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:$VERSION
 IDENTITY='^https://github.com/BulletproofSoftwareAI/bulletproof-agentxdr/\.github/workflows/release\.yml@refs/tags/v'
 ISSUER=https://token.actions.githubusercontent.com
@@ -70,6 +70,13 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
+# Until the new image has accepted the settings, every exit puts the old compose file back (its
+# content only: a link stays a link).
+OLD=
+if [ -f compose.yaml ]; then OLD=$(mktemp); cat compose.yaml > "$OLD"; fi
+put_back() { if [ -n "$OLD" ]; then cat "$OLD" > compose.yaml; rm -f "$OLD"; else rm -f compose.yaml; fi; }
+trap put_back EXIT
+trap 'exit 130' HUP INT TERM
 cat > compose.yaml <<'COMPOSE'
 # AgentXDR, standalone. `sh install.sh` writes this file and runs it; or by hand:
 #   docker compose run --rm agentxdr init node   # once: keys, ledger, first tokens (printed once)
@@ -80,7 +87,7 @@ cat > compose.yaml <<'COMPOSE'
 name: agentxdr
 services:
   agentxdr:
-    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.4.9}
+    image: ghcr.io/bulletproofsoftwareai/bulletproof-agentxdr:${AGENTXDR_VERSION:-0.5.0}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${AGENTXDR_PORT:-8701}:8701"
@@ -96,14 +103,15 @@ services:
       # The stock image has no Memgraph driver: a URI from .env would stop it at startup.
       # To use Memgraph, build with the memgraph extra and override this in compose.override.yaml.
       AGENTXDR_MEMGRAPH_URI: ""
+      # The mode in front of the compose command (AGENTXDR_MODE=shadow docker compose up). Not
+      # named AGENTXDR_MODE here: that entry would hide the mode of an env_file, even when empty.
+      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-}
+      AGENTXDR_COMPOSE_OLD_MODE: ${AGENTDR_MODE:-}
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
       AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-}
       AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-}
-      AGENTXDR_MEMORY_URL: ${AGENTXDR_MEMORY_URL:-}
-      AGENTXDR_MEMORY_KEY: ${AGENTXDR_MEMORY_KEY:-}
-      AGENTXDR_MEMORY_ROLLBACK: ${AGENTXDR_MEMORY_ROLLBACK:-}
       AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-}
       AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-}
       AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-high}
@@ -156,6 +164,34 @@ on_volume() { case "$1" in */..|*/../*) return 1 ;; /data|/data/*) return 0 ;; *
 on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '$D', which is not on the agentxdr-data volume at /data; the node's files would be lost when the container is replaced. Set it under /data (or remove it) and run install.sh again."
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
+# Ask the new image whether the node would start with these settings, before the running one
+# is replaced. A check that cannot run stops nothing. The mode lines of .env go along (no other
+# line): Compose hides them from the node when an override and the shell both name a mode.
+FILE_MODES=$(grep -E '^[[:space:]]*(export[[:space:]]+)?AGENT(XDR|DR)_MODE[[:space:]]*=' .env 2>/dev/null) || FILE_MODES=
+rc=0
+WHY=$(docker compose run --rm --no-deps -T --entrypoint python agentxdr -c '
+import sys
+from agentxdr.config import WHERE_TO_CHANGE, Config, SettingError
+from agentxdr.server import check_settings
+try:
+    config = Config.from_env()
+    check_settings(config)
+    for name, value in dict(line.split("=", 1) for line in sys.argv[1].splitlines()).items():
+        name, value = name.split()[-1], value.split(" #")[0].strip(" \t\r\"\x27").lower()
+        if value in ("shadow", "enforce") and value != config.mode:
+            raise SettingError(f"two different modes: {name} is {value} (in .env), and the node would run in {config.mode}, "
+                               "as compose.override.yaml and your shell say. Name the mode in only one of these places")
+except SettingError as exc:
+    print(f"error: {exc}. {WHERE_TO_CHANGE}")
+    sys.exit(3)
+' "$FILE_MODES" 2>/dev/null) || rc=$?
+if [ "$rc" = 3 ]; then
+  printf '%s\n' "$WHY" >&2
+  die "not installed, nothing was changed; a node that was running still runs. Run install.sh again when the setting is right."
+fi
+[ "$rc" = 0 ] || printf 'install.sh: could not check the settings before the update; going on without that check.\n' >&2
+trap - EXIT HUP INT TERM
+[ -z "$OLD" ] || rm -f "$OLD"
 # init_node TERMINAL_NOTE FILE_NOTE: run `agentxdr init node`, whose output carries the new
 # tokens. Without --tokens-out it is printed here, once. With it, it goes to that file,
 # created 0600 and never over an existing file or link, and only the file's name is printed.

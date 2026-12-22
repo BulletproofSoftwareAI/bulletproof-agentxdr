@@ -77,7 +77,10 @@ def _serve(cfg, monkeypatch, capsys):
     import uvicorn
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
     capsys.readouterr()
-    return cli._serve(cfg, "127.0.0.1", 0), capsys.readouterr().err
+    rc, err = cli._serve(cfg, "127.0.0.1", 0), capsys.readouterr().err
+    mode = "mode: shadow (the default; no place names a mode)\n"  # the one line of every start
+    assert err.count(mode) == (rc == 0), err
+    return rc, err.replace(mode, "")
 
 
 def _cases():

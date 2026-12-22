@@ -21,7 +21,7 @@ from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
-from .config import Config
+from .config import WHERE_TO_CHANGE, Config, SettingError, mode_line
 from .privacy import ContentHasher
 from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_tenant_id, tenant_name
 
@@ -265,9 +265,13 @@ def _serve(config: Config, host: str, port: int) -> int:
                   "released (run a node with business units in shadow mode)", file=sys.stderr)
     try:
         app = build_app(config)
-    except ValueError as err:  # a setting, a token or a tenant's folder the node refuses
+    except SettingError as err:
+        print(f"error: {err}. {WHERE_TO_CHANGE}", file=sys.stderr)
+        return 2
+    except ValueError as err:  # a token or a tenant's folder the node refuses
         print(f"error: {err}", file=sys.stderr)
         return 2
+    print(mode_line(), file=sys.stderr, flush=True)
     uvicorn.run(app, host=host, port=port)
     return 0
 
@@ -331,12 +335,16 @@ def main(argv: list[str] | None = None) -> int:
                           help="exit 0 without a pinned head (a ledger cut short at its end would pass)")
 
     args = parser.parse_args(argv)
-    config = Config.from_env()
+    try:
+        config = Config.from_env()
+    except SettingError as exc:
+        print(f"error: {exc}. {WHERE_TO_CHANGE}", file=sys.stderr)
+        return 2
     if args.cmd in ("init", "token", "serve", "verify-ledger"):
         try:
             config.check_state_paths()
         except ValueError as exc:
-            print(f"agentxdr: {exc}", file=sys.stderr)
+            print(f"error: {str(exc).rstrip('.')}. {WHERE_TO_CHANGE}", file=sys.stderr)
             return 2
 
     if args.cmd == "init":

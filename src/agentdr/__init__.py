@@ -1,4 +1,4 @@
-"""Deprecated alias: the agentdr package is now agentxdr (renamed in 0.4.0; removed in 0.5.0).
+"""Deprecated alias: the agentdr package is now agentxdr (renamed in 0.4.0; removed in 0.6.0).
 
 ``import agentdr`` and ``import agentdr.<module>`` return the very same module
 objects as ``agentxdr`` and ``agentxdr.<module>``, so no module is loaded twice.
@@ -14,7 +14,7 @@ import agentxdr
 
 _OLD, _NEW = "agentdr", "agentxdr"
 
-warnings.warn("the agentdr package is now agentxdr; the alias will be removed in 0.5.0",
+warnings.warn("the agentdr package is now agentxdr; the alias will be removed in 0.6.0",
               DeprecationWarning, stacklevel=2)
 
 

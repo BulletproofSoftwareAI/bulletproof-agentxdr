@@ -4,7 +4,53 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.5.0 — 2026-12-22 — business units, alert export, cases and replay; one rule for the mode
+
+### Before you upgrade: name the mode in only one place (breaking)
+
+The node does not start when two places name different modes, or when one place empties the mode while
+another sets it. This counts for `AGENTXDR_MODE` and the old `AGENTDR_MODE` alike: the current name no
+longer wins over the old one for the mode. Until now a mode in your `compose.override.yaml` won over
+`.env`, and one in front of the compose command was ignored. Check this **before** you run the update,
+in the folder of `compose.yaml`:
+
+```bash
+docker compose config | grep "_MODE:"; grep -E "^ *(export +)?AGENT.*_MODE *=" .env 2>/dev/null; env | grep "^AGENT.*_MODE="
+```
+
+- **Nothing, or the same mode in every line** (`AGENTXDR_MODE: enforce`, `AGENTXDR_MODE=enforce`):
+  nothing to do. One case to know: a mode that stands only in your shell (the last command prints it,
+  the others do not) was ignored until now, and counts from this version on.
+- **Two different modes, or an empty one (`AGENTXDR_MODE: ""`) beside a mode:** keep the mode you want in
+  one place and delete the line from the others: `.env`, `compose.override.yaml` or an `env_file` it
+  names, and your shell. Run the check again, then update.
+- **Which mode did 0.4.9 run with?** The one in the line `AGENTXDR_MODE:` of the check (with the colon).
+  Without that line, or when it is `""`, the one in `AGENTDR_MODE:`; without both, `shadow`. This holds
+  after the update too. The lines `AGENTXDR_COMPOSE_MODE:` and `AGENTXDR_COMPOSE_OLD_MODE:` are new, may be
+  empty, and say nothing about it.
+
+`install.sh` makes the same check: it stops with the line below, changes nothing, and the version you
+have keeps running. If you updated another way first, `docker compose logs` shows `error: two different
+modes: …` with the places. Put it right the same way and run `docker compose up -d`. The stored data is
+untouched, because the node stops before it opens its files; steps sent to it meanwhile are not recorded.
+
+### Before you upgrade: keep a way back
+
+0.4.9 does not start with a tokens file that holds a token with the role `analyst` or with a `tenant`; both
+are new. Keep a copy of today's tokens before you update:
+
+```bash
+docker compose exec agentxdr cp /data/tokens.yaml /data/tokens-0.4.yaml
+```
+
+With `AGENTXDR_TOKENS_FILE` set, use that path instead of `/data/tokens.yaml`. To go back, put the copy in
+place while the new version still runs, then run the `install.sh` of the release v0.4.9 again.
+Tokens made since the copy are gone then, and tokens you removed since are valid again: remove those from
+the file again before you start 0.4.9. The ledger stays as it is.
+
+```bash
+docker compose exec agentxdr cp /data/tokens-0.4.yaml /data/tokens.yaml
+```
 
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
 
@@ -15,7 +61,7 @@ required, and the top-level `reason` moves to `step_up.reason`:
 ```jsonc
 // 0.4.x
 {"agent_class": "research", "reason": "cleared after review"}
-// from this release
+// from 0.5.0
 {"agent_class": "research",
  "step_up": {"token": "<the caller's own bearer token, again>", "reason": "cleared after review"}}
 ```
@@ -26,16 +72,77 @@ required, and the top-level `reason` moves to `step_up.reason`:
   then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
   nothing, and repeats the rejected input, the token included, in that answer. A caller
   that must work across the upgrade can read `version` from `GET /health`: 0.4.5 (the
-  first release with this route) to 0.4.9 take the old body, the release that carries this
-  note and later ones the new. A build from main since step-up landed (#9) takes the new
+  first release with this route) to 0.4.9 take the old body, 0.5.0 and later the new. A build from main since step-up landed (#9) takes the new
   body whatever version it reports.
 - After the upgrade an old body is refused and nothing is released: 403 `step-up required`
   without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
   new body, or the console, releases it. No setting restores the old body.
 - The role (`operator`) and the success answer are unchanged.
 
-Details: `docs/OPERATIONS.md`, "Step-up on destructive requests". Brokers after 0.4.0 also
-need a contain token with the `responder` role only (see Changed, below).
+Details: `docs/OPERATIONS.md`, "Step-up on destructive requests".
+
+### Upgrading your own image with Memgraph
+
+Only if you run your own image with the Memgraph driver: move `AGENTXDR_MEMGRAPH_URI` from `.env` to
+`environment:` in `compose.override.yaml` before you update. The new `compose.yaml` ignores the one in
+`.env`, and the node would use its in-memory graph.
+
+### Upgrading with a broker after 0.4.0: the contain token
+
+Only for a node that freezes agents (`AGENTXDR_BROKER_CONTAIN_TOKEN` is set). With an
+`operator` token such a broker still freezes, but every release answers 502 `unfreeze failed:
+broker refused (403 step-up required)` and the class stays frozen. The `responder` role needs a
+broker after 0.3.1; with an older one, upgrade the broker first. Then:
+
+1. At the broker, run `aab token create agentxdr-contain --roles responder`. It prints the new token once.
+2. Restart the broker, or run `aab token reload` there. Until then it does not know the token.
+3. Put it in `AGENTXDR_BROKER_CONTAIN_TOKEN` in the node's `.env` and run `docker compose up -d`.
+4. `GET /health` shows the check `containment` as `ok`. A token that cannot release shows only
+   at the first release: the check then turns `degraded` and names the role.
+
+### Not included: memory rollback
+
+Memory rollback is not included in this release. Memory written from tool content is
+recorded as a detection (`medium`), and an alert follows when that content is read again (`high`), as before;
+`GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo`
+answer 501. No release had it. If you built from main and set `AGENTXDR_MEMORY_ROLLBACK`,
+remove it or set it to `off`: with any other value the node does not start, and says so. Memories
+such a build hid stay hidden, and this version cannot bring them back: undo them before you upgrade.
+
+### Changed (settings)
+
+- **The pre-0.4.0 `AGENTDR_*` names stay until 0.6.0**, not 0.5.0 as announced: the variables, the
+  `agentdr` command and import, the `.agentdr` data dir and `/.well-known/agentdr-node.json`.
+- **A setting the node refuses at the start is one `error:` line** and exit 2, not a traceback. It names
+  the setting, what is allowed and where to change it. In a container it repeats in the log
+  (`docker compose logs`) until the setting is right, because the container keeps restarting.
+
+### Fixed (mode in front of the compose command)
+
+- **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
+  other way round, without a word. It now counts, and two different modes stop the start (see
+  "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
+- `agentxdr serve`, which the container runs, logs one line at every start: the mode and the places it
+  came from.
+- `install.sh` also reads the mode in `.env` itself and stops when the node would run in the
+  other one. Compose does not tell the node about that line when your override and the front
+  of the command both name a mode.
+
+### Fixed (feeds and alert export)
+
+- **A step in a feed that cannot be read no longer stops the feed.** It is skipped and logged. Rows counted
+  as `unreadable` are reported in groups: a signed `feed_skip` record and an alert `unreadable_feed_row` when
+  it starts (`medium`), then at most one summary an hour; 20 or more within 10 minutes are `high`. `/health`
+  and `GET /v1/stats` count them. Events the node does not take for agent steps are counted as `foreign`. See
+  "Feeds" in `docs/OPERATIONS.md`.
+- A feed that answers again is no longer shown as failed until its next new row.
+- **An alert the OTLP collector rejects counts as failed**, not as sent, and `/health` shows it. A
+  collector can answer 200 and say in the body that it took nothing.
+
+### Added (memory ids on a step)
+
+- A step may name the memory ids it wrote (`bulletproof.memory_ids` in an OTel span, `memory_ids`
+  from the event-router). They are kept on its record; a malformed list is refused at ingest.
 
 ### Fixed (review findings left open on #30 and #32; error answers)
 
@@ -77,15 +184,6 @@ need a contain token with the `responder` role only (see Changed, below).
   checking, and failed on one it could not write. It exits 2, not checked, on a file that is not a
   ledger, a ledger in WAL mode, or without a usable node key. `--file` checks a copy. The remedy for files
   of another account is now to copy them (`docs/OPERATIONS.md`, "A ledger or folder the node refuses").
-- **An alert id that is empty, over 128 characters or not valid Unicode answers 422** in
-  `POST /v1/alerts/triage`, as in the case routes; the last of these answered 500.
-- **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
-  unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
-  `pyproject.toml` cannot shrink the suite the job checks.
-- **A 404 for an unknown alert or session no longer repeats the id sent.** Triage and case
-  requests answered `no alert '<what was sent>'`, so a token pasted into `alert_ids` came
-  back in the answer. The answer now gives the place in the list, as in
-  `no alert at alert_ids[2]; nothing was recorded`.
 - **An OTel span whose `context` is not an object answers 422.** It answered 500.
 
 ### Changed (default ledger)
@@ -150,7 +248,7 @@ need a contain token with the `responder` role only (see Changed, below).
   from the request; another tenant's id answers as an unknown id does, and nothing is
   recorded. On a shared Memgraph each tenant has its own label prefix. A business
   unit's alerts, `/v1/whoami`, console sign-in and `/v1/stats` name its tenant, and the
-  console shows it. Feeds, containment, the memory rollback and broker verdicts stay
+  console shows it. Feeds, containment and broker verdicts stay
   with the default tenant. `agentxdr verify-ledger --tenant` checks a tenant's ledger.
   Each tenant has its own SIEM exporter (queues and counters). With tenants, `GET
   /health` shows no counts, takes each dependency's worst tenant, and adds a
@@ -173,73 +271,6 @@ need a contain token with the `responder` role only (see Changed, below).
   answers a foreign id differently each fail. `tests/browser/test_console_tenants.py`
   signs one tenant out and another in on the same page and holds a case export past
   sign-out.
-
-### Added (Phase 2: memory rollback end to end, C2.4)
-
-- **`scripts/memory-rollback-e2e.sh` and `tests/test_memory_rollback_e2e.py`** run the
-  memory rollback against a real, throwaway bulletproof-memory stack (Qdrant, an
-  embedding stub and the memory server, with per-principal access): a planted poisoned
-  memory, named by a `memory_write` on the routing log the node pulls, is retired by the
-  `rollback-memory-poisoning` playbook and no longer recalled, the memory beside it still
-  is, and the operator's undo restores it. Negative controls: a key with `read` only, an
-  `agent` key and a project-limited key are refused once and the memory stays recalled;
-  shadow mode and the rollback switched off send the bridge nothing. CI job
-  `memory-rollback-e2e` builds the memory server from a pinned commit and runs it.
-
-### Changed
-
-- **A refusal by the bridge's access policy is named as such.** bulletproof-memory's
-  per-principal access answers 403 `AccessDenied` for a key it knows when its policy
-  denies the call. The step now records `error: AccessDenied`, and health and the undo
-  answer say `memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no
-  rollback grant (grant it read and rollback in the bridge's access policy)` when the
-  bridge's reason is the missing grant, or a general access-policy message otherwise
-  (project limits, a broker check), instead of calling the key missing or wrong. A 401
-  keeps that message; the bridge's 500 when its access check fails stays `http_500`
-  (owed, and an undo with that answer stays unresolved). The docs show the
-  least-privilege principal for AgentXDR (`read` and `rollback`) in place of the bridge's
-  operator key.
-
-### Fixed
-
-- **A reconciled memory rollback now knows the ids it holds.** After a lost retire answer,
-  the reconciling probe read the rollback's ids from the bridge's `get` under `ids`, but
-  bulletproof-memory answers them as `retired`, so the node held the rollback with no ids
-  and could not block an overlapping retire while an undo of it was unresolved. The test
-  bridge now answers in the real shape. When that `get` fails or answers no usable list,
-  the ids the retire named are kept as candidates (`retired_unconfirmed: true`,
-  `candidate_ids` on the step, `retired_unconfirmed` on the held listing): they hold back
-  an overlapping retire while an undo of the rollback is unresolved, but only the bridge's
-  own `restored` list counts one as restored. An answer that is empty, holds an entry that
-  is not an id or an id the retire did not name, lacks or mismatches its `rollback_id`, or
-  whose `count` is not the number of ids it lists is unconfirmed, and a refused `get` puts
-  its fixed message in the step's `refused`. A reconciled step recorded with no ids
-  replays its target ids, when it has them, as candidates. An undo that fails without a
-  refusal (a timeout) also clears an earlier refusal from health.
-
-- **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
-  startup guard (#25) and 0.4.9's fixes.** The
-  `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
-  the node's files land instead, so a node under `/data/node` is never moved);
-  `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
-
-- **The standalone compose file loads `.env` as an `env_file`**, the design 0.4.6 shipped
-  (#22). The `environment:` entries are back to those before #21, so a service `env_file`
-  added by an override keeps its precedence for `AGENTXDR_MODE` and the timings, and every
-  setting in `.env`, old `AGENTDR_*` names included, reaches the container as written.
-  install.sh refuses Compose older than 2.24, which `required: false` needs.
-
-- **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
-  compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
-  container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
-  The same was true of `JUDGE_TIMEOUT_S`, `FEED_INTERVAL_S`, `SIEM_*` and `CONSOLE_*`.
-  The compose file now passes every setting the config reads, except the two data paths
-  and `MEMGRAPH_*` (the standalone image has no Memgraph driver), and a test fails if a new
-  setting is not passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting
-  from the settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has
-  no compose default, so an `AGENTDR_MODE` supplied another way still applies.
-- **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
-  meaning shadow; `" Enforce "` now counts as `enforce`.
 
 ### Added (Phase 3: forensic replay, C3.4)
 
@@ -270,37 +301,6 @@ need a contain token with the `responder` role only (see Changed, below).
   unless `--unpinned` is passed. An empty ledger never passes, and bad input
   (including a malformed key or pin) exits 2.
 
-### Added (Phase 2: memory rollback, C2.4)
-
-- **Playbook action `rollback`** (playbooks version 3; actions in order of force are
-  now `alert`, `rollback`, `contain`). `alert-memory-poisoning` becomes
-  `rollback-memory-poisoning` (`[alert, rollback]`): a memory write sourced from tool
-  content retires, at the memory governance bridge, exactly the memory ids that write
-  names. The API is bulletproof-memory's rollback (OWASP Agent Memory Guard P2 item
-  15, `POST /memory/rollback`).
-- **Same fail stance as containment.** It acts only in enforce mode with
-  `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY` set; otherwise `not_acted` (`shadow`,
-  `no_memory_link`) with no call. Only an attributable `memory_write` read from a feed
-  the node pulls (the event-router log) that names ids acts (`skipped`: `not_a_write`,
-  `not_from_a_feed`, `unattributable_identity`, `no_memory_ids`,
-  `restored_by_operator`); never a time window or source. A step posted to
-  `/v1/ingest/*` alerts but never rolls back, since its ids are the caller's word.
-  Ids an operator restored are never retired again by the node.
-- **Idempotent retries.** Every retire carries `request_id: agentxdr:<step record
-  id>`. A network error, 5xx or `Partial` is owed and retried like an owed freeze
-  (back-off, bounded, enforce only, rebuilt from the ledger), finishing a part-way
-  rollback under the same `rollback_id`. A 4xx (`TooMany`, `ScanIncomplete`,
-  `RequestConflict`, invalid, refused key) is permanent. Records name the bridge's
-  error, never its text; a refused key shows a fixed message in health check
-  `memory_rollback`.
-- **Undo from the console.** `GET /v1/memory/rollbacks` lists this node's held
-  rollbacks and owed retires; `POST /v1/memory/rollbacks/{id}/undo` (operator, with
-  step-up) restores one and records `undone` or `already_undone`. The Responses view
-  shows them with an Undo button that uses the release step-up dialog.
-- **`bulletproof.memory_ids`** (OTel attribute, or `memory_ids` in an event-router
-  payload): the ids a memory step wrote, 1 to 1000 printable strings of up to 128
-  characters, kept on the step's record; a malformed list is refused at ingest.
-
 ### Added (Phase 3: A2A and delegation-graph detections, C3.1)
 
 - **Six delegation detections** (catalog version 2): `delegation_scope_escalation`
@@ -322,7 +322,7 @@ need a contain token with the `responder` role only (see Changed, below).
     it. Counters record what was not kept.
   - Grants over 16 tools are kept as a fixed-size keyed filter, which never flags a
     tool the delegator held. Long strings are kept as digests.
-- **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
+- **Playbook `alert-delegation-abuse`** (since playbooks version 2; this release ships version 4) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
 
 ### Added (Phase 3: SIEM federation, C3.2)
@@ -384,7 +384,6 @@ need a contain token with the `responder` role only (see Changed, below).
   previous status). An unknown alert is 404; extra fields are 422. `POST /v1/alerts/triage`
   sets one status on 1 to 200 alerts, one record per alert, and records nothing if any id is
   unknown. Repeating an alert's current status and note is answered and not recorded again.
-  `escalated` is a status only until cases arrive (Phase 2).
 - **`GET /v1/alerts`** returns each alert's own record id as `alert_id` and its latest triage
   (`triage.status`, `new` by default), and filters with `?status=`.
 - **`GET /v1/responses`** also returns `contained`, `owed` and `containment_link`;

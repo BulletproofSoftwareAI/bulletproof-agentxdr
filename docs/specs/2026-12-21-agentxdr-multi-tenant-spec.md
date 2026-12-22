@@ -1,6 +1,6 @@
 # AgentXDR multi-tenant (business-unit) deployment — spec (C3.3)
 
-Status: implemented (Phase 3, unreleased). Decision DEC-08: single-tenant first,
+Status: implemented (Phase 3), released in 0.5.0. Decision DEC-08: single-tenant first,
 multi-tenant in Phase 3.
 
 ## Goal

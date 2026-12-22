@@ -403,6 +403,13 @@ def _masked(resp, ids: list[str]) -> tuple[int, str, str]:
     return resp.status_code, text, headers
 
 
+def _not_available(path: str, resp) -> bool:
+    """Memory rollback is not available in this version: its routes give every tenant this one
+    answer. The linked node of the tests has it on, so the sweep also covers their real answers."""
+    return (path.startswith("/v1/memory/rollbacks") and resp.status_code == 501
+            and resp.json() == {"detail": "memory rollback is not available in this version"})
+
+
 def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:
     """Call every route as every tenant; return each isolation failure found (empty = isolated)."""
     failures: list[str] = []
@@ -442,7 +449,7 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                     own_before = tenants.get(me.tenant).ledger.head()
                     resp = _call(client, me, method, path, probe)
                     if probe.foreign:
-                        if resp.status_code not in REFUSED:
+                        if resp.status_code not in REFUSED and not _not_available(path, resp):
                             failures.append(f"{method} {path} as {me.tenant} answered {other.tenant}'s id with "
                                             f"{resp.status_code}, not 403, 404 or 409")
                         if tenants.get(me.tenant).ledger.head() != own_before:
@@ -462,7 +469,7 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         for flag in ("containment_link", "memory_link"):
                             if resp.json().get(flag):
                                 failures.append(f"{method} {path} as {me.tenant} shows the default's {flag}")
-                    if method == "GET" and "{" not in path and resp.status_code != 200:
+                    if method == "GET" and "{" not in path and resp.status_code != 200 and not _not_available(path, resp):
                         failures.append(f"{method} {path} as {me.tenant} answered {resp.status_code}, not 200")
                     if (method, path) in OWN_DATA:
                         seen_own[(method, path)] = seen_own.get((method, path), False) or me.marker in resp.text

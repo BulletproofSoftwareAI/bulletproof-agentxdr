@@ -17,16 +17,27 @@ from typing import Any, Optional
 
 import httpx
 
+from .config import SettingError
+
 RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def check_threshold(value: str) -> str:
+    if value not in RANK:
+        raise SettingError(f"AGENTXDR_ALERT_THRESHOLD must be low, medium or high, not {value!r}")
+    return value
+
+
+def room_for_notice(q: queue.Queue) -> bool:
+    """A notice about the node's own feeds takes only the first half of a queue; the rest is for detections."""
+    return q.qsize() <= q.maxsize // 2
 
 
 class Alerter:
     def __init__(self, threshold: str = "high", webhook: Optional[str] = None,
                  token: Optional[str] = None, max_queue: int = 1000,
                  client: Optional[httpx.Client] = None):
-        if threshold not in RANK:
-            raise ValueError(f"alert threshold must be one of {sorted(RANK)}")
-        self.threshold = threshold
+        self.threshold = check_threshold(threshold)
         self.webhook = webhook
         self.counters: dict[str, int] = defaultdict(int)
         self.delivery_ok: Optional[bool] = None  # outcome of the last webhook post (None: none yet)
@@ -52,11 +63,13 @@ class Alerter:
             alert["tenant"] = tenant
         return alert
 
-    def emit(self, alert: dict[str, Any]) -> None:
+    def emit(self, alert: dict[str, Any], notice: bool = False) -> None:
         self.counters["alerts"] += 1
         if not self.webhook:
             return
         try:
+            if notice and not room_for_notice(self._q):
+                raise queue.Full
             self._q.put_nowait(alert)
         except queue.Full:
             self.counters["alerts_dropped"] += 1

@@ -56,8 +56,11 @@ AGENTXDR_CONSOLE_ORIGINS  comma-separated exact origins (scheme://host[:port])
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -229,6 +232,33 @@ def _default_data_dir() -> Path:
     return new
 
 
+def _acl_allows(fd: int) -> bool:
+    """macOS: whether an open file has an extended access list with an entry that allows
+    something. Deny entries only take access away. True too when it cannot be told."""
+    try:
+        lib = ctypes.CDLL(None, use_errno=True)
+        lib.acl_get_fd_np.restype = ctypes.c_void_p
+        lib.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        lib.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        lib.acl_free.argtypes = [ctypes.c_void_p]
+        ctypes.set_errno(0)
+        acl = lib.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+        if not acl:  # none, or a file system without access lists
+            return ctypes.get_errno() not in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP)
+        try:
+            entry, tag, which = ctypes.c_void_p(), ctypes.c_int(), 0  # ACL_FIRST_ENTRY
+            while lib.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+                if lib.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != 2:  # ACL_EXTENDED_DENY
+                    return True
+                which = -1  # ACL_NEXT_ENTRY
+            return False
+        finally:
+            lib.acl_free(acl)
+    except (OSError, AttributeError):
+        return True
+
+
 @dataclass
 class Config:
     data_dir: Path
@@ -294,7 +324,32 @@ class Config:
         check_tenant_id(tenant)
         return self.data_dir if tenant == DEFAULT_TENANT else self.tenants_dir / tenant
 
-    def check_tenant_paths(self, tenant: str) -> None:
+    def check_tenant(self, tenant: str, *, multi_tenant: bool = True, start: bool = False) -> None:
+        """The one check of a tenant's folder and files, run before any of them is opened;
+        the node and ``verify-ledger`` both use it, so neither can skip a step or change the
+        order: platform, links and paths, owner, then sharing. ``ValueError`` at the first refusal.
+
+        ``start``: the node is about to use them. Then the tenant's folders must also belong
+        to its account, are made 0700, and are checked again, since nothing can be swapped
+        in after that. Without it nothing is changed, and another account (root, say) may
+        look. Whether a ledger takes a write is not asked here: the node tries one
+        (server.Plane). The default tenant is held to this only on a node with business units (``multi_tenant``), so a single-tenant
+        node is unchanged."""
+        if tenant == DEFAULT_TENANT and not multi_tenant:
+            return
+        if tenant != DEFAULT_TENANT or start:
+            self._require_tenant_support()
+        self._check_tenant_paths(tenant)
+        if start and tenant != DEFAULT_TENANT:
+            for folder in (self.tenants_dir, self.tenant_dir(tenant)):
+                self._refuse_foreign(folder)
+        self._check_tenant_files_unshared(tenant)
+        if start and tenant != DEFAULT_TENANT:
+            self._secure_tenant_dir(tenant)
+            self._check_tenant_paths(tenant)
+            self._check_tenant_files_unshared(tenant)
+
+    def _check_tenant_paths(self, tenant: str) -> None:
         """Refuse a business unit's state that is not plainly its own: a symbolic link at
         the tenants folder, the tenant's folder or any of its files, a folder that resolves
         anywhere but ``<tenants folder>/<id>``, or (with ``AGENTXDR_STATE_ROOT``) state off the
@@ -304,7 +359,11 @@ class Config:
             return
         d = self.tenant_dir(tenant)
         for p in (self.tenants_dir, d, *(d / n for n in TENANT_STATE_FILES), d / "feeds.json"):
-            if p.is_symlink():
+            try:
+                linked = p.is_symlink()
+            except PermissionError as err:
+                raise self._no_access(p, err) or ValueError(f"cannot check {p}: {err.strerror}") from None
+            if linked:
                 raise ValueError(f"{p} is a symbolic link; a tenant's state must be its own folder and files")
         if d.exists() and os.path.realpath(d) != os.path.join(os.path.realpath(self.tenants_dir), tenant):
             raise ValueError(f"tenant folder {d} resolves outside {self.tenants_dir}")
@@ -312,15 +371,88 @@ class Config:
         if root:
             check_state_root(root, {"tenant folder": d, **{f"tenant {n}": d / n for n in TENANT_STATE_FILES}})
 
-    def secure_tenant_dir(self, tenant: str) -> None:
-        """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
-        other account can swap an entry between the checks and the opening. Run after
-        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow."""
-        for d in (self.tenants_dir, self.tenant_dir(tenant)):
-            d.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
+    @staticmethod
+    def _require_tenant_support() -> None:
+        """``ValueError`` where the node cannot tell who owns a folder (native Windows). Run
+        before any other tenant check, so nobody is sent to repair files that cannot help."""
+        if getattr(os, "geteuid", None) is None:
+            raise ValueError("business units (tokens with a tenant) are not supported on this platform: the node "
+                             "cannot check who owns a tenant's folder. Run it on Linux or macOS, or without tenants")
 
-    def check_tenant_files_unshared(self, tenant: str, multi_tenant: bool = True) -> None:
+    @staticmethod
+    def _refuse_foreign(folder: Path) -> None:
+        """``ValueError`` if a tenant folder is there and is another account's."""
+        if getattr(os, "geteuid", None) is None:
+            return  # nobody can tell; a tenant is refused before this (_require_tenant_support)
+        try:
+            owner = os.stat(folder, follow_symlinks=False).st_uid
+        except OSError:
+            return  # not there yet, or behind a folder the node cannot read: refused as such
+        if owner != os.geteuid():
+            raise ValueError(f"{folder} belongs to another account; a tenant's folder must belong to the "
+                             f"account the node runs as (see docs/OPERATIONS.md)")
+
+    @classmethod
+    def _unreadable(cls, folder: Path, err: OSError) -> ValueError:
+        """The refusal for a tenant folder the node cannot read, with the remedy that fits its owner."""
+        try:
+            cls._refuse_foreign(folder)
+        except ValueError as foreign:
+            return foreign
+        return ValueError(f"{folder} cannot be read: {err.strerror} (it must be a real folder "
+                          f"the node's account can read; mode 0700)")
+
+    def _no_access(self, p: Path, err: OSError) -> ValueError | None:
+        """The refusal naming the tenant folder that keeps the node from ``p``, if one does."""
+        if self.tenants_dir in p.parents:
+            for folder in (self.tenants_dir, p.parent):  # the outer one first: it hides the inner
+                if not os.access(folder, os.R_OK | os.X_OK):
+                    return self._unreadable(folder, err)
+        return None
+
+    def _secure_tenant_dir(self, tenant: str) -> None:
+        """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
+        other account can swap an entry between the checks and the opening.
+
+        Each folder is opened first (never through a symbolic link, the tenant's from its
+        open parent) and must belong to the account this node runs as; the mode is then set
+        on what was opened, so a folder swapped in since the checks is never changed. On
+        macOS an access list can still let another account in at 0700, so one that allows
+        anything is refused (on Linux, setting the mode also limits the POSIX access list).
+        ``ValueError`` otherwise."""
+        parent: int | None = None
+        try:
+            for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
+                try:
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                except OSError as err:
+                    raise ValueError(f"{d} cannot be opened as a folder of this node's own: {err.strerror} "
+                                     f"(it must be a real folder the node's account can read; mode 0700)") from None
+                if parent is not None:
+                    os.close(parent)
+                parent = fd
+                if os.fstat(fd).st_uid != os.geteuid():
+                    raise ValueError(f"{d} belongs to another account; a tenant's folder must belong to the "
+                                     f"account the node runs as (see docs/OPERATIONS.md)")
+                listed = sys.platform == "darwin" and _acl_allows(fd)  # before the mode: a refused folder keeps its own
+                if not listed:
+                    try:
+                        os.fchmod(fd, 0o700)
+                    except OSError as err:
+                        raise ValueError(f"{d}: its mode cannot be set to 0700: {err.strerror}") from None
+                    listed = sys.platform == "darwin" and _acl_allows(fd)  # one added meanwhile
+                if listed:
+                    raise ValueError(f"{d} has an access list that lets an account in whatever its mode; a tenant's "
+                                     f"folder must be the node's alone (see it with ls -lde, remove it with chmod -N)")
+        finally:
+            if parent is not None:
+                os.close(parent)
+
+    def _check_tenant_files_unshared(self, tenant: str) -> None:
         """Refuse a tenant whose folder or state (ledger, SQLite side files, privacy key)
         could be another's:
         - a state file with more than one hard link (another name for it exists somewhere:
@@ -329,19 +461,17 @@ class Config:
           any tenant folder's under ``tenants/`` (one with no tokens left included), the node
           key or the tokens file, which also catches a bind mount, where the link count
           does not rise;
-        - for the default tenant, a state file that is a symbolic link.
-        The default tenant is checked only on a node with business units (``multi_tenant``:
-        decided from the tokens, before any folder exists), so a single-tenant node is
-        unchanged. ``ValueError``. Run before anything is opened."""
-        if tenant == DEFAULT_TENANT and not multi_tenant:
-            return
+        - for the default tenant, a state file that is a symbolic link."""
         mine = self.tenant_dir(tenant)
         dirs: list[tuple[str, Path]] = []
         if tenant != DEFAULT_TENANT:
             dirs.append((DEFAULT_TENANT, self.data_dir))
         if self.tenants_dir.is_dir():
-            dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
-                     if d.name != tenant and d.is_dir() and not d.is_symlink()]
+            try:
+                dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
+                         if d.name != tenant and d.is_dir() and not d.is_symlink()]
+            except OSError as err:  # unreadable: cannot show nothing in it is shared
+                raise self._unreadable(self.tenants_dir, err) from None
         files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
         files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]
 
@@ -351,6 +481,9 @@ class Config:
             except FileNotFoundError:
                 return None
             except OSError as err:  # unreadable: cannot show it is not shared
+                refusal = self._no_access(p, err) if isinstance(err, PermissionError) else None
+                if refusal is not None:
+                    raise refusal from None
                 raise ValueError(f"cannot check {who}: {type(err).__name__}") from None
 
         mine_dir = stat(mine, f"tenant {tenant}'s folder") if tenant != DEFAULT_TENANT else None

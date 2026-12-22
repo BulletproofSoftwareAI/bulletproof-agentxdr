@@ -49,10 +49,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import sys
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
@@ -66,7 +68,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger
+from ._core.ledger import Ledger, verify_row, verify_rows
 from .alerts import Alerter
 from .siem import SiemExporter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
@@ -86,7 +88,7 @@ from .respond.memory import (AlreadyUndone, MemoryBridgeError, MemoryLinkOff, Me
                              MemoryRollbackOff, NotRolledBackHere)
 from .respond.hold import decide
 from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
-from .tenancy import DEFAULT_TENANT
+from .tenancy import DEFAULT_TENANT, LEDGER_OWNER, check_ledger_owner, tenant_name
 
 from ._core.wire import RouterEvent
 
@@ -189,8 +191,11 @@ class TriageBody(BaseModel):
     note: Optional[str] = Field(None, max_length=TRIAGE_NOTE_MAX)
 
 
+_Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
 class BulkTriageBody(TriageBody):
-    alert_ids: list[str] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
+    alert_ids: list[_Id] = Field(..., min_length=1, max_length=TRIAGE_BULK_MAX)
 
 
 #: Case limits: a title, a note, and how many alerts and sessions one request may name.
@@ -199,7 +204,6 @@ CASE_NOTE_MAX = 4000
 CASE_ALERTS_MAX = TRIAGE_BULK_MAX
 CASE_TRACES_MAX = 50
 CASE_TIMELINE_MAX = 2000
-_Id = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 _Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=CASE_NOTE_MAX)]
 
 
@@ -226,6 +230,11 @@ class CaseStatusBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["open", "closed"]
     note: Optional[_Note] = None
+
+
+class UnknownId(KeyError):
+    """An id a request names that this tenant's ledger does not hold. Its text says where in the
+    request the id was, never the id: what a caller sent may be a token pasted in the wrong field."""
 
 
 class CaseClosed(Exception):
@@ -264,20 +273,29 @@ class Plane:
         node_links = tenant == DEFAULT_TENANT
         config.data_dir.mkdir(parents=True, exist_ok=True)
         if not node_links:
-            # 0700 whether new or already there: one tenant's folder names and files are
-            # nobody else's on the host.
-            for d in (config.tenants_dir, config.tenant_dir(tenant)):
-                d.mkdir(mode=0o700, exist_ok=True)
-                os.chmod(d, 0o700)
-        if key is not None:
-            self.key = key
-        elif config.key_path.exists():
-            self.key = SigningKey.load(config.key_path)
+            # Its folder and files must be its own (no link, no other tenant's file) and its
+            # folder 0700, whether new or already there; checked before anything is opened.
+            config.check_tenant(tenant, start=True)
+        self.key = key or SigningKey.load_or_create(config.key_path)
+        ledger_path, privacy_path = config.tenant_ledger_path(tenant), config.tenant_privacy_key_path(tenant)
+        try:  # tried, not predicted: a node that cannot record would answer and lose every event
+            self.ledger = Ledger(ledger_path, self.key)
+            self.ledger.check_writable()
+            self.ledger.begin(LEDGER_OWNER, {"tenant": tenant})
+        except (sqlite3.Error, OverflowError) as err:
+            raise ValueError(f"{ledger_path} does not take a write: {err} (see \"A ledger or folder the node "
+                             f"refuses\" in docs/OPERATIONS.md)") from None
+        self._owner_records = len(self.ledger.find(LEDGER_OWNER))  # in the ledger, but nothing that happened: not counted
+        if node_links:
+            check_ledger_owner([r for r in self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert")
+                                if verify_row(r, self.key.public_hex())], tenant, ledger_path)
         else:
-            self.key = SigningKey.generate()
-            self.key.save(config.key_path)
-        self.ledger = Ledger(config.tenant_ledger_path(tenant), self.key)
-        self.collector = Collector(self.ledger, ContentHasher.load_or_create(config.tenant_privacy_key_path(tenant)))
+            self.check_chain_and_owner()
+        try:
+            hasher = ContentHasher.load_or_create(privacy_path)
+        except (OSError, ValueError) as err:
+            raise ValueError(f"{privacy_path} cannot be used: {getattr(err, 'strerror', None) or 'not a privacy key'}") from None
+        self.collector = Collector(self.ledger, hasher)
         self.graph = self._graph(config, tenant)
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
@@ -306,28 +324,20 @@ class Plane:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
         self.responses = PlaybookRunner(Playbooks.load(self.engine.catalog), link, self.ledger.append,
                                         self.engine.counters, memory=memory)
-        # Responses and the memory rollback's write-ahead retire intents, in ledger order.
-        self.responses.restore(json.loads(r["body"])["payload"] for r in self.ledger
-                               if r["kind"] in ("response", MEMORY_INTENT))
         # One ingest at a time: the HTTP routes run in a threadpool and the feed
         # puller on its own thread, and the graph and session state they update
         # are not thread-safe.
         self._ingest_lock = threading.Lock()
         # C2.5: verdicts already recorded, by the broker record they came from,
         # so a page re-read after a crash never records one twice.
-        self._verdicts_seen = {json.loads(r["body"])["payload"]["broker_record_id"]
-                               for r in self.ledger.find("verdict")}
+        self._verdicts_seen: set[str] = set()
         # Latest triage per alert id, rebuilt from the signed ``triage`` records.
         self._triage_lock = threading.Lock()
         self._triage: dict[str, dict[str, Any]] = {}
-        for r in self.ledger.find("triage"):
-            self._triage[json.loads(r["body"])["payload"]["alert_id"]] = {
-                **json.loads(r["body"])["payload"], "record_id": r["record_id"], "ts": r["ts"]}
         # Cases (C2.6), rebuilt from the signed ``case`` records.
         self._case_lock = threading.Lock()
         self._cases: dict[str, dict[str, Any]] = {}
-        for r in self.ledger.find(CASE_KIND):
-            apply_case_record(self._cases, r["record_id"], r["ts"], json.loads(r["body"])["payload"])
+        self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
                                 verdict=self.record_verdict)
@@ -336,6 +346,22 @@ class Plane:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
         if node_links and config.router_url:
             self.feeds.add_router(httpx.Client(timeout=10.0), config.router_url, config.router_token)
+
+    def _read_back(self) -> None:
+        """Rebuild the state above from the ledger, in its order. A damaged record is left out if it cannot be
+        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it)."""
+        for r in self.ledger:
+            with suppress(Exception):
+                kind = r["kind"]
+                payload = json.loads(r["body"])["payload"] if kind in ("response", MEMORY_INTENT, "verdict", "triage", CASE_KIND) else None
+                if kind in ("response", MEMORY_INTENT):  # and the memory rollback's write-ahead retire intents
+                    self.responses.restore([payload])
+                elif kind == "verdict":
+                    self._verdicts_seen.add(payload["broker_record_id"])
+                elif kind == "triage":
+                    self._triage[payload["alert_id"]] = {**payload, "record_id": r["record_id"], "ts": r["ts"]}
+                elif kind == CASE_KIND:
+                    apply_case_record(self._cases, r["record_id"], r["ts"], payload)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:
@@ -474,6 +500,18 @@ class Plane:
             return {"record_id": record["record_id"], "seq": record["seq"],
                     "detections": detections, "disposition": disposition.to_dict()}
 
+    def check_chain_and_owner(self) -> None:
+        """``ValueError`` unless this ledger is whole and this tenant's. On a node with business
+        units: an owner record says nothing about records that are not chained to it."""
+        rows, path = list(self.ledger), self.config.tenant_ledger_path(self.tenant)
+        broken = verify_rows(rows, self.key.public_hex(), head_only=True)
+        if broken is not None:
+            raise ValueError(f"{path}: the chain is broken at record {broken}, so it is not shown to be all of "
+                             f"{tenant_name(self.tenant)}'s (see docs/OPERATIONS.md)")
+        if check_ledger_owner(rows, self.tenant, path) is None:
+            print(f"warning: nothing in {path} shows whose it is; make sure that it is the default tenant's "
+                  f"(see docs/OPERATIONS.md)", file=sys.stderr)
+
     def health(self, counts: bool = True) -> dict[str, Any]:
         """The health/v1 document: one check per dependency, worst status wins.
 
@@ -481,7 +519,7 @@ class Plane:
         record counts, feed cursors and contained/held/owed numbers, which would show one
         tenant's activity to anyone.
 
-        The ledger is required (down if it cannot be read). The judge, each
+        The ledger is required (down if it cannot be read, or if the last write to it failed). The judge, each
         feed and the alert webhook are optional: "off" when not configured,
         "degraded" with the reason when configured and failing, never "down".
         Details carry counts, error class names and fixed messages
@@ -490,7 +528,9 @@ class Plane:
         checks: list[dict[str, str]] = []
         try:
             head = self.ledger.head()
-            checks.append({"name": "ledger", "status": "ok", "detail": f"{head} records" if counts else "readable"})
+            failed = self.ledger.write_error
+            checks.append({"name": "ledger", "status": "down", "detail": f"the last write failed ({failed})"} if failed else
+                          {"name": "ledger", "status": "ok", "detail": f"{head - self._owner_records} records" if counts else "readable"})
         except Exception as exc:  # noqa: BLE001 - a health probe reports, it does not raise
             checks.append({"name": "ledger", "status": "down", "detail": f"unreadable ({type(exc).__name__})"})
         judge = self.engine.judge
@@ -583,8 +623,8 @@ class Plane:
                skip_status: str | None = None) -> list[dict[str, Any]]:
         """Record a triage status on each alert: one signed ``triage`` record per alert.
 
-        Every id must be an alert record, or nothing is written (KeyError names the
-        first unknown). An alert whose latest triage already has this status and note
+        Every id must be an alert record, or nothing is written (:class:`UnknownId` says
+        which place in the list the first unknown has). An alert whose latest triage already has this status and note
         (or, with ``skip_status``, already has that status) is not recorded again; its
         earlier record is returned with ``recorded: false``.
         """
@@ -593,7 +633,7 @@ class Plane:
             for aid in ids:
                 rec = self.ledger.get(aid)
                 if rec is None or rec["kind"] != "alert":
-                    raise KeyError(aid)
+                    raise UnknownId(f"alert at alert_ids[{alert_ids.index(aid)}]")
             out = []
             for aid in ids:
                 prev = self._triage.get(aid)
@@ -627,13 +667,13 @@ class Plane:
     def _check_links(self, alert_ids: list[str], trace_ids: list[str]) -> None:
         """Every id names an alert record or a session this ledger has seen, or KeyError."""
         with self.ledger.snapshot() as view:
-            for aid in alert_ids:
+            for aid in dict.fromkeys(alert_ids):  # each id is read once, however often it is named
                 rec = view.get(aid)
                 if rec is None or rec["kind"] != "alert":
-                    raise KeyError(f"alert {aid[:80]!r}")
-            for tid in trace_ids:
+                    raise UnknownId(f"alert at alert_ids[{alert_ids.index(aid)}]")
+            for tid in dict.fromkeys(trace_ids):
                 if not view.exists("trace_id", tid):
-                    raise KeyError(f"session {tid[:80]!r}")
+                    raise UnknownId(f"session at trace_ids[{trace_ids.index(tid)}]")
 
     def _case_append(self, payload: dict[str, Any]) -> dict[str, Any]:
         rec = self.ledger.append(CASE_KIND, payload)
@@ -657,9 +697,9 @@ class Plane:
     def open_case(self, title: str, alert_ids: list[str], trace_ids: list[str], note: str | None,
                   caller: TokenEntry) -> dict[str, Any]:
         """Open a case (one signed ``case`` record); KeyError for an unknown alert or session."""
-        alert_ids, trace_ids = list(dict.fromkeys(alert_ids)), list(dict.fromkeys(trace_ids))
         with self._case_lock:
-            self._check_links(alert_ids, trace_ids)
+            self._check_links(alert_ids, trace_ids)  # as sent, so a refusal names the caller's own place
+            alert_ids, trace_ids = list(dict.fromkeys(alert_ids)), list(dict.fromkeys(trace_ids))
             rec = self._case_append({"event": "open", "title": title, "alert_ids": alert_ids,
                                      "trace_ids": trace_ids, "note": note, **self._who(caller)})
             case = case_summary(self._cases[rec["record_id"]])
@@ -784,10 +824,11 @@ class Tenants:
                  memory_client: httpx.Client | None = None):
         self.config = config
         # Before any plane opens a file; business units are known from the tokens.
-        config.check_tenant_files_unshared(
-            DEFAULT_TENANT, multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
+        config.check_tenant(DEFAULT_TENANT, start=True,
+                            multi_tenant=any(e.tenant != DEFAULT_TENANT for e in tokens.entries))
         self.default = Plane(config, broker_client=broker_client, memory_client=memory_client)
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
+        self._failed: set[str] = set()  # admitted after start, and its state could not be used
         self._lock = threading.Lock()
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
             self.get(tenant)
@@ -796,28 +837,26 @@ class Tenants:
         with self._lock:
             plane = self._planes.get(tenant)
             if plane is None:
-                # Its folder and files must be its own: no link, no other tenant's file
-                # (checked before anything is opened).
-                if tenant != DEFAULT_TENANT:
-                    # A business unit admitted after start (a replaced token store) may be
-                    # this node's first: the default tenant's state is held to the
-                    # multi-tenant rule from now on.
-                    self.config.check_tenant_files_unshared(DEFAULT_TENANT, multi_tenant=True)
-                self.config.check_tenant_paths(tenant)
-                self.config.check_tenant_files_unshared(tenant)
-                if tenant != DEFAULT_TENANT:
-                    # Owner-only (a folder already shown to be its own), then check again:
-                    # nothing can be swapped in between.
-                    self.config.secure_tenant_dir(tenant)
-                    self.config.check_tenant_paths(tenant)
-                    self.config.check_tenant_files_unshared(tenant)
+                # A business unit admitted after start (a replaced token store) may be this
+                # node's first: the default tenant's state is held to the multi-tenant rule
+                # from now on. The plane checks its own.
+                self._failed.add(tenant)  # until it is built, whatever stops that
+                self.config.check_tenant(DEFAULT_TENANT, start=True)
+                if len(self._planes) == 1:  # the first: the default tenant's ledger as well, from now on
+                    self.default.check_chain_and_owner()
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
+                self._failed.discard(tenant)
             return plane
 
     def plane_for(self, caller: TokenEntry) -> Plane:
         """The plane a request signed with ``caller`` reads and writes: its token's tenant's."""
         return self.get(caller.tenant)
+
+    def failed(self, tokens: TokenStore) -> int:
+        """How many tenants that still have a token could not be given a plane at the last try."""
+        with self._lock:
+            return len(self._failed & {e.tenant for e in tokens.entries})
 
     def planes(self) -> list[Plane]:
         with self._lock:
@@ -952,12 +991,13 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # default tenant's checks, plus one line for the other tenants' ledgers, with no
         # tenant's name or record count.
         others = [p for p in tenants.planes() if p is not default_plane]
-        doc = default_plane.health(counts=not others)
-        if others:
+        failed = tenants.failed(app.state.tokens)
+        doc = default_plane.health(counts=not (others or failed))
+        if others or failed:
             # Each tenant has its own judge client, alerter and SIEM exporter: a check is as
             # healthy as its worst tenant's (count-free details, no tenant named).
             for p in others:
-                theirs = {c["name"]: c for c in p.health(counts=False)["checks"]}
+                theirs = {c["name"]: c for c in p.health(counts=False)["checks"] if c["name"] != "ledger"}  # its own line below
                 for c in doc["checks"]:
                     t = theirs.get(c["name"])
                     if t is not None and HEALTH_RANK[t["status"]] > HEALTH_RANK[c["status"]]:
@@ -965,15 +1005,16 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             worst = max((HEALTH_RANK[c["status"]] for c in doc["checks"]), default=0)
             doc["status"] = next(s for s, r in HEALTH_RANK.items() if r == worst and s != "off")
             doc["ok"] = doc["status"] != "down"
-            unreadable = 0
+            unreadable = failed
             for p in others:
                 try:
                     p.ledger.head()
+                    unreadable += p.ledger.write_error is not None
                 except Exception:  # noqa: BLE001 - a health probe reports, it does not raise
                     unreadable += 1
             doc["checks"].append({"name": "tenant_ledgers",
                                   "status": "down" if unreadable else "ok",
-                                  "detail": f"{unreadable} unreadable" if unreadable else "all readable"})
+                                  "detail": f"{unreadable} unreadable or not taking writes" if unreadable else "all readable"})
             if unreadable:
                 doc["status"], doc["ok"] = "down", False
         return JSONResponse(doc, status_code=503 if doc["status"] == "down" else 200,
@@ -1027,8 +1068,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def feed(limit: int = 100, include_console: bool = False, s: Scope = reader) -> dict[str, Any]:
         plane = s.plane
         # Console sign-in, sign-out and export records are left out unless asked for, so they
-        # can never push agent activity out of a feed window (they are in the export).
-        rows = [dict(r) for r in plane.ledger if include_console or r["kind"] != CONSOLE_KIND][-limit:]
+        # can never push agent activity out of a feed window (they are in the export). Whose
+        # ledger it is, is no event at all.
+        hidden = {LEDGER_OWNER} if include_console else {LEDGER_OWNER, CONSOLE_KIND}
+        rows = [dict(r) for r in plane.ledger if r["kind"] not in hidden][-limit:]
         return {"events": rows}
 
     @app.get("/v1/alerts")
@@ -1036,14 +1079,15 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         plane = s.plane
         return {"alerts": plane.alerts(max(1, min(limit, 1000)), status)}
 
-    def triage_answer(plane: Plane, ids: list[str], b: TriageBody, caller: TokenEntry) -> dict[str, Any]:
+    def triage_answer(plane: Plane, ids: list[str], b: TriageBody, caller: TokenEntry,
+                      unknown: str | None = None) -> dict[str, Any]:
         note = b.note.strip() if b.note else None
         # Each distinct alert named counts against the token's budget, recorded or not.
         charge_triage(caller, len(set(ids)))
         try:
             return {"triaged": plane.triage(ids, b.status, note or None, caller)}
-        except KeyError as err:
-            raise HTTPException(404, f"no alert {str(err.args[0])[:80]!r}; nothing was recorded") from None
+        except UnknownId as err:
+            raise HTTPException(404, f"no {unknown or err.args[0]}; nothing was recorded") from None
 
     @app.post("/v1/alerts/triage")
     def triage_bulk(body: dict, s: Scope = triager) -> dict[str, Any]:
@@ -1056,7 +1100,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def triage_one(alert_id: str, body: dict, s: Scope = triager) -> dict[str, Any]:
         caller, plane = s.caller, s.plane
         b = parse_body(TriageBody, body)
-        return triage_answer(plane, [alert_id], b, caller)
+        return triage_answer(plane, [alert_id], b, caller, unknown="such alert")
 
     @app.get("/v1/holds")
     def holds(limit: int = 100, s: Scope = reader) -> dict[str, Any]:
@@ -1092,8 +1136,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def case_call(fn):
         try:
             return fn()
-        except KeyError as err:
-            raise HTTPException(404, f"no {str(err.args[0])[:100]}; nothing was recorded") from None
+        except UnknownId as err:
+            raise HTTPException(404, f"no {err.args[0]}; nothing was recorded") from None
+        except KeyError:
+            raise HTTPException(404, "no such case; nothing was recorded") from None
         except CaseClosed:
             raise HTTPException(409, "the case is closed; reopen it first") from None
 
@@ -1181,7 +1227,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # A human's call, with step-up: unfreeze at the broker, recorded as a signed response
         # naming the caller and the step-up reason.
         if "reason" in body:
-            # Through 0.4.5 the reason was a top-level field; it is now the step-up's.
+            # Through 0.4.9 the reason was a top-level field; it is now the step-up's.
             if body.get("step_up") is None:
                 stepped_up(caller, None)  # 403 step-up required
             raise HTTPException(422, "the reason is step_up.reason; drop the top-level reason field")

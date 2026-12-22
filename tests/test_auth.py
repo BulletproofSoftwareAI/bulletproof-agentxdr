@@ -63,7 +63,7 @@ def test_ingest_token_ingests_but_cannot_read(node):
     client, tokens = node
     r = client.post("/v1/ingest/router", json=EVENT, headers=_h(tokens["ingest"]))
     assert r.status_code == 200, r.text
-    assert r.json()["seq"] == 1
+    assert r.json()["seq"] == 2  # 1 says whose ledger it is
     assert client.get("/v1/feed", headers=_h(tokens["ingest"])).status_code == 403
 
 

@@ -62,8 +62,8 @@ def test_check_holds_without_recording_a_step(node, enforce):
     app, client, ing, rd = node
     r = client.post("/v1/check", json=check_body(), headers=ing).json()
     assert r["disposition"]["action"] == "hold" and r["disposition"]["reasons"] == ["unlabeled_tool_call"]
-    assert kinds(app) == ["check", "hold"]  # no agent_event
-    check = json.loads(list(app.state.plane.ledger)[0]["body"])["payload"]
+    assert kinds(app) == ["ledger_owner", "check", "hold"]  # no agent_event
+    check = json.loads(list(app.state.plane.ledger)[1]["body"])["payload"]
     assert check["span_id"] == "dcn_1" and check["consequence"] is None and check["disposition"]["action"] == "hold"
     holds = client.get("/v1/holds", headers=rd).json()["holds"]
     assert len(holds) == 1 and holds[0]["record_id"] == r["record_id"]
@@ -82,7 +82,7 @@ def test_check_holds_exfiltration(node, enforce):
 def test_check_lets_a_labeled_read_only_call_through(node, enforce):
     app, client, ing, _ = node
     r = client.post("/v1/check", json=check_body(consequence="read_only"), headers=ing).json()
-    assert r["disposition"]["action"] == "allow" and kinds(app) == ["check"]
+    assert r["disposition"]["action"] == "allow" and kinds(app) == ["ledger_owner", "check"]
 
 
 def test_check_in_shadow_never_holds(node):

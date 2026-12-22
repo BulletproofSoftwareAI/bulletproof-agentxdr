@@ -21,7 +21,7 @@ tokens writes no file. Any other argument is refused.
 
 | Check | Required | Status |
 | --- | --- | --- |
-| `ledger` | yes | `ok` with the record count; `down` if it cannot be read |
+| `ledger` | yes | `ok` with the record count; `down` if it cannot be read, and after a failed write until one succeeds |
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers) |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
@@ -336,7 +336,11 @@ tenant: one node key signs every tenant's ledger.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
-  (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
+  (`tenants/` and each tenant folder made 0700 at start). Keep the data dir itself
+  writable by the node's account only: whoever can write it can replace `tenants/`.
+  Business units need Linux or macOS: on native Windows the node cannot check a folder's
+  owner and refuses to start with a tenant's token.
+  A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is
@@ -366,6 +370,87 @@ tenant: one node key signs every tenant's ledger.
   replay it with `agentxdr replay --ledger <data dir>/tenants/finance/ledger.db`. There
   is no cross-tenant read API. The design: `docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md`.
 
+#### A ledger or folder the node refuses
+
+At start the node writes one record to each ledger, the default tenant's included, and rolls it
+back. A ledger that does not take it stops the start, as does a tenant folder that is not the
+node's own: `serve` prints one `error:` line with the reason and exits 2. The trial record is not
+kept. What the start did before the refusal stays: a new, empty ledger or key, an added index,
+mode 0700 on a business unit's folder. While the node runs, `/health` is `down` (503) from a failed
+ledger write until one succeeds, and while a business unit admitted after the start cannot be
+opened. It names the default ledger; for business units it says how many, because it is public,
+and the node's stderr names the file.
+
+- A folder of the node's account that `cannot be read`: `chmod 700 <folder>`.
+- A folder that `has an access list` (macOS): `ls -lde <folder>` shows it, `chmod -N <folder>`
+  removes it. A new folder can inherit one from the data dir, whose own list is yours to check.
+- A ledger that `does not take a write` because the file or its folder is read-only, both the node's
+  own account's: `chmod 600 <folder>/ledger.db`, `chmod 700 <folder>`.
+- A full or read-only disk: free it or make it writable, then start the node again.
+- `database is locked`: another process has the ledger open, a backup or a `sqlite3` shell, say.
+  End it, then start the node again.
+- A folder or file that is a symbolic link, resolves elsewhere, has another hard link, or is the
+  same as another tenant's: it may be another tenant's ledger. Put a backup of this tenant's in
+  its place as below; step 4 shows whose it is. The privacy key does not show whose it is: take it
+  from the same backup.
+- A ledger that is `of` another tenant, `not of` this one: it was put in the wrong folder. Every
+  business unit's ledger begins with a signed `ledger_owner` record, and its alerts name the unit.
+  So does the default tenant's when this version made it. Move it out and put this tenant's own back.
+- A ledger that `does not begin with an owner record`: a build from main wrote it before that
+  record existed, it is the default tenant's, or it is empty. Move `ledger.db*` out of the folder
+  and keep them (`verify-ledger --file` still checks them); the node starts a new ledger. Never put
+  such a ledger in the default tenant's place: a default ledger from 0.4.x has no owner record
+  either, so if it holds no alert, nothing in it shows that it is a business unit's, and the node
+  serves it. A node with business units prints `warning: nothing in <ledger> shows whose it is`.
+- A ledger whose `chain is broken at record` N: records were changed, removed or put in from
+  another ledger, so its owner record does not speak for all of them. Only a node with business
+  units refuses it, for the default tenant's ledger too; at each start such a node checks every
+  record's hash and the last signature, which covers them all (measured: 0.8 seconds for 100,000
+  records on an idle laptop, several times that on a busy one). If only the signature of an
+  earlier record is damaged, its content is still proven that way: the node starts, and
+  `verify-ledger`, which checks every signature, names the record. Keep the
+  file, and put back a backup that `verify-ledger` calls intact. A node without business units
+  starts on a damaged record and goes on recording; `verify-ledger` and `GET /v1/ledger/verify` show
+  the break. (One exception: a record number changed to the highest possible value leaves no room
+  for a next record, and the start is refused in one line.) Known limits there:
+  - A list that contains a damaged record can answer 500 (`/v1/alerts`, `/v1/holds`, `/v1/verdicts`,
+    `/v1/responses`, `/v1/cases`, `/v1/feed`), and `GET /v1/ledger/export` can end before the last
+    record although it answered 200. The web console loads all these lists at sign-in, so it may not open: use
+    `agentxdr verify-ledger` on the node.
+  - A record the node cannot read back is left out of its triage, case, verdict and response state,
+    as if it had not been written, without a message. In enforce mode an owed freeze whose
+    cancellation is the damaged record can be sent to the broker again.
+- A folder or file of another account: do not repair the files in place, copy them. A copy is a
+  new file with no other name, so nothing outside changes owner.
+  1. Stop the node.
+  2. As an administrator make a new folder outside `tenants/` (`mkdir -m 700 <new>`) and copy the
+     ledger, every file SQLite keeps beside it and the privacy key:
+     `cp -P <folder>/ledger.db* <folder>/privacy.key <new>/`. `ledger.db*` covers `-journal`, `-wal` and
+     `-shm`; without them the last writes can be lost. `-P` copies a symbolic link as a link, and
+     the node refuses one.
+  3. Give the new folder to the node's account, and let that account write the files, since a copy
+     keeps a read-only mode: `chown -hR <node account> <new>`, then
+     `find <new> -type f -exec chmod 600 {} +`. `ls -la <new>` must show regular files only, each
+     `-rw-------`, and `drwx------` for the folder.
+  4. As the node's account: `agentxdr verify-ledger --tenant <id> --file <new>/ledger.db`. Go on only
+     if it says `ledger intact`; it refuses another tenant's ledger by name, and an empty
+     one. The default tenant's id is `default`. For its ledger from 0.4.x you see
+     `note: nothing in it shows whose it is`: make sure yourself where the copy came from. If it reports an unfinished write, let SQLite roll it back in the copy
+     (`sqlite3 <new>/ledger.db "PRAGMA integrity_check"`) and run it again.
+  5. Move the old folder out of `tenants/` and the new one into its place. Keep the old one until
+     the node has run and `verify-ledger --tenant <id>` passes.
+  For the default tenant copy the same files out of the data dir and put them back there.
+
+`verify-ledger` opens a ledger read-only and changes nothing in it. It needs no privacy key. A
+ledger it could not read `was not checked`: it says why and exits 2. While the node writes it
+waits up to 5 seconds, then says `it is busy`: run it again. Records cut off at the end cannot be
+seen from the ledger alone, since what is left is a whole chain: compare its last record with a
+newer export or backup. The node uses SQLite's rollback
+journal (`journal_mode=delete`), which can be read without writing anything. Reading a ledger that
+someone switched to WAL mode writes files beside it, so it is not checked either: copy
+`ledger.db*` to a new folder, switch the copy back
+(`sqlite3 <new>/ledger.db "PRAGMA journal_mode=delete"`) and check it with `--file`.
+
 ### Step-up on destructive requests
 
 `POST /v1/release` needs a step-up in its body, checked on that request (the same
@@ -384,7 +469,8 @@ is refused. The reason is stripped and must be 8 to 500 characters. Without
 `response` record (`actor`, `reason`, `step_up: true`) and into the broker unfreeze
 reason; the re-entered token is only hashed for the comparison, never stored,
 logged or echoed (a malformed body, on this or any route, answers 422 with each
-error's location, type and message only, never the input). The top-level `reason` field of 0.4.5 is gone: a body that
+error's location, type and message only, never the input; an unknown id in a body
+answers 404 with its place in the list, such as `alert_ids[2]`, not the id). The top-level `reason` field of 0.4.x is gone: a body that
 still sends it answers 403 `step-up required` without `step_up`, and 422 with it.
 
 A script or other non-console caller sends the same body, re-entering the token it

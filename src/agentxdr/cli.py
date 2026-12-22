@@ -19,22 +19,18 @@ from pathlib import Path
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger
+from ._core.ledger import Ledger, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import Config
 from .privacy import ContentHasher
-from .tenancy import DEFAULT_TENANT, TenantIdError, check_tenant_id
+from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_tenant_id, tenant_name
 
 
 def _init_node(config: Config) -> int:
     config.data_dir.mkdir(parents=True, exist_ok=True)
-    if config.key_path.exists():
-        key = SigningKey.load(config.key_path)
-        print(f"node key already present at {config.key_path}")
-    else:
-        key = SigningKey.generate()
-        key.save(config.key_path)
-        print(f"created node key at {config.key_path}")
+    there = config.key_path.exists()
+    key = SigningKey.load_or_create(config.key_path)
+    print(f"node key already present at {config.key_path}" if there else f"created node key at {config.key_path}")
     ContentHasher.load_or_create(config.privacy_key_path)
     Ledger(config.ledger_path, key)  # creates the ledger schema
     print(f"public key: {key.public_hex()}")
@@ -63,19 +59,21 @@ def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEF
     return 0
 
 
-def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
+def _verify_ledger(config: Config, tenant: str | None = None, file: str | None = None) -> int:
+    if file is not None:  # a copy, say: only read, so where it lies does not matter
+        return _verify_rows(config, Path(file), tenant, asked=True)
+    asked, tenant = tenant is not None, tenant or DEFAULT_TENANT
     try:
         path = config.tenant_ledger_path(tenant)
     except TenantIdError as err:
         print(f"error: --tenant: {err}", file=sys.stderr)
         return 2
     try:
-        config.check_tenant_paths(tenant)
         try:  # as `serve` decides it: from the tokens
             multi = any(e.tenant != DEFAULT_TENANT for e in TokenStore.load_or_empty(config.tokens_path).entries)
         except Exception:  # noqa: BLE001 - unreadable or malformed: `serve` would refuse it
             multi = True  # cannot tell: the stricter rule
-        config.check_tenant_files_unshared(tenant, multi_tenant=multi)
+        config.check_tenant(tenant, multi_tenant=multi)
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -83,11 +81,36 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         # Opening it would create an empty ledger and call it intact.
         print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)
         return 2
-    key = SigningKey.load(config.key_path)
-    ledger = Ledger(path, key)
-    broken = ledger.verify(key.public_hex())
+    return _verify_rows(config, path, tenant, asked)
+
+
+def _verify_rows(config: Config, path: Path, tenant: str | None, asked: bool) -> int:
+    """Check a ledger's chain and, by its signed records, that it is ``tenant``'s (None: say whose)."""
+    try:
+        rows = read_rows(path)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    try:
+        public_key = SigningKey.load(config.key_path).public_hex()
+    except (OSError, TypeError, ValueError) as err:  # not 1, which means a broken chain
+        why = getattr(err, "strerror", None) or "not a node key"
+        print(f"error: {path} was not checked: the node key {config.key_path} cannot be used: {why}", file=sys.stderr)
+        return 2
+    broken = verify_rows(rows, public_key)
     if broken is None:
+        try:
+            owner = check_ledger_owner(rows, tenant, path)
+            if asked and tenant and not rows:
+                raise ValueError(f"{path} is empty: ownership not shown")
+        except ValueError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
         print("ledger intact")
+        if owner is None and (asked or tenant is None):
+            print("note: nothing in it shows whose it is", file=sys.stderr)
+        elif tenant is None:
+            print(f"note: it is the ledger of {tenant_name(owner)}", file=sys.stderr)
         return 0
     print(f"ledger BROKEN at seq {broken}", file=sys.stderr)
     return 1
@@ -240,7 +263,12 @@ def _serve(config: Config, host: str, port: int) -> int:
             print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
                   "the default tenant's broker feed, so a business unit's held steps are never "
                   "released (run a node with business units in shadow mode)", file=sys.stderr)
-    uvicorn.run(build_app(config), host=host, port=port)
+    try:
+        app = build_app(config)
+    except ValueError as err:  # a setting, a token or a tenant's folder the node refuses
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    uvicorn.run(app, host=host, port=port)
     return 0
 
 
@@ -275,8 +303,10 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=8701)
 
     p_verify = sub.add_parser("verify-ledger", help="verify the signed hash chain")
-    p_verify.add_argument("--tenant", default=DEFAULT_TENANT, type=_tenant_arg,
+    p_verify.add_argument("--tenant", type=_tenant_arg,
                           help="verify this business unit's ledger (default: the default tenant's)")
+    p_verify.add_argument("--file", help="verify this ledger file instead, a copy for example (opened read-only); "
+                                         "with --tenant, refuse one that is another tenant's")
 
     p_case = sub.add_parser("verify-case", help="verify a case export (GET /v1/cases/{id}/export)")
     p_case.add_argument("export", help="the exported case JSON file")
@@ -310,13 +340,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.cmd == "init":
-        return _init_node(config)
+        try:
+            return _init_node(config)
+        except (OSError, ValueError, sqlite3.Error) as err:
+            print(f"error: node.key, privacy.key or ledger.db in {config.data_dir} cannot be used: {err}", file=sys.stderr)
+            return 2
     if args.cmd == "token":
         return _token_create(config, args.name, args.role, args.tenant)
     if args.cmd == "serve":
         return _serve(config, args.host, args.port)
     if args.cmd == "verify-ledger":
-        return _verify_ledger(config, args.tenant)
+        return _verify_ledger(config, args.tenant, args.file)
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
     if args.cmd == "replay":

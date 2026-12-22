@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-import socket
+import re
 import subprocess
 import sys
 import time
@@ -49,10 +49,11 @@ def _span(trace, span, agent, exfil=True):
     return {"context": {"trace_id": trace, "span_id": span}, "start_time": "2026-12-18T00:00:00Z", "attributes": attrs}
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _address(log: Path) -> str:
+    """Where a node started with ``--port 0`` listens, once it says so. A port picked here
+    and given back could be another process's by the time the node binds it."""
+    m = re.search(r"Uvicorn running on (http://\S+)", log.read_text())
+    return m.group(1) if m else ""
 
 
 @pytest.fixture(scope="module")
@@ -63,19 +64,18 @@ def live_node(tmp_path_factory):
     tokens = {r: add_token(data / "tokens.yaml", r, [r]) for r in ("ingest", "auditor", "analyst")}
     # A second analyst: exports are limited per token (one every few seconds).
     tokens["analyst2"] = add_token(data / "tokens.yaml", "analyst2", ["analyst"])
-    port = _free_port()
     env = {**os.environ, "AGENTXDR_DATA_DIR": str(data), "AGENTXDR_MODE": "shadow"}
     for k in ("AGENTXDR_BROKER_URL", "AGENTXDR_ROUTER_URL", "AGENTXDR_JUDGE_URL", "AGENTXDR_ALERT_WEBHOOK",
               "AGENTXDR_MEMGRAPH_URI"):
         env.pop(k, None)
     log = (data / "serve.log").open("w")
-    proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--host", "127.0.0.1", "--port", str(port)],
+    proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--host", "127.0.0.1", "--port", "0"],
                             env=env, stdout=log, stderr=subprocess.STDOUT)
-    base = f"http://127.0.0.1:{port}"
     try:
         for _ in range(100):
+            base = _address(data / "serve.log")
             try:
-                if httpx.get(base + "/health", timeout=1).status_code == 200:
+                if base and httpx.get(base + "/health", timeout=1).status_code == 200:
                     break
             except httpx.HTTPError:
                 pass

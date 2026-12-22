@@ -352,11 +352,11 @@ def test_export_fails_against_a_ledger_with_one_altered_record(exported):
     c, _t, cfg, _cid, doc = exported
     raw = sqlite3.connect(str(cfg.ledger_path))
     raw.execute("DROP TRIGGER records_no_update")
-    raw.execute("UPDATE records SET body = replace(body, '\"tool\"', '\"tooL\"') WHERE seq = 1")
+    raw.execute("UPDATE records SET body = replace(body, '\"tool\"', '\"tooL\"') WHERE seq = 2")
     raw.commit()
     raw.close()
     v = verify_case_export(doc, _public(c), _ledger(cfg))
-    assert not v.ok and any("ledger itself is broken at seq 1" in p for p in v.problems), v.problems
+    assert not v.ok and any("ledger itself is broken at seq 2" in p for p in v.problems), v.problems
     # Negative control: the export alone still verifies; it is the ledger that broke.
     assert verify_case_export(doc, _public(c)).ok
 
@@ -536,16 +536,17 @@ def test_a_rejected_body_names_no_unknown_field(node):
 def test_case_reads_use_the_ledger_indexes(node):
     # Case reads go through indexes, not a scan of every record (bounded work per request).
     c, _t, cfg = node
+    from agentxdr._core.ledger import _INDEXED, index_query
+
     db = sqlite3.connect(str(cfg.ledger_path))
-    plans = {
-        "trace_id": "SELECT * FROM records WHERE json_extract(body, '$.payload.trace_id') IN (?)",
-        "detections_ref": "SELECT * FROM records WHERE kind = 'detections' AND json_extract(body, '$.payload.record_id') IN (?)",
-        "triage_alert": "SELECT * FROM records WHERE kind = 'triage' AND json_extract(body, '$.payload.alert_id') IN (?)",
-        "case_id": "SELECT * FROM records WHERE kind = 'case' AND json_extract(body, '$.payload.case_id') IN (?)",
-    }
-    for name, sql in plans.items():
-        plan = " ".join(str(r[-1]) for r in db.execute("EXPLAIN QUERY PLAN " + sql, ("x",)))
-        assert "USING INDEX" in plan, (name, plan)
+    for older in (False, True):
+        if older:  # a ledger made by an earlier build: its indexes, of the same names, hold every body
+            for (name, sql) in db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql LIKE '%json_valid%'").fetchall():
+                db.execute(f"DROP INDEX {name}")
+                db.execute(sql.replace(" AND json_valid(body)", "").replace(" WHERE json_valid(body)", ""))
+        for name, (_expr, _kind, index) in _INDEXED.items():
+            plan = " ".join(str(r[-1]) for r in db.execute("EXPLAIN QUERY PLAN " + index_query(name, 1), ("x",)))
+            assert f"USING INDEX {index or 'sqlite_autoindex_records'}" in plan, (older, name, plan)
     db.close()
 
 

@@ -172,9 +172,11 @@ def test_the_broker_signature_is_kept_on_the_verdict(plane, tmp_path):
 def test_find_takes_only_payload_paths_and_uses_the_index(plane):
     with pytest.raises(ValueError):
         plane.ledger.find("check", "$.payload.x') OR 1=1 --", "v")
-    plan = plane.ledger._db.execute(
-        "EXPLAIN QUERY PLAN SELECT * FROM records WHERE kind = ? AND json_extract(body, '$.payload.span_id') = ?",
-        ("check", "x")).fetchall()
+    sent: list[str] = []
+    plane.ledger._db.set_trace_callback(sent.append)
+    plane.ledger.find("check", "$.payload.span_id", "x")
+    plane.ledger._db.set_trace_callback(None)
+    plan = plane.ledger._db.execute("EXPLAIN QUERY PLAN " + sent[0]).fetchall()
     assert "records_check_span" in str([tuple(r) for r in plan])
 
 

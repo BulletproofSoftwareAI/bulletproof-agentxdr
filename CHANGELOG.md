@@ -43,7 +43,8 @@ need a contain token with the `responder` role only (see Changed, below).
   `tenants/` and each tenant folder are opened without following a symbolic link, must
   belong to the account the node runs as, and the mode is set on the folder opened. A
   folder of another account (`chown` it), or one the node's account cannot read
-  (`chmod 700` it), stops the start and is left as it was. Where the platform cannot tell
+  (`chmod 700` it), stops the start and is left as it was. On macOS, so does one with an
+  access list that allows anything (`chmod -N` it). Where the platform cannot tell
   who owns a folder (native Windows), a node with business units refuses to start.
 - **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
   unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to

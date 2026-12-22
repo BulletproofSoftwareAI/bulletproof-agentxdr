@@ -8,6 +8,7 @@ marker, in its text or its headers. A new body route needs an entry in ``bodies`
 """
 
 import copy
+import json
 import re
 from typing import Any, Iterator
 
@@ -57,6 +58,33 @@ REACHED = {
     "/v1/cases/{case_id}/links": ["alert_ids[0]", "alert_ids[1]", "trace_ids[0]", "trace_ids[1]"],
     "/v1/release": ["step-up"], "/v1/memory/rollbacks/{rollback_id}/undo": ["step-up"],
 }
+
+
+#: For each route, changes that refuse a request for a reason of their own, with the answer's
+#: status: sent with the marker in every other place, so the refusal is not about the marker.
+NO_STEP_UP = (403, {"step_up": {"token": "not-the-token"}}, {})
+FAULTS: dict[str, list[tuple[int, dict[str, Any], dict[str, str]]]] = {
+    "/v1/ingest/router": [(422, {"payload": 7}, {})],
+    "/v1/check": [(422, {"payload": 7}, {})],
+    "/v1/ingest/otel": [(422, {"context": 7}, {})],
+    "/v1/alerts/triage": [(404, {"alert_ids": ["missing"]}, {}), (422, {"status": "bad"}, {})],
+    "/v1/alerts/{alert_id}/triage": [(404, {}, {"alert_id": "missing"}), (422, {"status": "bad"}, {})],
+    "/v1/release": [NO_STEP_UP],
+    "/v1/memory/rollbacks/{rollback_id}/undo": [NO_STEP_UP],
+    "/v1/cases": [(404, {"alert_ids": ["missing"]}, {}), (404, {"trace_ids": ["missing"]}, {})],
+    "/v1/cases/{case_id}/notes": [(404, {}, {"case_id": "missing"})],
+    "/v1/cases/{case_id}/links": [(404, {"alert_ids": ["missing"]}, {}), (404, {"trace_ids": ["missing"]}, {}),
+                                  (404, {}, {"case_id": "missing"})],
+    "/v1/cases/{case_id}/status": [(404, {}, {"case_id": "missing"}), (422, {"status": "bad"}, {})],
+    "/v1/console/signout": [(422, {"cause": 7}, {})],
+}
+
+
+def faulty(body: Any, fault: Any) -> Any:
+    """``body`` with ``fault`` laid over it, level by level."""
+    if not (isinstance(body, dict) and isinstance(fault, dict)):
+        return fault
+    return {**body, **{k: faulty(body.get(k), v) for k, v in fault.items()}}
 
 
 def placed(body: Any, marker: str) -> Iterator[Any]:
@@ -160,6 +188,30 @@ def test_no_error_answer_repeats_what_a_body_held(node, path):
     assert answers, "no request was refused, so nothing was checked"
     for want in REACHED.get(path, []):
         assert any(want in a for a in answers), f"no refusal reached {want}"
+
+
+@pytest.mark.parametrize("path", sorted(bodies()))
+def test_a_refusal_for_one_field_repeats_no_other(node, path):
+    """The secret in one place, the reason for the refusal in another."""
+    client, token = node
+    valid, ids = _seed(client, token)
+    headers = {"Authorization": f"Bearer {token}"}
+    for status, fault, other_ids in FAULTS[path]:
+        url = path.format(**{**ids, **other_ids})
+        r = client.post(url, json=faulty(valid[path], fault), headers=headers)
+        assert r.status_code == status, (path, fault, r.text)
+        for marker in (token, "SECRET-canary-value"):
+            reached = 0
+            for body in placed(valid[path], marker):
+                if not isinstance(body, dict):
+                    continue
+                sent = faulty(body, fault)
+                r = client.post(url, json=sent, headers=headers)
+                assert 400 <= r.status_code < 500, (path, sent, r.text)
+                reached += r.status_code == status and marker in json.dumps(sent)
+                for secret in (marker, token):  # the token is sent with every request
+                    assert not holds(r, secret), (path, fault, r.status_code)
+            assert reached, f"{path}: no request with the marker was refused for {fault or other_ids}"
 
 
 @pytest.mark.parametrize("context", ["text", 7, ["a"], None])

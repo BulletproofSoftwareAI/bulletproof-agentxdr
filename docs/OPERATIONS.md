@@ -342,7 +342,10 @@ tenant: one node key signs every tenant's ledger.
   check what is in it, then give that one folder to the node's account as an administrator
   (`chown <node account> <folder>`, not `-R`: a file inside may be a hard link to one
   elsewhere); `chmod` does not help there. If the node's account
-  owns it but cannot read it, `chmod 700` it. Business units need Linux or macOS: on
+  owns it but cannot read it, `chmod 700` it. On macOS an access list can let another
+  account in at mode 0700: `tenants/` or a tenant folder with one that allows anything also
+  stops the start (`ls -lde <folder>` shows it, `chmod -N <folder>` removes it; a new folder
+  can inherit one from the data dir, whose own list is yours to check). Business units need Linux or macOS: on
   native Windows the node cannot check a folder's owner and refuses to start with a
   tenant's token. A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has

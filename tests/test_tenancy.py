@@ -29,6 +29,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -1685,15 +1686,66 @@ def test_verify_ledger_refuses_a_tenant_where_folder_owners_cannot_be_checked(tm
         os.chmod(acme, 0)
     elif fault == "linked":
         os.link(acme / "ledger.db", tmp_path / "other")
+    shut_out = not os.access(acme, os.R_OK | os.X_OK)  # root is not, whatever the mode
     monkeypatch.delattr(os, "geteuid", raising=False)
     capsys.readouterr()
     try:
         assert cli_main(["verify-ledger", "--tenant", "acme"]) == 2
         assert "not supported on this platform" in capsys.readouterr().err
         # The default tenant's ledger still verifies, unless what it may share cannot be read.
-        assert cli_main(["verify-ledger"]) == (2 if fault == "unreadable" else 0)
+        assert cli_main(["verify-ledger"]) == (2 if shut_out else 0)
     finally:
         os.chmod(acme, 0o700)
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
+@pytest.mark.parametrize("what,mode,says", [
+    ("", 0o000, "acme cannot be read"), ("", 0o400, "acme cannot be read"),
+    ("ledger.db", 0o000, "ledger.db cannot be read"), ("privacy.key", 0o000, "privacy.key cannot be read")])
+def test_state_the_node_cannot_read_is_refused_with_a_reason(tmp_path, monkeypatch, capsys, what, mode, says):
+    """A refusal that names the folder or file, not a traceback, offline and at start."""
+    cfg = _two_tenants(tmp_path)
+    acme = cfg.data_dir / "tenants" / "acme"
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    os.chmod(acme / what, mode)
+    try:
+        capsys.readouterr()
+        assert cli_main(["verify-ledger", "--tenant", "acme"]) == 2
+        assert says in capsys.readouterr().err
+        with pytest.raises(ValueError, match=says):
+            build_app(cfg)
+    finally:
+        os.chmod(acme / what, 0o700)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access lists")
+@pytest.mark.parametrize("which", ["tenants", "tenants/acme"])
+def test_a_macos_access_list_that_allows_an_account_is_refused(tmp_path, which):
+    """Mode 0700 leaves it in place, so the account could still swap the tenant's files."""
+    cfg = _two_tenants(tmp_path)
+    folder = cfg.data_dir / which
+
+    def acl(*args):
+        subprocess.run(["/bin/chmod", *args, str(folder)], check=True)
+
+    acl("+a", "everyone deny delete")  # takes access away: no reason to refuse
+    build_app(cfg)
+    acl("+a", "everyone allow add_file,delete_child")
+    os.chmod(folder, 0o700)
+    with pytest.raises(ValueError, match="access list.*chmod -N"):
+        build_app(cfg)
+    acl("-N")
+    build_app(cfg)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access lists")
+def test_a_macos_access_list_inherited_by_a_new_tenant_folder_is_refused(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.data_dir.mkdir(parents=True)
+    subprocess.run(["/bin/chmod", "+a", "everyone allow add_file,delete_child,directory_inherit", str(cfg.data_dir)],
+                   check=True)
+    with pytest.raises(ValueError, match="tenants has an access list"):
+        cfg.check_tenant("acme", start=True)
 
 
 def test_verify_ledger_changes_no_mode_and_lets_another_account_look(tmp_path, monkeypatch):

@@ -28,6 +28,8 @@ const FEED_LIMIT = 500;
 const ALERT_LIMIT = 200;
 const REFRESH_MS = 15000;
 const LIST_LIMIT = 200;
+// Memory rollback is not available in this version: its panel stays hidden and its routes are not called.
+const MEMORY_ROLLBACK = false;
 const SEVERITIES = ['high', 'medium', 'low'];
 const RANK = { low: 0, medium: 1, high: 2 };
 const TRIAGE = ['new', 'acknowledged', 'false_positive', 'escalated'];
@@ -610,7 +612,7 @@ function renderResponses(d) {
     box.append(row);
   }
   if (classes.length && !can('release')) box.append(el('p', 'muted small', 'Release needs an operator token, with step-up.'));
-  renderRollbacks(d.rollbacks);
+  if (MEMORY_ROLLBACK) renderRollbacks(d.rollbacks);
   const rows = $('response-rows');
   rows.replaceChildren();
   if (!r.responses.length) { emptyRow(rows, 5, 'No responses yet. A detection a playbook covers, or a release, appears here.'); return; }
@@ -679,7 +681,7 @@ function renderPlaybooks(d) {
 
 const HEALTH_KIND = { ok: 'ok', off: '', degraded: 'sev-medium', down: 'bad' };
 const HEALTH_LABEL = { ledger: 'Ledger', judge: 'Judge (tier 3)', broker_feed: 'Broker feed', router_feed: 'Event-router feed',
-                       containment: 'Containment link', memory_rollback: 'Memory rollback link', alert_webhook: 'Alert webhook',
+                       containment: 'Containment link', memory_rollback: 'Memory rollback', alert_webhook: 'Alert webhook',
                        tenant_ledgers: 'Tenant ledgers' };
 
 function renderHealth(d) {
@@ -1179,14 +1181,14 @@ async function load() {
       api('/v1/stats'), api(`/v1/alerts?limit=${ALERT_LIMIT}`), api(`/v1/feed?limit=${FEED_LIMIT}`),
       api('/v1/catalog'), api('/v1/ledger/verify'), api(`/v1/holds?limit=${LIST_LIMIT}`),
       api(`/v1/verdicts?limit=${LIST_LIMIT}`), api(`/v1/responses?limit=${LIST_LIMIT}`), api('/v1/playbooks'),
-      api(`/v1/cases?limit=${LIST_LIMIT}`), api('/v1/memory/rollbacks'),
+      api(`/v1/cases?limit=${LIST_LIMIT}`), MEMORY_ROLLBACK ? api('/v1/memory/rollbacks') : null,
     ]);
     const cat = new Map((catalog.detections || []).map((e) => [e.id, e]));
     fresh = { health, stats, verify, alerts: alerts.alerts || [], sessions: buildSessions(feed.events || []),
               catalog: cat, catalogVersion: catalog.version, holds: holds.holds || [], verdicts: verdicts.verdicts || [],
               responses: { responses: responses.responses || [], contained: responses.contained || [],
                            owed: responses.owed || [], containment_link: Boolean(responses.containment_link) },
-              rollbacks: { memory_link: Boolean(rollbacks.memory_link), held: rollbacks.held || [], owed: rollbacks.owed || [] },
+              rollbacks: rollbacks && { memory_link: Boolean(rollbacks.memory_link), held: rollbacks.held || [], owed: rollbacks.owed || [] },
               playbooks: { version: playbooks.version, containment_link: Boolean(playbooks.containment_link),
                            playbooks: playbooks.playbooks || [] },
               cases: (cases.cases || []).map((c) => ({ ...c, alert_ids: c.alert_ids || [], trace_ids: c.trace_ids || [] })) };
@@ -1219,7 +1221,7 @@ async function load() {
   // The case detail is read only while the Cases view is open (and when it is opened).
   else if (state.tab === 'cases') loadCase();
   $('foot').textContent = can('release')
-    ? 'Operator: you can triage alerts, work cases, release classes this node contained and undo its memory rollbacks (both ask for your token again and a reason). Every action is a signed ledger record.'
+    ? 'Operator: you can triage alerts, work cases and release classes this node contained (this asks for your token again and a reason). Every action is a signed ledger record.'
     : can('triage')
       ? 'Analyst: you can triage alerts and work cases; each change is a signed ledger record. Release needs an operator.'
       : 'Auditor: read-only view; you can export a case.';

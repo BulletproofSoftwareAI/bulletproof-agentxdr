@@ -23,14 +23,14 @@ services:
       # The stock image has no Memgraph driver: a URI from .env would stop it at startup.
       # To use Memgraph, build with the memgraph extra and override this in compose.override.yaml.
       AGENTXDR_MEMGRAPH_URI: ""
+      # The mode in front of the compose command (AGENTXDR_MODE=shadow docker compose up). Not
+      # named AGENTXDR_MODE here: that entry would hide the mode of an env_file, even when empty.
+      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-}
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
       AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-}
       AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-}
-      AGENTXDR_MEMORY_URL: ${AGENTXDR_MEMORY_URL:-}
-      AGENTXDR_MEMORY_KEY: ${AGENTXDR_MEMORY_KEY:-}
-      AGENTXDR_MEMORY_ROLLBACK: ${AGENTXDR_MEMORY_ROLLBACK:-}
       AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-}
       AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-}
       AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-high}

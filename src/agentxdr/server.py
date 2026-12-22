@@ -3,7 +3,7 @@
 Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /health                         public (health/v1: status ok, degraded or down, per-check detail)
   GET  /.well-known/agentxdr-node.json  public
-  GET  /.well-known/agentdr-node.json   public, same document (pre-0.4.0 path, until 0.5.0)
+  GET  /.well-known/agentdr-node.json   public, same document (pre-0.4.0 path, until 0.6.0)
   GET  /console                        public page; it asks for a token
   GET  /console/cases                  the same page, opened on the Cases view
   GET  /console/{app.js,console.css}   public static assets (strict CSP)
@@ -24,8 +24,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
   GET  /v1/playbooks       reader              the loaded response playbooks
   POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
-  GET  /v1/memory/rollbacks  reader            memory rollbacks this node made and holds, and retires owed
-  POST /v1/memory/rollbacks/{id}/undo  operator + step-up  restore what one of this node's rollbacks retired
+  GET  /v1/memory/rollbacks, POST /v1/memory/rollbacks/{id}/undo  501: memory rollback is not available in this version
   GET  /v1/cases           reader              cases (?status= open | closed)
   POST /v1/cases           analyst | operator  open a case from alerts and/or sessions (signed case record)
   GET  /v1/cases/{id}      reader              one case: state, notes, and its timeline from the ledger
@@ -316,9 +315,8 @@ class Plane:
         if node_links and config.broker_url and config.broker_contain_token:
             link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
                                        client=broker_client)
-        # Memory rollback (C2.4) needs both a memory URL and the bridge key; without
-        # them the rollback action records not_acted and the node calls nothing. It is
-        # experimental and off unless AGENTXDR_MEMORY_ROLLBACK=experimental.
+        # Memory rollback (C2.4) is not available in this version: no setting makes
+        # config.memory_rollback true, no shipped playbook names it, and both routes answer 501.
         memory = MemoryLink(enabled=config.memory_rollback)
         if node_links and config.memory_url and config.memory_key:
             memory.client = MemoryRollback(config.memory_url, config.memory_key, client=memory_client)
@@ -569,7 +567,7 @@ class Plane:
         memory = self.responses.memory
         if not memory.enabled:
             checks.append({"name": "memory_rollback", "status": "off",
-                           "detail": "experimental, off (AGENTXDR_MEMORY_ROLLBACK=experimental turns it on)"})
+                           "detail": "not available in this version"})
         elif not memory.configured:
             checks.append({"name": "memory_rollback", "status": "off", "detail": "not configured (no memory link)"})
         elif memory.last_ok is False:
@@ -1021,7 +1019,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/.well-known/agentxdr-node.json")
-    @app.get("/.well-known/agentdr-node.json")  # pre-0.4.0 path, kept until 0.5.0
+    @app.get("/.well-known/agentdr-node.json")  # pre-0.4.0 path, kept until 0.6.0
     def node() -> dict[str, Any]:
         # Every tenant's ledger is signed with this one node key.
         return {"component": "agentxdr", "version": __version__, "public_key": default_plane.key.public_hex()}
@@ -1247,10 +1245,15 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         except httpx.HTTPError as err:
             raise HTTPException(502, f"broker unreachable ({type(err).__name__})") from None
 
+    def memory_rollback_or_501() -> None:
+        if not config.memory_rollback:
+            raise HTTPException(501, "memory rollback is not available in this version")
+
     @app.get("/v1/memory/rollbacks")
     def memory_rollbacks(s: Scope = reader) -> dict[str, Any]:
         """Memory rollbacks this node made and has not undone (what undo can restore here), and
         retires still owed after a bridge failure; rebuilt from the ledger at start (C2.4)."""
+        memory_rollback_or_501()
         plane = s.plane
         held, owed = plane.responses.memory_snapshot()
         return {"memory_link": plane.responses.memory.configured,
@@ -1261,6 +1264,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     @app.post("/v1/memory/rollbacks/{rollback_id}/undo")
     def undo_rollback(rollback_id: str, body: dict, s: Scope = operator) -> dict[str, Any]:
+        memory_rollback_or_501()
         caller, plane = s.caller, s.plane
         # A human's call, with step-up, like a release: restore at the memory bridge what one of
         # this node's rollbacks retired, recorded as a signed response naming the caller and reason.

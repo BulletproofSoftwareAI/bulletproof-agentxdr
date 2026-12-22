@@ -1,11 +1,14 @@
 """Runtime configuration, from environment with safe defaults.
 
 Each AGENTXDR_<NAME> below is also read as AGENTDR_<NAME> (the pre-0.4.0 name)
-when the new one is unset; that fallback is removed in 0.5.0.
+when the new one is unset; that fallback is removed in 0.6.0.
 
 AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
                     or ./.agentdr when only that one exists)
 AGENTXDR_MODE       shadow | enforce (default shadow)
+AGENTXDR_COMPOSE_MODE  set by the standalone compose file only: the mode named in front
+                    of the compose command, used when AGENTXDR_MODE is unset; another
+                    mode there is refused at startup
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
 AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
@@ -14,16 +17,8 @@ AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
                     but its unfreeze needs a step-up AgentXDR cannot send, so release
                     fails; operator on 0.3.1 and older. Unset = alert-only; with it,
                     the broker URL and enforce mode, playbooks can freeze an agent
-AGENTXDR_MEMORY_URL    the memory governance bridge base url (its POST
-                    /memory/rollback, from bulletproof-memory) for the rollback
-                    playbook action (unset = rollback off)
-AGENTXDR_MEMORY_KEY    the bridge's x-api-key: a principal with the read and rollback grants.
-                    Unset = rollback off; with it, the memory URL and enforce
-                    mode, playbooks can retire the memory ids a poisoned write names
-AGENTXDR_MEMORY_ROLLBACK  experimental turns the memory rollback on (it is
-                    experimental); any other value or unset = off: the rollback
-                    action records not_acted and no retire, owed retry or undo
-                    reaches the bridge (existing records still replay)
+AGENTXDR_MEMORY_ROLLBACK  memory rollback is not available in this version: unset
+                    or off; any other value is refused at startup
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
@@ -88,6 +83,29 @@ def parse_mode(value: str | None) -> str:
     return mode
 
 
+def mode_from_env() -> str:
+    """``AGENTXDR_MODE``, or the mode named in front of the compose command. Compose hands the
+    second over as ``AGENTXDR_COMPOSE_MODE``; it never reaches the service otherwise. Two
+    different ones are refused: neither may win without a word."""
+    named, compose = _env("MODE"), (_env("COMPOSE_MODE") or "").strip()
+    if not compose:
+        return parse_mode(named)
+    mode = parse_mode(compose)
+    if named and parse_mode(named) != mode:
+        raise ValueError(f"the compose command says AGENTXDR_MODE={mode}, the settings file says {parse_mode(named)}: "
+                         "set the mode in one place, or the same in both")
+    return mode
+
+
+def refuse_memory_rollback(value: str | None) -> bool:
+    """Memory rollback is not available in this version: always False, and any value but
+    empty or ``off`` is refused, so nobody believes it runs."""
+    if (value or "").strip().lower() not in ("", "off"):
+        raise ValueError(f"memory rollback is not available in this version: remove AGENTXDR_MEMORY_ROLLBACK or set it "
+                         f"to off (it is {value!r})")
+    return False
+
+
 def parse_idle_minutes(value: str | None) -> int:
     """Whole minutes to seconds; empty = the default, 0 turns idle sign-out off, at most 24 hours."""
     if value is None or value.strip() == "":
@@ -125,7 +143,7 @@ def parse_origins(value: str | None) -> frozenset[str]:
 
 
 def _env(name: str, default: str | None = None) -> str | None:
-    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.5.0), else ``default``.
+    """``AGENTXDR_<name>``, else the pre-0.4.0 ``AGENTDR_<name>`` (until 0.6.0), else ``default``.
 
     An empty value counts as unset: the standalone compose file passes every setting as
     ``${AGENTXDR_<name>:-}``, so a setting the operator left out arrives empty. It must
@@ -286,7 +304,7 @@ class Config:
     broker_contain_token: str | None = None
     memory_url: str | None = None
     memory_key: str | None = field(default=None, repr=False)  # can retire any memory at the bridge (read + rollback grants)
-    memory_rollback: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental only; off by default
+    memory_rollback: bool = False  # not available in this version: no setting turns it on (tests of the code do)
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
     export_min_interval_s: float = 10.0
@@ -539,7 +557,7 @@ class Config:
         tokens_file = _env("TOKENS_FILE")
         return cls(
             data_dir=Path(data_dir) if data_dir else _default_data_dir(),
-            mode=parse_mode(_env("MODE")),
+            mode=mode_from_env(),
             broker_url=_env("BROKER_URL"),
             broker_token=_env("BROKER_TOKEN"),
             tokens_file=Path(tokens_file) if tokens_file else None,
@@ -563,7 +581,7 @@ class Config:
             broker_contain_token=_env("BROKER_CONTAIN_TOKEN") or None,
             memory_url=_env("MEMORY_URL") or None,
             memory_key=_env("MEMORY_KEY") or None,
-            memory_rollback=_env("MEMORY_ROLLBACK") == "experimental",
+            memory_rollback=refuse_memory_rollback(_env("MEMORY_ROLLBACK")),
             console_idle_s=parse_idle_minutes(_env("CONSOLE_IDLE_MINUTES")),
             console_origins=parse_origins(_env("CONSOLE_ORIGINS")),
         )

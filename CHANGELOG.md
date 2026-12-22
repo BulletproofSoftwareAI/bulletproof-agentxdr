@@ -34,8 +34,43 @@ required, and the top-level `reason` moves to `step_up.reason`:
   new body, or the console, releases it. No setting restores the old body.
 - The role (`operator`) and the success answer are unchanged.
 
-Details: `docs/OPERATIONS.md`, "Step-up on destructive requests". Brokers after 0.4.0 also
-need a contain token with the `responder` role only (see Changed, below).
+Details: `docs/OPERATIONS.md`, "Step-up on destructive requests".
+
+### Upgrading with a broker after 0.4.0: the contain token
+
+Only for a node that freezes agents (`AGENTXDR_BROKER_CONTAIN_TOKEN` is set). With an
+`operator` token such a broker still freezes, but every release answers 502 `unfreeze failed:
+broker refused (403 step-up required)` and the class stays frozen. Before you upgrade the broker:
+
+1. At the broker, run `aab token create agentxdr-contain --roles responder`. It prints the new token.
+2. Put it in `AGENTXDR_BROKER_CONTAIN_TOKEN` in the node's `.env` and run `docker compose up -d`.
+3. `GET /health` shows the check `containment` as `ok`. A token that cannot release shows only
+   at the first release: the check then turns `degraded` and names the role.
+
+### Not included: memory rollback
+
+Memory rollback is not included in this release. A poisoned memory write is detected and
+alerted on, as before; `GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo`
+answer 501. No release had it. If you built from main and set `AGENTXDR_MEMORY_ROLLBACK`,
+remove it or set it to `off`: with any other value the node does not start, and says so.
+
+### Changed (settings)
+
+- **The pre-0.4.0 `AGENTDR_*` names stay until 0.6.0**, not 0.5.0 as announced: the variables, the
+  `agentdr` command and import, the `.agentdr` data dir and `/.well-known/agentdr-node.json`.
+- **A setting the node refuses at the start is one `error:` line** and exit 2, not a traceback.
+
+### Fixed (mode in front of the compose command)
+
+- **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
+  other way round, without a word. The mode in front of the command now counts when the settings files
+  name none; if they name the other mode, the node does not start and says to set it in one place.
+  Take over the new `compose.yaml` (`install.sh` writes it).
+
+### Added (memory ids on a step)
+
+- A step may name the memory ids it wrote (`bulletproof.memory_ids` in an OTel span, `memory_ids`
+  from the event-router). They are kept on its record; a malformed list is refused at ingest.
 
 ### Fixed (review findings left open on #30 and #32; error answers)
 
@@ -150,7 +185,7 @@ need a contain token with the `responder` role only (see Changed, below).
   from the request; another tenant's id answers as an unknown id does, and nothing is
   recorded. On a shared Memgraph each tenant has its own label prefix. A business
   unit's alerts, `/v1/whoami`, console sign-in and `/v1/stats` name its tenant, and the
-  console shows it. Feeds, containment, the memory rollback and broker verdicts stay
+  console shows it. Feeds, containment and broker verdicts stay
   with the default tenant. `agentxdr verify-ledger --tenant` checks a tenant's ledger.
   Each tenant has its own SIEM exporter (queues and counters). With tenants, `GET
   /health` shows no counts, takes each dependency's worst tenant, and adds a
@@ -174,48 +209,7 @@ need a contain token with the `responder` role only (see Changed, below).
   signs one tenant out and another in on the same page and holds a case export past
   sign-out.
 
-### Added (Phase 2: memory rollback end to end, C2.4)
-
-- **`scripts/memory-rollback-e2e.sh` and `tests/test_memory_rollback_e2e.py`** run the
-  memory rollback against a real, throwaway bulletproof-memory stack (Qdrant, an
-  embedding stub and the memory server, with per-principal access): a planted poisoned
-  memory, named by a `memory_write` on the routing log the node pulls, is retired by the
-  `rollback-memory-poisoning` playbook and no longer recalled, the memory beside it still
-  is, and the operator's undo restores it. Negative controls: a key with `read` only, an
-  `agent` key and a project-limited key are refused once and the memory stays recalled;
-  shadow mode and the rollback switched off send the bridge nothing. CI job
-  `memory-rollback-e2e` builds the memory server from a pinned commit and runs it.
-
-### Changed
-
-- **A refusal by the bridge's access policy is named as such.** bulletproof-memory's
-  per-principal access answers 403 `AccessDenied` for a key it knows when its policy
-  denies the call. The step now records `error: AccessDenied`, and health and the undo
-  answer say `memory bridge refused the call: the principal of AGENTXDR_MEMORY_KEY has no
-  rollback grant (grant it read and rollback in the bridge's access policy)` when the
-  bridge's reason is the missing grant, or a general access-policy message otherwise
-  (project limits, a broker check), instead of calling the key missing or wrong. A 401
-  keeps that message; the bridge's 500 when its access check fails stays `http_500`
-  (owed, and an undo with that answer stays unresolved). The docs show the
-  least-privilege principal for AgentXDR (`read` and `rollback`) in place of the bridge's
-  operator key.
-
 ### Fixed
-
-- **A reconciled memory rollback now knows the ids it holds.** After a lost retire answer,
-  the reconciling probe read the rollback's ids from the bridge's `get` under `ids`, but
-  bulletproof-memory answers them as `retired`, so the node held the rollback with no ids
-  and could not block an overlapping retire while an undo of it was unresolved. The test
-  bridge now answers in the real shape. When that `get` fails or answers no usable list,
-  the ids the retire named are kept as candidates (`retired_unconfirmed: true`,
-  `candidate_ids` on the step, `retired_unconfirmed` on the held listing): they hold back
-  an overlapping retire while an undo of the rollback is unresolved, but only the bridge's
-  own `restored` list counts one as restored. An answer that is empty, holds an entry that
-  is not an id or an id the retire did not name, lacks or mismatches its `rollback_id`, or
-  whose `count` is not the number of ids it lists is unconfirmed, and a refused `get` puts
-  its fixed message in the step's `refused`. A reconciled step recorded with no ids
-  replays its target ids, when it has them, as candidates. An undo that fails without a
-  refusal (a timeout) also clears an earlier refusal from health.
 
 - **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
   startup guard (#25) and 0.4.9's fixes.** The
@@ -269,37 +263,6 @@ need a contain token with the `responder` role only (see Changed, below).
   unpinned, or has records after its pin, exits 3 even when everything reproduced,
   unless `--unpinned` is passed. An empty ledger never passes, and bad input
   (including a malformed key or pin) exits 2.
-
-### Added (Phase 2: memory rollback, C2.4)
-
-- **Playbook action `rollback`** (playbooks version 3; actions in order of force are
-  now `alert`, `rollback`, `contain`). `alert-memory-poisoning` becomes
-  `rollback-memory-poisoning` (`[alert, rollback]`): a memory write sourced from tool
-  content retires, at the memory governance bridge, exactly the memory ids that write
-  names. The API is bulletproof-memory's rollback (OWASP Agent Memory Guard P2 item
-  15, `POST /memory/rollback`).
-- **Same fail stance as containment.** It acts only in enforce mode with
-  `AGENTXDR_MEMORY_URL` and `AGENTXDR_MEMORY_KEY` set; otherwise `not_acted` (`shadow`,
-  `no_memory_link`) with no call. Only an attributable `memory_write` read from a feed
-  the node pulls (the event-router log) that names ids acts (`skipped`: `not_a_write`,
-  `not_from_a_feed`, `unattributable_identity`, `no_memory_ids`,
-  `restored_by_operator`); never a time window or source. A step posted to
-  `/v1/ingest/*` alerts but never rolls back, since its ids are the caller's word.
-  Ids an operator restored are never retired again by the node.
-- **Idempotent retries.** Every retire carries `request_id: agentxdr:<step record
-  id>`. A network error, 5xx or `Partial` is owed and retried like an owed freeze
-  (back-off, bounded, enforce only, rebuilt from the ledger), finishing a part-way
-  rollback under the same `rollback_id`. A 4xx (`TooMany`, `ScanIncomplete`,
-  `RequestConflict`, invalid, refused key) is permanent. Records name the bridge's
-  error, never its text; a refused key shows a fixed message in health check
-  `memory_rollback`.
-- **Undo from the console.** `GET /v1/memory/rollbacks` lists this node's held
-  rollbacks and owed retires; `POST /v1/memory/rollbacks/{id}/undo` (operator, with
-  step-up) restores one and records `undone` or `already_undone`. The Responses view
-  shows them with an Undo button that uses the release step-up dialog.
-- **`bulletproof.memory_ids`** (OTel attribute, or `memory_ids` in an event-router
-  payload): the ids a memory step wrote, 1 to 1000 printable strings of up to 128
-  characters, kept on the step's record; a malformed list is refused at ingest.
 
 ### Added (Phase 3: A2A and delegation-graph detections, C3.1)
 

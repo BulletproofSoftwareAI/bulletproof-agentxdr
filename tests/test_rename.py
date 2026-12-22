@@ -1,4 +1,4 @@
-"""The AgentDR → AgentXDR rename (0.4.0) keeps the old names working until 0.5.0.
+"""The AgentDR → AgentXDR rename (0.4.0) keeps the old names working until 0.6.0.
 
 The agentdr package and command, AGENTDR_* variables, a .agentdr data dir and
 /.well-known/agentdr-node.json all still answer; the new names win.
@@ -17,7 +17,7 @@ from agentxdr.config import Config
 from agentxdr.server import build_app
 
 ROOT = Path(__file__).resolve().parents[1]
-WARNING = "the agentdr package is now agentxdr; the alias will be removed in 0.5.0"
+WARNING = "the agentdr package is now agentxdr; the alias will be removed in 0.6.0"
 
 
 def run_fresh(code):

@@ -331,7 +331,11 @@ def main(argv: list[str] | None = None) -> int:
                           help="exit 0 without a pinned head (a ledger cut short at its end would pass)")
 
     args = parser.parse_args(argv)
-    config = Config.from_env()
+    try:
+        config = Config.from_env()
+    except ValueError as exc:  # a setting that is refused
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.cmd in ("init", "token", "serve", "verify-ledger"):
         try:
             config.check_state_paths()

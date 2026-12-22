@@ -6,6 +6,7 @@ event-router's ``GET /events`` returns ``{"events": [...], "count": n}``.
 """
 
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -17,6 +18,8 @@ from agentxdr.collector.sources import fetch_broker_feed, fetch_router_log
 from agentxdr.config import Config
 from agentxdr.models import Consequence, Origin
 from agentxdr.normalizer import from_broker_record, from_routing_row
+from agentxdr.replay import replay_rows
+from agentxdr.respond.verdicts import BrokerVerdict
 from agentxdr.server import Plane, build_app
 
 
@@ -51,7 +54,7 @@ class FakeBroker:
         after = int(request.url.params["after_seq"])
         limit = int(request.url.params["limit"])
         page = [r for r in self.records if r["seq"] > after][:limit]
-        return httpx.Response(200, json={"records": page, "next_after_seq": page[-1]["seq"] if page else after})
+        return httpx.Response(200, content=json.dumps({"records": page, "next_after_seq": page[-1]["seq"] if page else after}))
 
 
 class FakeRouter:
@@ -65,7 +68,7 @@ class FakeRouter:
         after = int(request.url.params["after_id"])
         limit = int(request.url.params["limit"])
         page = [r for r in self.rows if r["id"] > after][:limit]
-        return httpx.Response(200, json={"events": page, "count": len(page)})
+        return httpx.Response(200, content=json.dumps({"events": page, "count": len(page)}))
 
 
 def client_for(handler):
@@ -280,3 +283,128 @@ def test_rows_at_or_below_the_cursor_are_never_ingested_again(plane, tmp_path):
     p.run_once()
     p.run_once()
     assert ledger_kinds(plane).count("agent_event") == 2 and p.stats()["broker"]["ingested"] == 2
+
+
+# -- a row that cannot be read ---------------------------------------------------------------
+
+BAD = "x\ud800"  # a lone surrogate: JSON carries it, no signed record can
+
+
+def _exfiltration(seq):
+    row = decision(seq, f"d{seq}", classification="restricted", tainted=True)
+    row["hold"] = {"sink_trust": "untrusted", "data_sensitivity": "sensitive"}  # what the broker's hold check sent
+    return row
+
+
+def _attack_after(name, bad):
+    """Three rows of the feed ``name``: a harmless one, one that cannot be read, and an attack."""
+    if name == "broker":
+        rows = [decision(1, "d1"), decision(2, "d2"), _exfiltration(3)]
+        if bad == "text":
+            rows[1] = decision(2, "d2", instance=BAD)
+        elif bad == "verb":
+            rows[1] = decision(2, "d2", verb=BAD)
+        else:
+            rows[1] = {"kind": "decision", "seq": 2, "decision": 7}
+        return FakeBroker(rows)
+    attack = {"kind": "tool_call", "tool": "wire", "origin": "tool_content", "consequence": "financial",
+              "token_id": "tok", "scope": "wire"}
+    rows = [routing_row(1, {"kind": "tool_call"}), routing_row(2, {"kind": "tool_call"}), routing_row(3, attack)]
+    if bad == "text":
+        rows[1] = routing_row(2, {"kind": "tool_call"}, correlation=BAD)
+    elif bad == "verb":
+        rows[1] = routing_row(2, {"kind": "tool_call", "span_id": BAD})
+    else:
+        rows[1] = routing_row(2, {"origin": "martians"})
+    return FakeRouter(rows)
+
+
+def _puller(plane, tmp_path, name, source, ingest=None):
+    p = FeedPuller(ingest or (lambda e: plane.ingest(e, inline=False)), tmp_path / "feeds.json",
+                   verdict=plane.record_verdict, unreadable=plane.record_unreadable_row)
+    (p.add_broker if name == "broker" else p.add_router)(client_for(source), "http://feed.test", None)
+    plane.feeds = p
+    return p
+
+
+def _payloads(plane, kind):
+    return [json.loads(r["body"])["payload"] for r in plane.ledger if r["kind"] == kind]
+
+
+@pytest.mark.parametrize("name", ["broker", "event_router"])
+@pytest.mark.parametrize("bad", ["text", "verb", "mapping"])
+def test_an_unreadable_row_is_reported_and_the_attack_after_it_is_seen(plane, tmp_path, caplog, name, bad):
+    # The row was tried again on every pull, so nothing after it was ever read.
+    p = _puller(plane, tmp_path, name, _attack_after(name, bad))
+    p.run_once()
+    st = p.stats()[name]
+    assert (st["cursor"], st["ingested"], st["skipped"], st["unreadable"], st["errors"]) == (3, 2, 1, 1, 0), st
+    assert st["last_error"] is None
+    signals = [d["signal"] for rec in _payloads(plane, "detections") for d in rec["detections"]]
+    assert {"broker": "exfiltration", "event_router": "indirect_injection"}[name] in signals  # the attack in row 3
+    # The row has a signed record and an alert of its own, naming the feed and the place, not the content.
+    skip, = _payloads(plane, "feed_skip")
+    assert skip["feed"] == name and skip["cursor"] == 2 and skip["error"]
+    alert, = [a for a in _payloads(plane, "alert") if a["signals"] == ["unreadable_feed_row"]]
+    assert alert["severity"] == "high" and plane.alerter.counters["alerts"] >= 2
+    label = {"broker": "broker_feed", "event_router": "router_feed"}[name]
+    check, = [c for c in plane.health()["checks"] if c["name"] == label]
+    assert "1 unreadable row skipped, last at 2" in check["detail"], check
+    public, = [c for c in plane.health(counts=False)["checks"] if c["name"] == label]
+    assert "unreadable rows skipped" in public["detail"] and "2" not in public["detail"]
+    assert f"{name} skipped" in caplog.text
+    assert plane.ledger.verify(plane.key.public_hex()) is None
+    p.run_once()  # not reported again
+    assert len(_payloads(plane, "feed_skip")) == 1
+
+
+def test_an_unreadable_verdict_does_not_stop_the_broker_feed(plane, tmp_path):
+    verdict = {"kind": "control", "seq": 1, "decision_id": "c1", "ts": "2026-12-11T00:00:01Z"}
+    p = _puller(plane, tmp_path, "broker", FakeBroker([verdict, _exfiltration(2)]))
+    p._feeds[0].mapper = lambda rec, real=p._feeds[0].mapper: (
+        BrokerVerdict.model_construct(decision_id=BAD) if rec["seq"] == 1 else real(rec))
+    p._verdict = lambda v: plane.ledger.append("verdict", {"decision_id": v.decision_id})
+    p.run_once()
+    assert p.cursor("broker") == 2 and p.stats()["broker"]["unreadable"] == 1
+    assert _payloads(plane, "detections")
+
+
+@pytest.mark.parametrize("where", ["step", "report"])
+def test_a_ledger_that_does_not_write_still_holds_the_feed(plane, tmp_path, where):
+    """Only the row's own content skips it: with a full disk no step may be passed over."""
+    full = [True]
+
+    def ingest(event):
+        if full[0] and where == "step":
+            raise sqlite3.OperationalError("database or disk is full")
+        return plane.ingest(event, inline=False)
+
+    rows = _attack_after("broker", "text")
+    p = _puller(plane, tmp_path, "broker", rows, ingest)
+    if where == "report":
+        real, plane.ledger.append = plane.ledger.append, lambda kind, payload: (
+            (_ for _ in ()).throw(sqlite3.OperationalError("full")) if full[0] and kind == "feed_skip" else real(kind, payload))
+    p.run_once()
+    assert p.cursor("broker") == (0 if where == "step" else 1) and p.stats()["broker"]["errors"] == 1
+    assert p.stats()["broker"]["unreadable"] == 0
+    full[0] = False
+    p.run_once()
+    st = p.stats()["broker"]
+    assert (st["cursor"], st["ingested"], st["unreadable"]) == (3, 2, 1)
+
+
+def test_the_alert_of_an_unreadable_row_can_be_triaged_and_the_ledger_replays(tmp_path):
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None)
+    token = add_token(cfg.tokens_path, "op", ["operator", "auditor", "analyst"])
+    c, h = TestClient(build_app(cfg)), {"Authorization": f"Bearer {token}"}
+    plane = c.app.state.plane
+    _puller(plane, tmp_path, "event_router", _attack_after("event_router", "text")).run_once()
+    alert, = [a for a in c.get("/v1/alerts", headers=h).json()["alerts"] if a["signals"] == ["unreadable_feed_row"]]
+    r = c.post("/v1/cases", json={"title": "t", "alert_ids": [alert["alert_id"]]}, headers=h)
+    assert r.status_code == 200, r.text
+    case = r.json()["case"]["case_id"]
+    assert c.get(f"/v1/cases/{case}", headers=h).status_code == 200
+    assert c.get(f"/v1/cases/{case}/export", headers=h).status_code == 200
+    assert c.get("/v1/feed", headers=h).status_code == 200
+    rows = [dict(r) for r in plane.ledger]
+    assert replay_rows(rows, plane.key.public_hex()).reproduced

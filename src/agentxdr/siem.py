@@ -474,7 +474,13 @@ class SiemExporter:
 
     def _send_otlp(self, doc: dict[str, Any]) -> None:
         assert self._client is not None and self.otlp_url is not None
-        self._client.post(self.otlp_url, json=otlp_body(doc, self._host), headers=self._headers).raise_for_status()
+        r = self._client.post(self.otlp_url, json=otlp_body(doc, self._host), headers=self._headers).raise_for_status()
+        try:  # a collector can answer 200 and say in the body that it took nothing
+            rejected = int(r.json()["partialSuccess"]["rejectedLogRecords"])
+        except (ValueError, TypeError, LookupError):
+            return  # no such statement
+        if rejected > 0:
+            raise ValueError("the collector rejected the alert")
 
     def _send_syslog(self, doc: dict[str, Any]) -> None:
         assert self._syslog is not None

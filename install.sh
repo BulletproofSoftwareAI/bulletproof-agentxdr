@@ -70,7 +70,13 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 
 mkdir -p "$HOME_DIR"
 cd "$HOME_DIR"
-[ ! -f compose.yaml ] || cp -p compose.yaml .compose.yaml.before
+# Until the new image has accepted the settings, every exit puts the old compose file back (its
+# content only: a link stays a link).
+OLD=
+if [ -f compose.yaml ]; then OLD=$(mktemp); cat compose.yaml > "$OLD"; fi
+put_back() { if [ -n "$OLD" ]; then cat "$OLD" > compose.yaml; rm -f "$OLD"; else rm -f compose.yaml; fi; }
+trap put_back EXIT
+trap 'exit 130' HUP INT TERM
 cat > compose.yaml <<'COMPOSE'
 # AgentXDR, standalone. `sh install.sh` writes this file and runs it; or by hand:
 #   docker compose run --rm agentxdr init node   # once: keys, ledger, first tokens (printed once)
@@ -99,7 +105,8 @@ services:
       AGENTXDR_MEMGRAPH_URI: ""
       # The mode in front of the compose command (AGENTXDR_MODE=shadow docker compose up). Not
       # named AGENTXDR_MODE here: that entry would hide the mode of an env_file, even when empty.
-      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-${AGENTDR_MODE:-}}
+      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-}
+      AGENTXDR_COMPOSE_OLD_MODE: ${AGENTDR_MODE:-}
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
@@ -158,24 +165,25 @@ on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '$D', which is not on the a
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
 # Ask the new image whether the node would start with these settings, before the running one
-# is replaced. A refusal puts the old compose file back; a check that cannot run stops nothing.
+# is replaced. A check that cannot run stops nothing.
 rc=0
 WHY=$(docker compose run --rm --no-deps -T --entrypoint python agentxdr -c '
 import sys
 from agentxdr.config import WHERE_TO_CHANGE, Config, SettingError
+from agentxdr.server import check_settings
 try:
-    Config.from_env()
+    check_settings(Config.from_env())
 except SettingError as exc:
     print(f"error: {exc}. {WHERE_TO_CHANGE}")
     sys.exit(3)
 ' 2>/dev/null) || rc=$?
 if [ "$rc" = 3 ]; then
-  if [ -f .compose.yaml.before ]; then mv .compose.yaml.before compose.yaml; else rm -f compose.yaml; fi
   printf '%s\n' "$WHY" >&2
   die "not installed, nothing was changed; a node that was running still runs. Run install.sh again when the setting is right."
 fi
 [ "$rc" = 0 ] || printf 'install.sh: could not check the settings before the update; going on without that check.\n' >&2
-rm -f .compose.yaml.before
+trap - EXIT HUP INT TERM
+[ -z "$OLD" ] || rm -f "$OLD"
 # init_node TERMINAL_NOTE FILE_NOTE: run `agentxdr init node`, whose output carries the new
 # tokens. Without --tokens-out it is printed here, once. With it, it goes to that file,
 # created 0600 and never over an existing file or link, and only the file's name is printed.

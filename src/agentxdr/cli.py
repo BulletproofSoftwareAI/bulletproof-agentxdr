@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             config.check_state_paths()
         except ValueError as exc:
-            print(f"agentxdr: {exc}", file=sys.stderr)
+            print(f"error: {str(exc).rstrip('.')}. {WHERE_TO_CHANGE}", file=sys.stderr)
             return 2
 
     if args.cmd == "init":

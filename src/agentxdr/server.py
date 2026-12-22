@@ -338,7 +338,7 @@ class Plane:
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
-                                verdict=self.record_verdict)
+                                verdict=self.record_verdict, unreadable=self.record_unreadable_row)
         # The broker and event-router feeds are the operator's: they feed the default tenant.
         if node_links and config.broker_url:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
@@ -435,6 +435,19 @@ class Plane:
                 self.engine.counters["feed_would_hold"] += 1
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
+
+    def record_unreadable_row(self, feed: str, cursor: int, error: str) -> None:
+        """Sign that a feed row was skipped, and alert: somebody may send such a row on purpose."""
+        with self._ingest_lock:
+            record = self.ledger.append("feed_skip", {"feed": feed, "cursor": cursor, "error": error})
+            alert = self.alerter.build(
+                record_id=record["record_id"], trace_id=f"feed:{feed}", agent_id="unknown", mode=self.engine.mode(),
+                detections=[{"signal": "unreadable_feed_row", "severity": "high", "maps_to": "feed integrity",
+                             "note": f"row {cursor} of the feed {feed} could not be read and was skipped", "tier": 1,
+                             "catalog_version": self.engine.catalog.version, "tiers": [1]}])
+            alert_record = self.ledger.append("alert", alert)
+            self.alerter.emit(alert)
+            self.siem.emit(alert, alert_record)
 
     def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
         """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
@@ -551,7 +564,11 @@ class Plane:
                                "detail": f"last pull failed ({f['last_error']})"
                                          + (f"; cursor {f['cursor']}" if counts else "")})
             else:
-                checks.append({"name": label, "status": "ok", "detail": f"cursor {f['cursor']}" if counts else "pulling"})
+                n = f["unreadable"]
+                skipped = "" if not n else (f"; {n} unreadable row{'s' * (n > 1)} skipped, last at {f['last_unreadable']}"
+                                            if counts else "; unreadable rows skipped")
+                checks.append({"name": label, "status": "ok",
+                               "detail": (f"cursor {f['cursor']}" if counts else "pulling") + skipped})
         link = self.responses.link
         if not link.configured:
             checks.append({"name": "containment", "status": "off", "detail": "alert-only (no broker link)"})
@@ -883,18 +900,22 @@ def scoped(*allowed: str):
     return dep
 
 
+def check_settings(config: Config) -> None:
+    """Refuse the settings :meth:`Config.from_env` does not check itself. ``install.sh`` asks this too."""
+    check_threshold(config.alert_threshold)
+    check_siem_settings(config)
+    if config.memgraph_uri:
+        from .graph.memgraph import require_driver
+        require_driver()
+
+
 def build_app(config: Config | None = None, tokens: TokenStore | None = None,
               broker_client: httpx.Client | None = None, memory_client: httpx.Client | None = None) -> FastAPI:
     config = config or Config.from_env()
     # The same AGENTXDR_STATE_ROOT check as `agentxdr serve`, before any state is opened, so
     # starting this as a Uvicorn factory (agentxdr.server:build_app) cannot skip it.
     config.check_state_paths()
-    # A refused setting stops the node before it makes a key or a ledger.
-    check_threshold(config.alert_threshold)
-    check_siem_settings(config)
-    if config.memgraph_uri:
-        from .graph.memgraph import require_driver
-        require_driver()
+    check_settings(config)  # a refused setting stops the node before it makes a key or a ledger
     # Fail-closed: with no tokens file, no token authenticates.
     tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
     tenants = Tenants(config, tokens, broker_client=broker_client, memory_client=memory_client)

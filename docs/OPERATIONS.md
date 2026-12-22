@@ -51,10 +51,10 @@ file loads that file as an `env_file` (Compose 2.24 or later), so every setting 
 reaches the container as written, the pre-0.4.0 `AGENTDR_` names included. A service
 `env_file` you add in an override is read after it and wins, except for the mode. Four groups
 need care:
-- Name the mode in only one place: in `.env`, in your override, or in front of the command
-  (`AGENTXDR_MODE=shadow docker compose up -d`). If two places name different modes, or your
-  override empties the mode while another place says `enforce`, the node does not start and
-  says so. A mode in front of the command lasts only until the next `docker compose up`
+- Name the mode in only one place, whether as `AGENTXDR_MODE` or `AGENTDR_MODE`: in `.env`, in your override, or in front of the command
+  (`AGENTXDR_MODE=shadow docker compose up -d`). If two places name different modes, or one
+  empties it while another sets it, the node does not start and names both. One thing it
+  cannot see: a mode in `.env` when your override and the front of the command both name one. A mode in front of the command lasts only until the next `docker compose up`
   without it; for a lasting mode use `.env`.
 - Leave `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset, or set them to paths under
   `/data`: anywhere else the node key, tokens and ledger are lost when the container is
@@ -105,7 +105,7 @@ when the node does not answer after a change.
 | `AGENTXDR_CONSOLE_IDLE_MINUTES` | `15` | console signs out after this many minutes without a person's input (pointer, key, wheel, touch); background refresh does not count; `0` = off, at most `1440` |
 | `AGENTXDR_CONSOLE_ORIGINS` | — | comma-separated exact origins (`scheme://host[:port]`) allowed to send writes when a proxy in front rewrites `Host`; same-origin use needs nothing |
 
-Until 0.6.0, each `AGENTXDR_*` variable that is unset falls back to its pre-0.4.0 `AGENTDR_*` name, and with `AGENTXDR_DATA_DIR` unset an existing `.agentdr` data dir is used when `.agentxdr` does not exist, so a node from before the rename keeps its keys, tokens and ledger.
+Until 0.6.0, each `AGENTXDR_*` variable that is unset falls back to its pre-0.4.0 `AGENTDR_*` name (except the mode: for it both names count alike, and two different values are refused), and with `AGENTXDR_DATA_DIR` unset an existing `.agentdr` data dir is used when `.agentxdr` does not exist, so a node from before the rename keeps its keys, tokens and ledger.
 
 ## Detection
 
@@ -285,9 +285,13 @@ those feeds in the background and runs every step through the same ingest as
 
 The last ingested position of each feed is in `<data dir>/feeds.json`, written
 after every page, so a restart neither skips nor repeats rows. A row that cannot
-be mapped is skipped and counted; a feed that is down is counted and retried on
-the next pull, and never stops the node. `GET /v1/stats` shows, per feed,
-`pulled`, `ingested`, `ignored`, `skipped`, `errors`, `cursor` and `last_error`.
+be read (its content cannot be mapped or recorded) is skipped, counted and reported, and the
+feed goes on: a signed `feed_skip` record with the feed, the position and the error class, an
+alert `unreadable_feed_row` of severity `high`, a log line, and a note in `/health`. Somebody may
+send such a row on purpose, so look at the row at its source. A feed that is down is counted and
+retried on the next pull, and never stops the node; when the ledger does not write, the feed waits
+before that row. `GET /v1/stats` shows, per feed, `pulled`, `ingested`, `ignored`, `skipped`,
+`unreadable`, `errors`, `cursor`, `last_error` and `last_unreadable`.
 
 Ingest is serialized: a slow judge call delays the next step, it never drops it.
 

@@ -6,9 +6,9 @@ when the new one is unset; that fallback is removed in 0.6.0.
 AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
                     or ./.agentdr when only that one exists)
 AGENTXDR_MODE       shadow | enforce (default shadow)
-AGENTXDR_COMPOSE_MODE  set by the standalone compose file only: the mode named in front
-                    of the compose command, else the one in .env; used when AGENTXDR_MODE
-                    is unset; two different modes are refused at startup
+AGENTXDR_COMPOSE_MODE, AGENTXDR_COMPOSE_OLD_MODE  set by the standalone compose file only:
+                    AGENTXDR_MODE and AGENTDR_MODE as named in front of the compose command,
+                    else in .env. Places that name different modes are refused at startup
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
 AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
@@ -106,23 +106,32 @@ def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
 
 
 def mode_from_env() -> str:
-    """``AGENTXDR_MODE``, or the mode named in front of the compose command. Compose hands the
-    second over as ``AGENTXDR_COMPOSE_MODE``; it never reaches the service otherwise. With
-    nothing in front of the command, Compose fills it from ``.env``, so two different modes in
-    ``.env`` and an override arrive the same way. Two different ones are refused, an emptied
-    ``AGENTXDR_MODE`` beside enforce included: neither may win without a word."""
-    named, compose = _env("MODE"), (_env("COMPOSE_MODE") or "").strip()
-    name = _named("MODE")
-    if not compose:
-        return parse_mode(named, name)
-    mode = parse_mode(compose)
-    emptied = not named and "AGENTXDR_MODE" in os.environ
-    if (named or emptied) and parse_mode(named, name) != mode:
-        other = "empty, which means shadow" if emptied else parse_mode(named, name)
-        raise SettingError(f"two different modes: AGENTXDR_MODE is {mode} (in front of the compose command, or else in "
-                           f".env), and {name} is {other} (in compose.override.yaml or an env_file it names, or else in "
-                           ".env). Name the mode in only one of these places")
-    return mode
+    """The mode, from every place that can name it, under the current name and the pre-0.4.0 one.
+
+    One rule: places that name different modes are refused, and so is a name that was emptied
+    while another place sets a mode. None wins without a word, not the current name either.
+
+    The standalone compose file hands over what stands in front of its command, or else in
+    ``.env``, as ``AGENTXDR_COMPOSE_MODE`` (current name) and ``AGENTXDR_COMPOSE_OLD_MODE``. The
+    names themselves reach the container from an override, or else from ``.env``. So ``.env`` under
+    both others is not seen, nor is an empty variable in the shell."""
+    env = os.environ
+    front = "in front of the compose command, or else in .env"
+    inside = ("in compose.override.yaml or an env_file it names, or else in .env" if "AGENTXDR_COMPOSE_MODE" in env
+              else "in this node's environment")
+    places = [("AGENTXDR_MODE", env.get("AGENTXDR_COMPOSE_MODE") or None, front),
+              ("AGENTDR_MODE", env.get("AGENTXDR_COMPOSE_OLD_MODE") or None, front),
+              ("AGENTXDR_MODE", env.get("AGENTXDR_MODE"), inside), ("AGENTDR_MODE", env.get("AGENTDR_MODE"), inside)]
+    found = [(name, parse_mode(value, name) if value.strip() else "empty", where)
+             for name, value, where in places if value is not None]
+    named = [p for p in found if p[1] != "empty"]
+    if not named:
+        return "shadow"
+    other = next((p for p in found if p[1] != named[0][1]), None)
+    if other is not None:
+        said = [f"{name} is {value} ({where})" for name, value, where in (named[0], other)]
+        raise SettingError(f"two different modes: {said[0]}, and {said[1]}. Name the mode in only one of these places")
+    return named[0][1]
 
 
 def refuse_memory_rollback(value: str | None) -> bool:
@@ -162,12 +171,12 @@ def normalize_origin(scheme: str, netloc: str) -> str:
 def parse_origins(value: str | None) -> frozenset[str]:
     """Comma-separated exact origins (scheme://host[:port]), no paths."""
     out = set()
-    for item in (value or "").split(","):
+    for n, item in enumerate((value or "").split(","), 1):
         item = item.strip()
         if not item:
             continue
         bad = SettingError(f"{_named('CONSOLE_ORIGINS')} must be origins (scheme://host[:port], http or https, no "
-                           f"path) separated by commas; this one is not: {item!r}")
+                           f"path) separated by commas; entry {n} is not")
         try:
             parts = urlsplit(item)
         except ValueError:

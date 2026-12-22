@@ -8,27 +8,47 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Before you upgrade: name the mode in only one place (breaking)
 
-With the new `compose.yaml` (`install.sh` writes it), the node does not start when two places name
-different modes. Until now a mode in your `compose.override.yaml` won over `.env`, and one in front of
-the compose command was ignored. Check this **before** you run the update, in the folder of
-`compose.yaml`:
+The node does not start when two places name different modes, or when one place empties the mode while
+another sets it. This counts for `AGENTXDR_MODE` and the old `AGENTDR_MODE` alike: the current name no
+longer wins over the old one for the mode. Until now a mode in your `compose.override.yaml` won over
+`.env`, and one in front of the compose command was ignored. Check this **before** you run the update,
+in the folder of `compose.yaml`:
 
 ```bash
-docker compose config | grep "_MODE:"; grep "^AGENT.*_MODE=" .env; printenv AGENTXDR_MODE
+docker compose config | grep "_MODE:"; grep "^AGENT.*_MODE=" .env 2>/dev/null; env | grep "^AGENT.*_MODE="
 ```
 
-- **Nothing, one mode, or the same mode more than once:** nothing to do. For example
-  `AGENTXDR_MODE: enforce` and `AGENTXDR_MODE=enforce`.
-- **Two different modes, or `AGENTXDR_MODE: ""` beside `enforce`:** the first line is what your node
-  runs with today (`""` means shadow). Keep the mode you want in one place and delete it from the
-  others: `.env`, `compose.override.yaml` or an `env_file` it names, and your shell. Run the command
-  again, then update.
+- **Nothing, or the same mode in every line** (`AGENTXDR_MODE: enforce`, `AGENTXDR_MODE=enforce`):
+  nothing to do. One case to know: a mode that stands only in your shell (the last command prints it,
+  the others do not) was ignored until now, and counts from this version on.
+- **Two different modes, or an empty one (`AGENTXDR_MODE: ""`) beside a mode:** keep the mode you want in
+  one place and delete the line from the others: `.env`, `compose.override.yaml` or an `env_file` it
+  names, and your shell. Run the check again, then update.
+- **Which mode did 0.4.9 run with?** The one in the line `AGENTXDR_MODE:` of the check (with the colon).
+  Without that line, or when it is `""`, the one in `AGENTDR_MODE:`; without both, `shadow`. This holds
+  after the update too. The lines `AGENTXDR_COMPOSE_MODE:` and `AGENTXDR_COMPOSE_OLD_MODE:` are new, may be
+  empty, and say nothing about it.
 
-`install.sh` makes the same check: with two different modes it stops with the line below, changes nothing,
-and the version you have keeps running.
+`install.sh` makes the same check: it stops with the line below, changes nothing, and the version you
+have keeps running. If you updated another way first, `docker compose logs` shows `error: two different
+modes: …` with the places. Put it right the same way and run `docker compose up -d`. The stored data is
+untouched, because the node stops before it opens its files; steps sent to it meanwhile are not recorded.
 
-If you updated another way first, `docker compose logs` shows `error: two different modes: …` with the places. Put it
-right the same way and run `docker compose up -d`. Nothing is lost: the node stops before it opens its files.
+### Before you upgrade: keep a way back
+
+0.4.9 does not start with a tokens file that holds a token with the role `analyst` or with a `tenant`; both
+are new. Keep a copy of today's tokens before you update:
+
+```bash
+docker compose exec agentxdr cp /data/tokens.yaml /data/tokens-0.4.yaml
+```
+
+To go back, put it in place while the new version still runs, then run the 0.4.9 `install.sh` again.
+Tokens made since the copy are gone then; the ledger stays as it is.
+
+```bash
+docker compose exec agentxdr cp /data/tokens-0.4.yaml /data/tokens.yaml
+```
 
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
 
@@ -92,8 +112,16 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
 ### Fixed (mode in front of the compose command)
 
 - **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
-  other way round, without a word. It now counts when no other place names a mode; two different modes
-  stop the start (see "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
+  other way round, without a word. It now counts, and two different modes stop the start (see
+  "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
+
+### Fixed (feeds and alert export)
+
+- **An unreadable feed row is skipped, counted and reported; the feed goes on.** The report is a signed
+  `feed_skip` record, an alert `unreadable_feed_row`, a line in the log, the counter `unreadable` in
+  `GET /v1/stats` and a note in `/health`.
+- **An alert the OTLP collector rejects counts as failed**, not as sent, and `/health` shows it. A
+  collector can answer 200 and say in the body that it took nothing.
 
 ### Added (memory ids on a step)
 
@@ -140,15 +168,6 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
   checking, and failed on one it could not write. It exits 2, not checked, on a file that is not a
   ledger, a ledger in WAL mode, or without a usable node key. `--file` checks a copy. The remedy for files
   of another account is now to copy them (`docs/OPERATIONS.md`, "A ledger or folder the node refuses").
-- **An alert id that is empty, over 128 characters or not valid Unicode answers 422** in
-  `POST /v1/alerts/triage`, as in the case routes; the last of these answered 500.
-- **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
-  unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
-  `pyproject.toml` cannot shrink the suite the job checks.
-- **A 404 for an unknown alert or session no longer repeats the id sent.** Triage and case
-  requests answered `no alert '<what was sent>'`, so a token pasted into `alert_ids` came
-  back in the answer. The answer now gives the place in the list, as in
-  `no alert at alert_ids[2]; nothing was recorded`.
 - **An OTel span whose `context` is not an object answers 422.** It answered 500.
 
 ### Changed (default ledger)
@@ -237,32 +256,6 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
   signs one tenant out and another in on the same page and holds a case export past
   sign-out.
 
-### Fixed
-
-- **Main installs the latest release, 0.4.9, with 0.4.7's installer check, 0.4.8's
-  startup guard (#25) and 0.4.9's fixes.** The
-  `environment:` pins of the data folder and tokens file are gone (0.4.7 checks where
-  the node's files land instead, so a node under `/data/node` is never moved);
-  `AGENTXDR_MEMGRAPH_URI` stays empty, since the stock image has no Memgraph driver.
-
-- **The standalone compose file loads `.env` as an `env_file`**, the design 0.4.6 shipped
-  (#22). The `environment:` entries are back to those before #21, so a service `env_file`
-  added by an override keeps its precedence for `AGENTXDR_MODE` and the timings, and every
-  setting in `.env`, old `AGENTDR_*` names included, reaches the container as written.
-  install.sh refuses Compose older than 2.24, which `required: false` needs.
-
-- **`AGENTXDR_MODE=enforce` set in the standalone install's `.env` had no effect.** The
-  compose file (`compose.yaml` and the copy `install.sh` writes) never passed it into the
-  container, so AgentXDR stayed in shadow and containment kept recording `not_acted`.
-  The same was true of `JUDGE_TIMEOUT_S`, `FEED_INTERVAL_S`, `SIEM_*` and `CONSOLE_*`.
-  The compose file now passes every setting the config reads, except the two data paths
-  and `MEMGRAPH_*` (the standalone image has no Memgraph driver), and a test fails if a new
-  setting is not passed. Compose resolves the pre-0.4.0 `AGENTDR_*` name of each setting
-  from the settings file too, and an empty value now counts as unset. `AGENTXDR_MODE` has
-  no compose default, so an `AGENTDR_MODE` supplied another way still applies.
-- **A mode other than `shadow` or `enforce` is refused at startup** instead of silently
-  meaning shadow; `" Enforce "` now counts as `enforce`.
-
 ### Added (Phase 3: forensic replay, C3.4)
 
 - **`agentxdr replay`** (and `agentxdr.replay.replay_rows`) verifies a whole ledger
@@ -313,7 +306,7 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
     it. Counters record what was not kept.
   - Grants over 16 tools are kept as a fixed-size keyed filter, which never flags a
     tool the delegator held. Long strings are kept as digests.
-- **Playbook `alert-delegation-abuse`** (playbooks version 2) answers all six with an
+- **Playbook `alert-delegation-abuse`** (since playbooks version 2; this release ships version 4) answers all six with an
   alert only: a delegation edge is the delegate's own claim, never grounds to contain.
 
 ### Added (Phase 3: SIEM federation, C3.2)
@@ -375,7 +368,6 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
   previous status). An unknown alert is 404; extra fields are 422. `POST /v1/alerts/triage`
   sets one status on 1 to 200 alerts, one record per alert, and records nothing if any id is
   unknown. Repeating an alert's current status and note is answered and not recorded again.
-  `escalated` is a status only until cases arrive (Phase 2).
 - **`GET /v1/alerts`** returns each alert's own record id as `alert_id` and its latest triage
   (`triage.status`, `new` by default), and filters with `?status=`.
 - **`GET /v1/responses`** also returns `contained`, `owed` and `containment_link`;

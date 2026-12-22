@@ -35,7 +35,6 @@ def _no_memgraph_driver(monkeypatch):
 
 def _refused(monkeypatch, capsys, tmp_path, **env):
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "node"))
-    monkeypatch.setenv("AGENTXDR_SIEM_SYSLOG_URL", "udp://127.0.0.1:9")  # else the facility is not looked at
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     assert main(["serve", "--port", "1"]) == 2
@@ -55,6 +54,16 @@ def test_an_unreadable_ca_file_is_refused_before_any_file_is_made(monkeypatch, c
     line = _refused(monkeypatch, capsys, tmp_path, AGENTXDR_SIEM_SYSLOG_URL="tls://127.0.0.1:9",
                     AGENTXDR_SIEM_SYSLOG_CA_FILE=str(tmp_path / "missing.pem"))
     assert "AGENTXDR_SIEM_SYSLOG_CA_FILE" in line and WHERE in line and not (tmp_path / "node").exists()
+
+
+def test_a_password_in_the_console_origins_is_not_printed(monkeypatch, capsys, tmp_path):
+    line = _refused(monkeypatch, capsys, tmp_path, AGENTXDR_CONSOLE_ORIGINS="https://ok.example, https://bob:hunter2@h.example/x")
+    assert "entry 2 is not" in line and "hunter2" not in line and "bob" not in line, line
+
+
+def test_a_refused_state_root_has_the_same_form(monkeypatch, capsys, tmp_path):
+    line = _refused(monkeypatch, capsys, tmp_path, AGENTXDR_STATE_ROOT=str(tmp_path / "nowhere"))
+    assert "AGENTXDR_STATE_ROOT" in line and WHERE in line
 
 
 def test_two_different_modes_name_every_place(monkeypatch, capsys, tmp_path):

@@ -3,8 +3,8 @@ routing log, and ingest each step through the node's normal path.
 
 Each feed keeps a cursor (the last broker ``seq`` or routing-log ``id`` that was
 ingested) in ``<data dir>/feeds.json``, written atomically after every page, so
-a restart resumes where it stopped. A row that cannot be mapped is skipped and
-counted; a feed that cannot be reached is counted and retried on the next tick,
+a restart resumes where it stopped. A row whose content cannot be mapped or recorded is
+skipped, counted and reported, so it never holds up the rows after it; a feed that cannot be reached is counted and retried on the next tick,
 and never stops the node or the other feed. Counters are in ``/v1/stats``.
 """
 
@@ -30,6 +30,8 @@ log = logging.getLogger("agentxdr.feeds")
 
 MAX_PAGES_PER_TICK = 50
 MAX_KNOWN_DECISIONS = 50_000
+#: What a row's own content raises. Anything else (the ledger does not write) keeps the cursor before the row.
+ROW_ERRORS = (ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError)
 
 
 class Feed:
@@ -41,14 +43,17 @@ class Feed:
         self.cursor_field = cursor_field  # the row field that is the cursor: broker "seq", routing-log "id"
         self.fetch = fetch
         self.mapper = mapper
-        self.counters = {"pulled": 0, "ingested": 0, "verdicts": 0, "ignored": 0, "skipped": 0, "errors": 0}
+        self.counters = {"pulled": 0, "ingested": 0, "verdicts": 0, "ignored": 0, "skipped": 0, "unreadable": 0, "errors": 0}
+        self.last_unreadable: int | None = None
         self.last_error: str | None = None
 
 
 class FeedPuller:
     def __init__(self, ingest: Callable[[AgentEvent], Any], state_path: Path, interval_s: float = 5.0,
-                 verdict: Callable[[BrokerVerdict], Any] | None = None):
+                 verdict: Callable[[BrokerVerdict], Any] | None = None,
+                 unreadable: Callable[[str, int, str], Any] | None = None):
         self._ingest = ingest
+        self._unreadable = unreadable
         self._verdict = verdict
         self._state_path = state_path
         self._interval = interval_s
@@ -137,22 +142,24 @@ class FeedPuller:
                         feed.counters["skipped"] += 1
                         continue
                     feed.counters["pulled"] += 1
-                    try:
+                    try:  # anything but a ROW_ERROR raised here keeps the cursor before this row
                         event = feed.mapper(row)
-                    except Exception as exc:
-                        event = False
+                        if event is None:
+                            feed.counters["ignored"] += 1
+                        elif isinstance(event, BrokerVerdict):
+                            self._verdict(event)
+                            feed.counters["verdicts"] += 1
+                        else:
+                            self._ingest(event)
+                            feed.counters["ingested"] += 1
+                    except ROW_ERRORS as exc:
                         log.warning("feeds: %s skipped record at %s %s (%s)", feed.name, feed.cursor_field, at,
                                     type(exc).__name__)
-                    if event is False:
+                        if self._unreadable is not None:  # if this raises, the cursor stays before this row
+                            self._unreadable(feed.name, at, type(exc).__name__)
                         feed.counters["skipped"] += 1
-                    elif event is None:
-                        feed.counters["ignored"] += 1
-                    elif isinstance(event, BrokerVerdict):
-                        self._verdict(event)  # if this raises, the cursor stays before this row
-                        feed.counters["verdicts"] += 1
-                    else:
-                        self._ingest(event)  # if this raises, the cursor stays before this row
-                        feed.counters["ingested"] += 1
+                        feed.counters["unreadable"] += 1
+                        feed.last_unreadable = at
                     pos = at
             finally:
                 if pos > start:
@@ -179,5 +186,6 @@ class FeedPuller:
             self._thread = None
 
     def stats(self) -> dict[str, Any]:
-        return {f.name: {**f.counters, "cursor": self.cursor(f.name), "last_error": f.last_error}
+        return {f.name: {**f.counters, "cursor": self.cursor(f.name), "last_error": f.last_error,
+                         "last_unreadable": f.last_unreadable}
                 for f in self._feeds}

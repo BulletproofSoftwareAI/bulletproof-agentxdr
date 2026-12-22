@@ -100,20 +100,21 @@ def test_compose_environment_keeps_its_listed_entries():
     for svc in _compose_services():
         assert set(svc["environment"]) == {
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
-            "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_COMPOSE_MODE", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
+            "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_COMPOSE_MODE", "AGENTXDR_COMPOSE_OLD_MODE", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
             "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
             "AGENTXDR_MEMGRAPH_URI"}
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
     from agentxdr.config import Config
-    for name in ("MODE", "FEED_INTERVAL_S", "JUDGE_TIMEOUT_S", "JUDGE_MODEL"):
+    # Not the mode: an emptied one is refused when another place sets it (tests/test_compose_mode.py).
+    for name in ("FEED_INTERVAL_S", "JUDGE_TIMEOUT_S", "JUDGE_MODEL"):
         monkeypatch.setenv("AGENTXDR_" + name, "")
         monkeypatch.delenv("AGENTDR_" + name, raising=False)
     cfg = Config.from_env()
-    assert (cfg.mode, cfg.feed_interval_s, cfg.judge_timeout_s, cfg.judge_model) == ("shadow", 5.0, 20.0, "llama3.2")
-    monkeypatch.setenv("AGENTDR_MODE", "enforce")
-    assert Config.from_env().mode == "enforce"
+    assert (cfg.feed_interval_s, cfg.judge_timeout_s, cfg.judge_model) == (5.0, 20.0, "llama3.2")
+    monkeypatch.setenv("AGENTDR_JUDGE_MODEL", "old-name")
+    assert Config.from_env().judge_model == "old-name"
 
 
 def _path_check(tmp_path, env):
@@ -218,7 +219,7 @@ if args[0] == "version":
     sys.exit(0)
 log.write(" ".join(args) + "\\n")
 if args[0] in ("pull", "up"):
-    sys.exit(0)
+    sys.exit(1 if args[0] == "pull" and os.environ.get("FAKE_PULL_FAILS") else 0)
 assert args[0] == "run", args
 args, entrypoint = args[1:], None
 while args[0] != "agentxdr":
@@ -248,7 +249,7 @@ sys.exit(subprocess.run(["sh", "-c", to_fake(args[1]), *map(to_fake, args[2:])],
 '''
 
 
-def _install(tmp_path, *args, data=None, settings=None, check_fails=False):
+def _install(tmp_path, *args, data=None, settings=None, check_fails=False, pull_fails=False):
     """Runs install.sh end to end against stub `docker` and `curl`; the volume is ``data``."""
     import json
     import os
@@ -268,7 +269,8 @@ def _install(tmp_path, *args, data=None, settings=None, check_fails=False):
     env = {**clean, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path),
            "AGENTXDR_HOME": str(tmp_path / "home"), "AGENTXDR_SKIP_VERIFY": "1",
            "FAKE_DATA": str(data), "FAKE_LOG": str(log), "PYTHONPATH": str(ROOT / "src"),
-           "FAKE_SETTINGS": json.dumps(settings or {}), **({"FAKE_CHECK_FAILS": "1"} if check_fails else {})}
+           "FAKE_SETTINGS": json.dumps(settings or {}), **({"FAKE_CHECK_FAILS": "1"} if check_fails else {}),
+           **({"FAKE_PULL_FAILS": "1"} if pull_fails else {})}
     r = subprocess.run(["sh", str(ROOT / "install.sh"), *args], cwd=tmp_path, capture_output=True,
                        text=True, env=env)
     return r, (log.read_text() if log.exists() else "")
@@ -303,6 +305,33 @@ def test_install_stops_on_two_modes_and_leaves_the_old_version_running(tmp_path)
     assert r.returncode == 0 and "up -d" in log, r.stderr
     assert "AGENTXDR_COMPOSE_MODE" in (home / "compose.yaml").read_text()
     assert sorted(p.name for p in home.iterdir()) == ["compose.yaml"]
+
+
+def test_install_puts_the_old_compose_file_back_on_every_exit_before_the_check_passed(tmp_path):
+    # The first run breaks off at the pull; the second is refused. Neither may cost the old file.
+    data, home = _existing_node(tmp_path)
+    for kw in ({"pull_fails": True}, {"settings": TWO_MODES}):
+        r, log = _install(tmp_path, data=data, **kw)
+        assert r.returncode != 0
+        assert (home / "compose.yaml").read_text() == "# the old version's file\n", kw
+        assert sorted(p.name for p in home.iterdir()) == ["compose.yaml"]
+        assert not [l for l in log.splitlines() if l.startswith("up")]
+
+
+def test_install_keeps_a_linked_compose_file_a_link(tmp_path):
+    data, home = _existing_node(tmp_path)
+    (home / "compose.yaml").rename(tmp_path / "real.yaml")
+    (home / "compose.yaml").symlink_to(tmp_path / "real.yaml")
+    r, _ = _install(tmp_path, data=data, settings=TWO_MODES)
+    assert r.returncode == 1 and (home / "compose.yaml").is_symlink()
+    assert (tmp_path / "real.yaml").read_text() == "# the old version's file\n"
+
+
+def test_install_stops_on_a_setting_only_the_start_checks(tmp_path):
+    data, _ = _existing_node(tmp_path)
+    r, log = _install(tmp_path, data=data, settings={"AGENTXDR_ALERT_THRESHOLD": "loud"})
+    assert r.returncode == 1 and "AGENTXDR_ALERT_THRESHOLD must be low, medium or high" in r.stderr
+    assert not [l for l in log.splitlines() if l.startswith("up")]
 
 
 def test_a_first_install_on_two_modes_leaves_no_compose_file(tmp_path):

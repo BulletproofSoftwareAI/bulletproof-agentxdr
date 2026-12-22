@@ -49,10 +49,13 @@ Environment. With the standalone install (`install.sh` or `compose.yaml`), put t
 the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
 file loads that file as an `env_file` (Compose 2.24 or later), so every setting in it
 reaches the container as written, the pre-0.4.0 `AGENTDR_` names included. A service
-`env_file` you add in an override is read after it and wins. Four groups need care:
-- The mode can also stand in front of the command: `AGENTXDR_MODE=shadow docker compose up -d`.
-  It is used when the settings files name none. If they name the other mode, the node does
-  not start and says so; the mode then belongs in one place, or the same in both.
+`env_file` you add in an override is read after it and wins, except for the mode. Four groups
+need care:
+- Name the mode in only one place: in `.env`, in your override, or in front of the command
+  (`AGENTXDR_MODE=shadow docker compose up -d`). If two places name different modes, or your
+  override empties the mode while another place says `enforce`, the node does not start and
+  says so. A mode in front of the command lasts only until the next `docker compose up`
+  without it; for a lasting mode use `.env`.
 - Leave `AGENTXDR_DATA_DIR` and `AGENTXDR_TOKENS_FILE` unset, or set them to paths under
   `/data`: anywhere else the node key, tokens and ledger are lost when the container is
   replaced. `install.sh` refuses to go on, and the node itself refuses to start: the
@@ -354,7 +357,7 @@ tenant: one node key signs every tenant's ledger.
   the default tenant keeps `AgentDR…`.
 - Every `/v1` route answers from the caller's tenant only (the detection catalog and playbook list are node-wide and hold no tenant data). Another tenant's record,
   alert, case, session or agent class answers exactly as an id that exists
-  nowhere (404, or 409 for release and undo), and nothing is recorded.
+  nowhere (404, or 409 for release), and nothing is recorded.
 - The broker and event-router feeds, containment and broker
   verdicts are node-wide and belong to the default tenant. A business unit ingests over
   HTTP and is alert-and-case only. The mode is node-wide, and on an enforce-mode node a

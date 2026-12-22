@@ -3,7 +3,11 @@
 Compose uses that value only to fill in its own file; the service gets the one in its env
 files. So the compose file hands it over as AGENTXDR_COMPOSE_MODE, never as AGENTXDR_MODE:
 an ``environment:`` entry, even an empty one, would hide the mode of an env file
-(tests/test_install.py)."""
+(tests/test_install.py).
+
+Compose fills it from ``.env`` too when nothing stands in front of the command. So a mode in
+``.env`` and another one in the operator's own override also arrive as two modes, and the node
+cannot tell which place said what beyond that: it refuses, and names all three places."""
 
 from pathlib import Path
 
@@ -19,9 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _set(monkeypatch, compose, mode="", old=""):
-    monkeypatch.setenv("AGENTXDR_COMPOSE_MODE", compose)
-    monkeypatch.setenv("AGENTXDR_MODE", mode)
-    monkeypatch.setenv("AGENTDR_MODE", old)
+    for name, value in (("AGENTXDR_COMPOSE_MODE", compose), ("AGENTXDR_MODE", mode), ("AGENTDR_MODE", old)):
+        monkeypatch.setenv(name, value) if value else monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize("compose,mode,old,want", [
@@ -53,8 +56,28 @@ def test_the_running_node_acts_in_that_mode(tmp_path, monkeypatch, compose, mode
 def test_two_different_modes_are_refused(monkeypatch, compose, mode, old):
     # With enforce in the settings file, `AGENTXDR_MODE=shadow docker compose up` enforced, without a word.
     _set(monkeypatch, compose, mode, old)
-    with pytest.raises(ValueError, match=f"{compose}.*{mode or old}.*one place"):
+    with pytest.raises(ValueError) as err:
         Config.from_env()
+    text = str(err.value)
+    assert f"{compose} (in front of the compose command, or else in .env)" in text, text
+    assert f"{mode or old} (in compose.override.yaml or an env_file it names, or else in .env)" in text, text
+    assert "only one of these places" in text, text
+
+
+def test_an_override_that_empties_the_mode_is_refused_when_another_place_says_enforce(monkeypatch):
+    # Compose hands over enforce from .env, the override an empty AGENTXDR_MODE. On 0.4.9 that ran in shadow.
+    _set(monkeypatch, "enforce")
+    monkeypatch.setenv("AGENTXDR_MODE", "")
+    with pytest.raises(ValueError) as err:
+        Config.from_env()
+    assert "empty, which means shadow (in compose.override.yaml" in str(err.value)
+
+
+@pytest.mark.parametrize("compose", ["", "shadow"])
+def test_an_emptied_mode_is_shadow_where_nothing_says_enforce(monkeypatch, compose):
+    _set(monkeypatch, compose)
+    monkeypatch.setenv("AGENTXDR_MODE", "")
+    assert Config.from_env().mode == "shadow"
 
 
 def test_a_misspelt_mode_in_the_compose_command_is_refused(monkeypatch):
@@ -68,4 +91,4 @@ def test_compose_hands_over_the_mode_under_a_name_of_its_own():
     embedded = script.split("cat > compose.yaml <<'COMPOSE'\n", 1)[1].split("\nCOMPOSE\n", 1)[0]
     for text in ((ROOT / "compose.yaml").read_text(), embedded):
         entries = yaml.safe_load(text)["services"]["agentxdr"]["environment"]
-        assert entries["AGENTXDR_COMPOSE_MODE"] == "${AGENTXDR_MODE:-}" and "AGENTXDR_MODE" not in entries
+        assert entries["AGENTXDR_COMPOSE_MODE"] == "${AGENTXDR_MODE:-${AGENTDR_MODE:-}}" and "AGENTXDR_MODE" not in entries

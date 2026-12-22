@@ -2,6 +2,8 @@
 
 A container restarts for as long as the setting is wrong, and its log is all the operator sees."""
 
+import sys
+
 import pytest
 
 from agentxdr.cli import main
@@ -21,7 +23,14 @@ BAD = [
     ("AGENTXDR_SIEM_OTLP_URL", "ftp://x", "http(s) URL"),
     ("AGENTXDR_SIEM_SYSLOG_URL", "http://x", "udp://"),
     ("AGENTXDR_SIEM_SYSLOG_FACILITY", "nope", "local0"),
+    ("AGENTXDR_SIEM_OTLP_HEADERS", "novalue", "key=value"),
+    ("AGENTXDR_MEMGRAPH_URI", "bolt://127.0.0.1:1", "bulletproof-agentxdr[memgraph]"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _no_memgraph_driver(monkeypatch):
+    monkeypatch.setitem(sys.modules, "neo4j", None)  # as in the standalone image
 
 
 def _refused(monkeypatch, capsys, tmp_path, **env):
@@ -39,9 +48,16 @@ def _refused(monkeypatch, capsys, tmp_path, **env):
 def test_the_line_names_the_setting_what_is_allowed_and_where_to_change_it(monkeypatch, capsys, tmp_path, name, value, allowed):
     line = _refused(monkeypatch, capsys, tmp_path, **{name: value})
     assert name in line and allowed in line and WHERE in line, line
+    assert not (tmp_path / "node").exists()  # refused before a key or a ledger is made
 
 
-def test_two_different_modes_name_both_places(monkeypatch, capsys, tmp_path):
+def test_an_unreadable_ca_file_is_refused_before_any_file_is_made(monkeypatch, capsys, tmp_path):
+    line = _refused(monkeypatch, capsys, tmp_path, AGENTXDR_SIEM_SYSLOG_URL="tls://127.0.0.1:9",
+                    AGENTXDR_SIEM_SYSLOG_CA_FILE=str(tmp_path / "missing.pem"))
+    assert "AGENTXDR_SIEM_SYSLOG_CA_FILE" in line and WHERE in line and not (tmp_path / "node").exists()
+
+
+def test_two_different_modes_name_every_place(monkeypatch, capsys, tmp_path):
     line = _refused(monkeypatch, capsys, tmp_path, AGENTXDR_COMPOSE_MODE="shadow", AGENTXDR_MODE="enforce")
-    for part in ("compose command", "AGENTXDR_MODE=shadow", "settings file", "enforce", WHERE):
+    for part in ("shadow (in front of the compose command", "enforce (in compose.override.yaml", ".env", WHERE):
         assert part in line, line

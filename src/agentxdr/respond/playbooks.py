@@ -41,8 +41,8 @@ itself names (``bulletproof.memory_ids``), and nothing else: never by time windo
 or source. It is reversible (one undo restores the same id set), so it comes
 before ``contain`` in order of force. It acts only in enforce mode with a memory
 link (``AGENTXDR_MEMORY_URL`` and ``AGENTXDR_MEMORY_KEY``); otherwise it records
-``not_acted``. It is experimental and off unless ``AGENTXDR_MEMORY_ROLLBACK=experimental``
-(:attr:`MemoryLink.enabled`): off, the action records ``not_acted`` /
+``not_acted``. Not available in this version: no setting turns it on
+(:attr:`MemoryLink.enabled`). Off, the action records ``not_acted`` /
 ``memory_rollback_off``, owed retires are kept but not sent, and an undo is refused,
 all without a bridge call; the records still replay at start. A step that is not a write (a recall of a tainted write), names no
 ids, or comes from an unattributable identity records ``skipped``. So does a step
@@ -215,7 +215,7 @@ class MemoryLink:
     """The memory rollback link: set only when a memory URL and a memory key are both configured."""
 
     client: Optional[MemoryRollback] = None
-    enabled: bool = False  # AGENTXDR_MEMORY_ROLLBACK=experimental: off, nothing reaches the bridge
+    enabled: bool = False  # no setting turns it on: off, nothing reaches the bridge
     last_ok: Optional[bool] = None  # outcome of the last bridge call (None: none yet)
     last_refusal: Optional[str] = None  # MemoryBridgeError.refusal of the last refusal
     failed_at: Optional[float] = None  # monotonic time of the last failure that backs the link off

@@ -15,9 +15,19 @@ from __future__ import annotations
 
 from typing import Iterable
 
+from ..config import SettingError
 from ..models import AgentEvent
 from ..tenancy import DEFAULT_TENANT, graph_label_prefix
 from .correlate import MAX_DELEGATION_DEPTH
+
+
+def require_driver() -> None:
+    """Refuse ``AGENTXDR_MEMGRAPH_URI`` on an install without the driver."""
+    try:
+        import neo4j  # noqa: F401
+    except ImportError as err:
+        raise SettingError("AGENTXDR_MEMGRAPH_URI is set, but its driver is not installed: remove the setting, or "
+                           "pip install 'bulletproof-agentxdr[memgraph]'") from err
 
 
 class MemgraphGraph:
@@ -26,10 +36,8 @@ class MemgraphGraph:
         # Labels cannot be query parameters; the prefix comes from a validated tenant id only.
         p = self.prefix = graph_label_prefix(tenant)
         self._agent, self._step, self._tainted, self._event = (f"{p}Agent", f"{p}Step", f"{p}Tainted", f"{p}Event")
-        try:
-            from neo4j import GraphDatabase
-        except ImportError as err:  # pragma: no cover - exercised only without the extra
-            raise RuntimeError("Memgraph backend needs: pip install 'bulletproof-agentxdr[memgraph]'") from err
+        require_driver()
+        from neo4j import GraphDatabase
         auth = (user, password or "") if user else None
         self._driver = GraphDatabase.driver(uri, auth=auth)
         self._driver.verify_connectivity()

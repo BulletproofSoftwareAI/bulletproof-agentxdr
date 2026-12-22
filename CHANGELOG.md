@@ -6,6 +6,27 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Before you upgrade: name the mode in only one place (breaking)
+
+With the new `compose.yaml` (`install.sh` writes it), the node does not start when two places name
+different modes. Until now a mode in your `compose.override.yaml` won over `.env`, and one in front of
+the compose command was ignored. Check this **before** you run the update, in the folder of
+`compose.yaml`:
+
+```bash
+docker compose config | grep "_MODE:"; grep "^AGENT.*_MODE=" .env; printenv AGENTXDR_MODE
+```
+
+- **Nothing, one mode, or the same mode more than once:** nothing to do. For example
+  `AGENTXDR_MODE: enforce` and `AGENTXDR_MODE=enforce`.
+- **Two different modes, or `AGENTXDR_MODE: ""` beside `enforce`:** the first line is what your node
+  runs with today (`""` means shadow). Keep the mode you want in one place and delete it from the
+  others: `.env`, `compose.override.yaml` or an `env_file` it names, and your shell. Run the command
+  again, then update.
+
+If you updated first, `docker compose logs` shows `error: two different modes: …` with the places. Put it
+right the same way and run `docker compose up -d`. Nothing is lost: the node stops before it opens its files.
+
 ### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
 
 A script or tool that calls `POST /v1/release` must change its request body together with
@@ -40,11 +61,13 @@ Details: `docs/OPERATIONS.md`, "Step-up on destructive requests".
 
 Only for a node that freezes agents (`AGENTXDR_BROKER_CONTAIN_TOKEN` is set). With an
 `operator` token such a broker still freezes, but every release answers 502 `unfreeze failed:
-broker refused (403 step-up required)` and the class stays frozen. Before you upgrade the broker:
+broker refused (403 step-up required)` and the class stays frozen. The `responder` role needs a
+broker after 0.3.1; with an older one, upgrade the broker first. Then:
 
-1. At the broker, run `aab token create agentxdr-contain --roles responder`. It prints the new token.
-2. Put it in `AGENTXDR_BROKER_CONTAIN_TOKEN` in the node's `.env` and run `docker compose up -d`.
-3. `GET /health` shows the check `containment` as `ok`. A token that cannot release shows only
+1. At the broker, run `aab token create agentxdr-contain --roles responder`. It prints the new token once.
+2. Restart the broker, or run `aab token reload` there. Until then it does not know the token.
+3. Put it in `AGENTXDR_BROKER_CONTAIN_TOKEN` in the node's `.env` and run `docker compose up -d`.
+4. `GET /health` shows the check `containment` as `ok`. A token that cannot release shows only
    at the first release: the check then turns `degraded` and names the role.
 
 ### Not included: memory rollback
@@ -52,7 +75,8 @@ broker refused (403 step-up required)` and the class stays frozen. Before you up
 Memory rollback is not included in this release. A poisoned memory write is detected and
 alerted on, as before; `GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo`
 answer 501. No release had it. If you built from main and set `AGENTXDR_MEMORY_ROLLBACK`,
-remove it or set it to `off`: with any other value the node does not start, and says so.
+remove it or set it to `off`: with any other value the node does not start, and says so. Memories
+such a build hid stay hidden, and this version cannot bring them back: undo them before you upgrade.
 
 ### Changed (settings)
 
@@ -65,9 +89,8 @@ remove it or set it to `off`: with any other value the node does not start, and 
 ### Fixed (mode in front of the compose command)
 
 - **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
-  other way round, without a word. The mode in front of the command now counts when the settings files
-  name none; if they name the other mode, the node does not start and says to set it in one place.
-  Take over the new `compose.yaml` (`install.sh` writes it).
+  other way round, without a word. It now counts when no other place names a mode; two different modes
+  stop the start (see "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
 
 ### Added (memory ids on a step)
 

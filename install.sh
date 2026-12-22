@@ -98,7 +98,7 @@ services:
       AGENTXDR_MEMGRAPH_URI: ""
       # The mode in front of the compose command (AGENTXDR_MODE=shadow docker compose up). Not
       # named AGENTXDR_MODE here: that entry would hide the mode of an env_file, even when empty.
-      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-}
+      AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-${AGENTDR_MODE:-}}
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
       AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}

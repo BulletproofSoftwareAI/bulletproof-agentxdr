@@ -7,8 +7,8 @@ AGENTXDR_DATA_DIR   where the node key and ledger live (default ./.agentxdr,
                     or ./.agentdr when only that one exists)
 AGENTXDR_MODE       shadow | enforce (default shadow)
 AGENTXDR_COMPOSE_MODE  set by the standalone compose file only: the mode named in front
-                    of the compose command, used when AGENTXDR_MODE is unset; another
-                    mode there is refused at startup
+                    of the compose command, else the one in .env; used when AGENTXDR_MODE
+                    is unset; two different modes are refused at startup
 AGENTXDR_BROKER_URL the authz broker base url (for Respond + feed ingest)
 AGENTXDR_BROKER_TOKEN  bearer token for the broker (auditor role, to read its feed)
 AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
@@ -107,16 +107,21 @@ def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
 
 def mode_from_env() -> str:
     """``AGENTXDR_MODE``, or the mode named in front of the compose command. Compose hands the
-    second over as ``AGENTXDR_COMPOSE_MODE``; it never reaches the service otherwise. Two
-    different ones are refused: neither may win without a word."""
+    second over as ``AGENTXDR_COMPOSE_MODE``; it never reaches the service otherwise. With
+    nothing in front of the command, Compose fills it from ``.env``, so two different modes in
+    ``.env`` and an override arrive the same way. Two different ones are refused, an emptied
+    ``AGENTXDR_MODE`` beside enforce included: neither may win without a word."""
     named, compose = _env("MODE"), (_env("COMPOSE_MODE") or "").strip()
     name = _named("MODE")
     if not compose:
         return parse_mode(named, name)
     mode = parse_mode(compose)
-    if named and parse_mode(named, name) != mode:
-        raise SettingError(f"the compose command says AGENTXDR_MODE={mode}, the settings file says "
-                           f"{name}={parse_mode(named, name)}: set the mode in one place, or the same in both")
+    emptied = not named and "AGENTXDR_MODE" in os.environ
+    if (named or emptied) and parse_mode(named, name) != mode:
+        other = "empty, which means shadow" if emptied else parse_mode(named, name)
+        raise SettingError(f"two different modes: AGENTXDR_MODE is {mode} (in front of the compose command, or else in "
+                           f".env), and {name} is {other} (in compose.override.yaml or an env_file it names, or else in "
+                           ".env). Name the mode in only one of these places")
     return mode
 
 

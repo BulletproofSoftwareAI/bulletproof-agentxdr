@@ -511,3 +511,13 @@ class SiemExporter:
             else:
                 checks.append({"name": f"siem_{name}", "status": "ok", "detail": "exporting"})
         return checks
+
+
+def check_siem_settings(config: Any) -> None:
+    """Refuse a bad SIEM setting, opening nothing: the checks :class:`SiemExporter` makes itself."""
+    check_otlp_url(config.siem_otlp_url)
+    parse_otlp_headers(config.siem_otlp_headers)
+    parse_facility(config.siem_syslog_facility)
+    target = parse_syslog_url(config.siem_syslog_url)
+    if target is not None and target.transport == "tls":
+        tls_context(config.siem_syslog_ca_file)

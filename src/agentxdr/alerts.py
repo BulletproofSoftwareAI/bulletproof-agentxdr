@@ -22,13 +22,17 @@ from .config import SettingError
 RANK = {"low": 0, "medium": 1, "high": 2}
 
 
+def check_threshold(value: str) -> str:
+    if value not in RANK:
+        raise SettingError(f"AGENTXDR_ALERT_THRESHOLD must be low, medium or high, not {value!r}")
+    return value
+
+
 class Alerter:
     def __init__(self, threshold: str = "high", webhook: Optional[str] = None,
                  token: Optional[str] = None, max_queue: int = 1000,
                  client: Optional[httpx.Client] = None):
-        if threshold not in RANK:
-            raise SettingError(f"AGENTXDR_ALERT_THRESHOLD must be low, medium or high, not {threshold!r}")
-        self.threshold = threshold
+        self.threshold = check_threshold(threshold)
         self.webhook = webhook
         self.counters: dict[str, int] = defaultdict(int)
         self.delivery_ok: Optional[bool] = None  # outcome of the last webhook post (None: none yet)

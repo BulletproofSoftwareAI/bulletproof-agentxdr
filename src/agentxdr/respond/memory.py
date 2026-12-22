@@ -57,7 +57,7 @@ class MemoryLinkOff(Exception):
 
 
 class MemoryRollbackOff(Exception):
-    """Memory rollback is experimental and off: AGENTXDR_MEMORY_ROLLBACK is not ``experimental``."""
+    """Memory rollback is off, as on every node of this version."""
 
 
 class NotRolledBackHere(KeyError):

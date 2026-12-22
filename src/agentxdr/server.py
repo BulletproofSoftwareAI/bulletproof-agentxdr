@@ -68,8 +68,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger, verify_row, verify_rows
-from .alerts import Alerter
-from .siem import SiemExporter
+from .alerts import Alerter, check_threshold
+from .siem import SiemExporter, check_siem_settings
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
                     timeline_entry)
@@ -889,6 +889,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     # The same AGENTXDR_STATE_ROOT check as `agentxdr serve`, before any state is opened, so
     # starting this as a Uvicorn factory (agentxdr.server:build_app) cannot skip it.
     config.check_state_paths()
+    # A refused setting stops the node before it makes a key or a ledger.
+    check_threshold(config.alert_threshold)
+    check_siem_settings(config)
+    if config.memgraph_uri:
+        from .graph.memgraph import require_driver
+        require_driver()
     # Fail-closed: with no tokens file, no token authenticates.
     tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
     tenants = Tenants(config, tokens, broker_client=broker_client, memory_client=memory_client)
@@ -1278,8 +1284,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             raise HTTPException(409, "not rolled back by this node; undo a rollback made elsewhere "
                                      "at the memory bridge") from None
         except MemoryRollbackOff:
-            raise HTTPException(409, "memory rollback is off: it is experimental and undo runs only with "
-                                     "AGENTXDR_MEMORY_ROLLBACK=experimental") from None
+            raise HTTPException(409, "memory rollback is off") from None
         except MemoryLinkOff:
             raise HTTPException(409, "memory link not configured (AGENTXDR_MEMORY_URL and AGENTXDR_MEMORY_KEY)") from None
         except MemoryBridgeError as err:

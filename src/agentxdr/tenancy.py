@@ -59,12 +59,14 @@ def tenant_name(tenant: str) -> str:
 LEDGER_OWNER = "ledger_owner"
 
 
-def check_ledger_owner(rows: Iterable[Any], tenant: Optional[str], path: Any, *, empty: bool) -> Optional[str]:
+def check_ledger_owner(rows: Iterable[Any], tenant: Optional[str], path: Any) -> Optional[str]:
     """Whose ledger this is, by its signed records: one node key signs every tenant's, so an
-    intact chain does not show it. ``ledger_owner`` does, and so does an ``alert``, which names
-    a business unit and only a business unit. ``rows`` holds at least the records of those two
-    kinds, in order. ``ValueError`` when they name two tenants, or another than ``tenant``."""
+    intact chain does not show it. A business unit's begins with ``ledger_owner``; an ``alert``
+    names a business unit, and only a business unit. ``rows`` is the ledger, in order (or, for
+    the default tenant, at least its records of those two kinds). ``ValueError`` when they name
+    two tenants, or another than ``tenant``; None when nothing shows it."""
     shown: Optional[str] = None
+    begins = False
     for r in rows:
         if r["kind"] not in (LEDGER_OWNER, "alert"):
             continue
@@ -75,9 +77,10 @@ def check_ledger_owner(rows: Iterable[Any], tenant: Optional[str], path: Any, *,
         if who != (tenant or shown or who):
             raise ValueError(f"{what}, not of {tenant_name(tenant or shown or who)}; do not use this ledger here "
                              f"(see docs/OPERATIONS.md)")
+        begins = begins or r["kind"] == LEDGER_OWNER
         shown = who
-    if shown is None and not empty and tenant not in (None, DEFAULT_TENANT):
-        raise ValueError(f"{path} has records and none shows that they are {tenant_name(tenant)}'s: a build from before "
-                         f"the owner record wrote it, or it is another tenant's. Move it out of the folder and keep it; "
-                         f"the node then starts a new ledger (see docs/OPERATIONS.md)")
+    if tenant not in (None, DEFAULT_TENANT) and not begins:
+        raise ValueError(f"{path} does not begin with an owner record, so it is not shown to be {tenant_name(tenant)}'s: it is "
+                         f"empty, another tenant's, or written by a build from main from before this record. Move it out of the "
+                         f"folder and keep it; the node then starts a new ledger (see docs/OPERATIONS.md)")
     return shown

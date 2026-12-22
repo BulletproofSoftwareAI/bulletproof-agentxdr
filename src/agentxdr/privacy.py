@@ -24,6 +24,8 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+from ._core.crypto import one_at_a_time, write_private
+
 # Metadata attributes kept verbatim. Everything else under gen_ai.* is digested.
 METADATA_ALLOWLIST = frozenset({
     "gen_ai.operation.name",
@@ -57,12 +59,12 @@ class ContentHasher:
     @classmethod
     def load_or_create(cls, path: Path) -> "ContentHasher":
         p = Path(path)
-        if p.exists():
-            return cls(bytes.fromhex(p.read_text(encoding="ascii").strip()))
-        key = secrets.token_bytes(32)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(key.hex() + "\n", encoding="ascii")
-        p.chmod(0o600)
+        with one_at_a_time(p.parent):
+            if p.exists():
+                return cls(bytes.fromhex(p.read_text(encoding="ascii").strip()))
+            key = secrets.token_bytes(32)
+            write_private(p, (key.hex() + "\n").encode("ascii"))
         return cls(key)
 
     def digest(self, value: Any) -> str:

@@ -28,13 +28,9 @@ from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_te
 
 def _init_node(config: Config) -> int:
     config.data_dir.mkdir(parents=True, exist_ok=True)
-    if config.key_path.exists():
-        key = SigningKey.load(config.key_path)
-        print(f"node key already present at {config.key_path}")
-    else:
-        key = SigningKey.generate()
-        key.save(config.key_path)
-        print(f"created node key at {config.key_path}")
+    there = config.key_path.exists()
+    key = SigningKey.load_or_create(config.key_path)
+    print(f"node key already present at {config.key_path}" if there else f"created node key at {config.key_path}")
     ContentHasher.load_or_create(config.privacy_key_path)
     Ledger(config.ledger_path, key)  # creates the ledger schema
     print(f"public key: {key.public_hex()}")
@@ -65,8 +61,8 @@ def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEF
 
 def _verify_ledger(config: Config, tenant: str | None = None, file: str | None = None) -> int:
     if file is not None:  # a copy, say: only read, so where it lies does not matter
-        return _verify_rows(config, Path(file), tenant)
-    tenant = tenant or DEFAULT_TENANT
+        return _verify_rows(config, Path(file), tenant, asked=True)
+    asked, tenant = tenant is not None, tenant or DEFAULT_TENANT
     try:
         path = config.tenant_ledger_path(tenant)
     except TenantIdError as err:
@@ -85,10 +81,10 @@ def _verify_ledger(config: Config, tenant: str | None = None, file: str | None =
         # Opening it would create an empty ledger and call it intact.
         print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)
         return 2
-    return _verify_rows(config, path, tenant)
+    return _verify_rows(config, path, tenant, asked)
 
 
-def _verify_rows(config: Config, path: Path, tenant: str | None) -> int:
+def _verify_rows(config: Config, path: Path, tenant: str | None, asked: bool) -> int:
     """Check a ledger's chain and, by its signed records, that it is ``tenant``'s (None: say whose)."""
     try:
         rows = read_rows(path)
@@ -104,14 +100,17 @@ def _verify_rows(config: Config, path: Path, tenant: str | None) -> int:
     broken = verify_rows(rows, public_key)
     if broken is None:
         try:
-            owner = check_ledger_owner(rows, tenant, path, empty=not rows)
+            owner = check_ledger_owner(rows, tenant, path)
+            if asked and tenant and not rows:
+                raise ValueError(f"{path} is empty: ownership not shown")
         except ValueError as err:
             print(f"error: {err}", file=sys.stderr)
             return 2
         print("ledger intact")
-        if tenant is None:
-            print(f"note: it is the ledger of {tenant_name(owner)}" if owner else
-                  "note: nothing in it shows whose it is", file=sys.stderr)
+        if owner is None and (asked or tenant is None):
+            print("note: nothing in it shows whose it is", file=sys.stderr)
+        elif tenant is None:
+            print(f"note: it is the ledger of {tenant_name(owner)}", file=sys.stderr)
         return 0
     print(f"ledger BROKEN at seq {broken}", file=sys.stderr)
     return 1

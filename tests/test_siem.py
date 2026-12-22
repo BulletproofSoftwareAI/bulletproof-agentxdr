@@ -44,42 +44,66 @@ def _span(span_id, trace="trc_siem", consequence="financial", origin="tool_conte
 
 # -- local ports --------------------------------------------------------------------
 
-# Asked for port 0, the system hands out a port of a range every process shares (from 32768 on
-# Linux, 49152 on macOS), and a closed connection keeps its port for up to a minute. A
-# socket-heavy suite beside this one can use the range up; connections then fail, which says
-# nothing about the exporter. So these tests take their ports, both ends, from below the range.
+# Asked for port 0, or for a connection without one, the system hands out a port of a range every
+# process shares (from 32768 on Linux, 49152 on macOS), and a closed connection keeps its port for
+# up to a minute. A socket-heavy suite beside this one can use the range up; connections then fail,
+# which says nothing about the exporter. Here and in the node started below, each such port comes
+# from below that range instead: TCP and UDP, both ends.
 OWN_PORTS = range(20000, 32000)
 
 
-def on_own_port(call):
-    """``call(port)`` with a port of :data:`OWN_PORTS` that is free."""
-    for _ in range(200):
-        try:
-            return call(random.choice(OWN_PORTS))
-        except OSError as err:
-            if err.errno not in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):
-                raise
-    raise AssertionError("no free port in OWN_PORTS")
+def use_own_ports(setattr=setattr):
+    bind, connect = socket.socket.bind, socket.socket.connect
+
+    def own_bind(sock, address):
+        if sock.family not in (socket.AF_INET, socket.AF_INET6) or address[1]:
+            return bind(sock, address)
+        for _ in range(200):
+            try:
+                return bind(sock, (address[0], random.choice(OWN_PORTS)))
+            except OSError as err:
+                if err.errno != errno.EADDRINUSE:
+                    raise
+        raise AssertionError("no free port in OWN_PORTS")
+
+    def own_connect(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6) and not sock.getsockname()[1]:
+            own_bind(sock, ("", 0))
+        return connect(sock, address)
+    setattr(socket.socket, "bind", own_bind)
+    setattr(socket.socket, "connect", own_connect)
 
 
 @pytest.fixture(autouse=True)
-def own_source_ports(monkeypatch):
-    connect = socket.create_connection
-
-    def create_connection(address, timeout=5.0, source_address=None, **kw):
-        return on_own_port(lambda port: connect(address, timeout, ("", port), **kw))
-    monkeypatch.setattr(socket, "create_connection", create_connection)
+def own_ports(monkeypatch):
+    use_own_ports(monkeypatch.setattr)
 
 
-def test_these_tests_use_no_shared_port(collector, tcp):
-    seen = []
-    accept = collector.server.get_request
-    collector.server.get_request = lambda: (seen.append(r := accept()), r)[1]
+#: ``agentxdr`` with these ports. Without uvloop, whose sockets are not Python's.
+NODE = [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); sys.modules['uvloop'] = None; "
+        "import test_siem; test_siem.use_own_ports(); from agentxdr.cli import main; sys.exit(main())"]
+
+
+@pytest.fixture
+def dead_port():
+    """A port that refuses connections: it is held, so that nobody else can listen there."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        yield s.getsockname()[1]
+
+
+def test_these_tests_use_no_shared_port(collector, tcp, udp):
     exp = SiemExporter(otlp_url=collector.url, syslog=SyslogTarget("tcp", "127.0.0.1", tcp.port))
     exp.emit({**ALERT}, _rec())
     exp.drain()
     assert exp.stats() == {"siem_otlp_sent": 1, "siem_syslog_sent": 1}
-    assert {collector.server.server_address[1], tcp.port, seen[0][1][1], exp._syslog._sock.getsockname()[1]} <= set(OWN_PORTS)
+    over_udp = SiemExporter(syslog=SyslogTarget("udp", "127.0.0.1", udp.port))
+    over_udp.emit({**ALERT}, _rec())
+    over_udp.drain()
+    assert wait_for(lambda: udp.peers)
+    ports = {collector.server.server_address[1], tcp.port, udp.port, *collector.peers, *udp.peers,
+             exp._syslog._sock.getsockname()[1]}
+    assert len(ports) == 6 and ports <= set(OWN_PORTS)
 
 
 # -- stand-ins ----------------------------------------------------------------------
@@ -89,10 +113,12 @@ class Collector:
 
     def __init__(self, status=200):
         self.posts: list[dict] = []
+        self.peers: list[int] = []
         outer = self
 
         class H(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
+                outer.peers.append(self.client_address[1])
                 body = self.rfile.read(int(self.headers.get("content-length", 0)))
                 outer.posts.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
                                     "body": json.loads(body)})
@@ -104,7 +130,7 @@ class Collector:
             def log_message(self, *a):
                 pass
 
-        self.server = on_own_port(lambda port: ThreadingHTTPServer(("127.0.0.1", port), H))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/logs"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -116,6 +142,7 @@ class Collector:
 class UdpSink:
     def __init__(self):
         self.messages: list[bytes] = []
+        self.peers: list[int] = []
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.2)
@@ -126,7 +153,9 @@ class UdpSink:
     def _run(self):
         while not self._stop.is_set():
             try:
-                self.messages.append(self.sock.recv(65535))
+                message, peer = self.sock.recvfrom(65535)
+                self.peers.append(peer[1])
+                self.messages.append(message)
             except OSError:
                 continue
 
@@ -180,7 +209,7 @@ class StreamSink:
                     if close_after_first and complete_frames(bytes(buf)):
                         break
 
-        self.server = on_own_port(lambda port: socketserver.ThreadingTCPServer(("127.0.0.1", port), H))
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -378,10 +407,8 @@ def test_a_bad_setting_stops_the_node(tmp_path, field, value):
     assert "a%0d" not in str(err.value) and "Injected" not in str(err.value)
 
 
-def test_a_down_collector_degrades_health_and_never_blocks_ingest(tmp_path, udp):
-    with socket.socket() as s:
-        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
-        dead = s.getsockname()[1]  # closed again: nothing listens here
+def test_a_down_collector_degrades_health_and_never_blocks_ingest(tmp_path, udp, dead_port):
+    dead = dead_port
     app, client, ing, rd = node(tmp_path, siem_otlp_url=f"http://127.0.0.1:{dead}/v1/logs",
                                 siem_otlp_headers=f"authorization=Bearer%20{COLLECTOR_VALUE}",
                                 siem_syslog_url=f"udp://127.0.0.1:{udp.port}")
@@ -523,16 +550,16 @@ def test_agentxdr_serve_exports_with_the_env_settings(tmp_path, collector, udp):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
     env.update({"AGENTXDR_DATA_DIR": str(data), "AGENTXDR_SIEM_OTLP_URL": collector.url,
                 "AGENTXDR_SIEM_SYSLOG_URL": f"udp://127.0.0.1:{udp.port}"})
-    with socket.socket() as s:  # given back before the node binds it: the system hands it to nobody
-        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
-        port = s.getsockname()[1]
     log = tmp_path / "serve.log"
     with log.open("wb") as out:
-        proc = subprocess.Popen([sys.executable, "-m", "agentxdr", "serve", "--port", str(port)], env=env,
+        proc = subprocess.Popen([*NODE, "serve", "--port", "0"], env=env,
                                 stdout=subprocess.DEVNULL, stderr=out, cwd=str(tmp_path))
     try:
-        base = f"http://127.0.0.1:{port}"
-        assert wait_for(lambda: _up(base), timeout=20), log.read_text()[-4000:]
+        # A port picked here and given back could be another process's by the time the node binds it.
+        listening = re.compile(r"Uvicorn running on (http://127\.0\.0\.1:(\d+))")
+        assert wait_for(lambda: listening.search(log.read_text()), timeout=20), log.read_text()[-4000:]
+        base, port = listening.search(log.read_text()).groups()
+        assert _up(base)
         r = httpx.post(f"{base}/v1/ingest/otel", json=_span("spn_1"), headers={"Authorization": f"Bearer {ing}"})
         assert r.json()["alert"] is True
         assert wait_for(lambda: len(collector.posts) == 1 and len(udp.messages) == 1, timeout=10)
@@ -540,6 +567,7 @@ def test_agentxdr_serve_exports_with_the_env_settings(tmp_path, collector, udp):
         attrs = {a["key"]: a["value"] for a in collector.posts[0]["body"]["resourceLogs"][0]["scopeLogs"][0]
                  ["logRecords"][0]["attributes"]}
         assert attrs["agentxdr.alert_id"]["stringValue"] == alert_id
+        assert {int(port), *collector.peers, *udp.peers} <= set(OWN_PORTS)
     finally:
         proc.terminate()
         proc.wait(10)
@@ -702,13 +730,10 @@ def test_a_healthy_stream_is_kept_for_many_alerts(tmp_path, transport):
         sink.close()
 
 
-def test_a_down_receiver_is_tried_once_per_alert():
+def test_a_down_receiver_is_tried_once_per_alert(dead_port):
     from agentxdr.siem import _SyslogSender
 
-    with socket.socket() as s:
-        on_own_port(lambda port: s.bind(("127.0.0.1", port)))
-        port = s.getsockname()[1]
-    sender = _SyslogSender(SyslogTarget("tcp", "127.0.0.1", port), None, 1.0)
+    sender = _SyslogSender(SyslogTarget("tcp", "127.0.0.1", dead_port), None, 1.0)
     calls = []
     real = sender._connect
     sender._connect = lambda: (calls.append(1), real())[1]
@@ -831,7 +856,7 @@ def test_a_receiver_that_talks_then_closes_is_seen_as_closed():
     from agentxdr.siem import _SyslogSender
 
     srv = socket.socket()
-    on_own_port(lambda port: srv.bind(("127.0.0.1", port)))
+    srv.bind(("127.0.0.1", 0))
     srv.listen(4)
     port = srv.getsockname()[1]
     got = []

@@ -394,11 +394,21 @@ and the node's stderr names the file.
   its place as below; step 4 shows whose it is. The privacy key does not show whose it is: take it
   from the same backup.
 - A ledger that is `of` another tenant, `not of` this one: it was put in the wrong folder. Every
-  business unit's ledger begins with a signed `ledger_owner` record, and its alerts name the unit;
-  the default tenant's ledger has neither. Move it out and put this tenant's own back.
-- A ledger that `has records and none shows` whose they are: a build from main wrote it before
-  the owner record existed, or it is the default tenant's. Move `ledger.db*` out of the folder and
-  keep them (`verify-ledger --file` still checks them); the node starts a new ledger.
+  business unit's ledger begins with a signed `ledger_owner` record, and its alerts name the unit.
+  So does the default tenant's when this version made it. Move it out and put this tenant's own back.
+- A ledger that `does not begin with an owner record`: a build from main wrote it before that
+  record existed, it is the default tenant's, or it is empty. Move `ledger.db*` out of the folder
+  and keep them (`verify-ledger --file` still checks them); the node starts a new ledger. Never put
+  such a ledger in the default tenant's place: a default ledger from 0.4.x has no owner record
+  either, so if it holds no alert, nothing in it shows that it is a business unit's, and the node
+  serves it. A node with business units prints `warning: nothing in <ledger> shows whose it is`.
+- A ledger whose `chain is broken at record` N: records were changed, removed or put in from
+  another ledger, so its owner record does not speak for all of them. Only a node with business
+  units refuses it, for the default tenant's ledger too; at each start such a node checks every
+  record's hash and the last signature, which covers them all (measured: 0.8 seconds for 100,000
+  records on an idle laptop, several times that on a busy one). Keep the
+  file, and put back a backup that `verify-ledger` calls intact. A node without business units
+  starts, and `verify-ledger` and the console show the break.
 - A folder or file of another account: do not repair the files in place, copy them. A copy is a
   new file with no other name, so nothing outside changes owner.
   1. Stop the node.
@@ -412,15 +422,19 @@ and the node's stderr names the file.
      `find <new> -type f -exec chmod 600 {} +`. `ls -la <new>` must show regular files only, each
      `-rw-------`, and `drwx------` for the folder.
   4. As the node's account: `agentxdr verify-ledger --tenant <id> --file <new>/ledger.db`. Go on only
-     if it says `ledger intact`; it refuses another tenant's ledger by name. The default
-     tenant's id is `default`. If it reports an unfinished write, let SQLite roll it back in the copy
+     if it says `ledger intact`; it refuses another tenant's ledger by name, and an empty
+     one. The default tenant's id is `default`. For its ledger from 0.4.x you see
+     `note: nothing in it shows whose it is`: make sure yourself where the copy came from. If it reports an unfinished write, let SQLite roll it back in the copy
      (`sqlite3 <new>/ledger.db "PRAGMA integrity_check"`) and run it again.
   5. Move the old folder out of `tenants/` and the new one into its place. Keep the old one until
      the node has run and `verify-ledger --tenant <id>` passes.
   For the default tenant copy the same files out of the data dir and put them back there.
 
 `verify-ledger` opens a ledger read-only and changes nothing in it. It needs no privacy key. A
-ledger it could not read `was not checked`: it says why and exits 2. The node uses SQLite's rollback
+ledger it could not read `was not checked`: it says why and exits 2. While the node writes it
+waits up to 5 seconds, then says `it is busy`: run it again. Records cut off at the end cannot be
+seen from the ledger alone, since what is left is a whole chain: compare its last record with a
+newer export or backup. The node uses SQLite's rollback
 journal (`journal_mode=delete`), which can be read without writing anything. Reading a ledger that
 someone switched to WAL mode writes files beside it, so it is not checked either: copy
 `ledger.db*` to a new folder, switch the copy back

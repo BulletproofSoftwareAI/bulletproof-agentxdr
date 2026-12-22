@@ -55,9 +55,16 @@ need a contain token with the `responder` role only (see Changed, below).
 - **A business unit's ledger says whose it is.** One node key signs every ledger, so another
   tenant's, put in the wrong folder, verified and was served. A unit's ledger now begins with a
   signed `ledger_owner` record; the node and `verify-ledger --tenant` refuse one of another tenant
-  by name. The default tenant's ledger is unchanged, and 0.4.9 verifies the new ones. Only for who
-  ran a build from main with business units: a unit ledger without that record and without an
-  alert is refused; move it out of the folder, and the node starts a new one.
+  by name. A default ledger from 0.4.x is unchanged, and 0.4.9 verifies the new ones. Only for who
+  ran a build from main with business units: a unit ledger without that record is refused; move it
+  out of the folder, and the node starts a new one.
+- **A node with business units does not start on a ledger whose chain is broken**, the default
+  tenant's included: records put in from another ledger would be served under its owner's name.
+  A node without business units still starts, as before, and shows the break.
+- **Nodes that start at the same moment on a new data dir keep one node key and one privacy key.**
+  Each made its own, and a ledger could be signed with the key that was lost. Key files are now
+  written whole, never half. Native Windows has no such lock: run one process at the first start there.
+- **A node key that cannot be read or made is one `error:` line** and exit 2, not a traceback.
 - **`python -m agentxdr` exits with the command's code.** It always exited 0, also when
   `verify-ledger` found a broken chain; the `agentxdr` command was right.
 - **`verify-ledger` opens the ledger read-only.** It added missing indexes to the ledger it was
@@ -74,6 +81,11 @@ need a contain token with the `responder` role only (see Changed, below).
   back in the answer. The answer now gives the place in the list, as in
   `no alert at alert_ids[2]; nothing was recorded`.
 - **An OTel span whose `context` is not an object answers 422.** It answered 500.
+
+### Changed (default ledger)
+
+- The export of a new default ledger starts with a signed `ledger_owner` record, and a 0.4.x node
+  shows it as one feed entry after a downgrade.
 
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 

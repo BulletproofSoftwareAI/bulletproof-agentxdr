@@ -65,7 +65,8 @@ refused at start and by `verify-ledger --tenant`. A tenant's ledger or privacy k
 more than one hard link (another name for it exists anywhere: another tenant's file, a
 renamed or nested copy, the node key) is refused before anything is opened, at start and
 by `verify-ledger --tenant`. A unit's ledger begins with a signed `ledger_owner` record that names
-the unit; a ledger that names another tenant, there or in an alert, is refused by both. On a node
+the unit; a ledger that names another tenant, there or in an alert, is refused by both. A new default
+ledger begins with one too; one from 0.4.x has none, and nothing is added to it. On a node
 whose tokens name a business unit, the default
 tenant's ledger and key are held to the same rule and may not be symbolic links (checked
 first, before any tenant folder is created, and again when a first business unit is

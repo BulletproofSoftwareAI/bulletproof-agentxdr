@@ -285,6 +285,8 @@ def read_rows(path: Path) -> list[Any]:
         db = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
         try:
             db.row_factory = sqlite3.Row
+            # Were it switched to WAL since the look above, SQLite now fails rather than write beside it.
+            db.execute("PRAGMA locking_mode = EXCLUSIVE")
             table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()
             if not table or not _COLUMNS <= {c["name"] for c in db.execute("PRAGMA table_info(records)")}:
                 raise ValueError(f"{path} was not checked: it is not a ledger")
@@ -294,7 +296,9 @@ def read_rows(path: Path) -> list[Any]:
     except (OSError, sqlite3.Error) as err:
         why = err.strerror if isinstance(err, OSError) else str(err)
         journal = Path(f"{path}-journal")
-        if isinstance(err, sqlite3.Error) and journal.exists() and journal.stat().st_size:
+        if isinstance(err, sqlite3.Error) and err.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+            why = "it is busy, another process is writing to it; try again"
+        elif isinstance(err, sqlite3.Error) and journal.exists() and journal.stat().st_size:
             why += "; an unfinished write (the -journal file beside it) has to be rolled back first"
         raise ValueError(f"{path} was not checked: {why}") from None
 
@@ -307,12 +311,13 @@ STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
 _COLUMNS = {*STORED_FIELDS, "body", "hash", "signature"}
 
 
-def verify_row(row: Any, public_hex: str) -> bool:
+def verify_row(row: Any, public_hex: Optional[str]) -> bool:
     """One stored row on its own: its body is exactly the signed bytes, its hash covers
     them, the node key signed them, and the stored columns that repeat body fields (seq,
     record_id, ts, kind, prev_hash) agree with the body, since the node reads those
     columns (by kind, for one). ``row`` is a stored row (a mapping with ``body``,
-    ``hash`` and ``signature``).
+    ``hash`` and ``signature``). ``public_hex`` None: neither the signature nor the canonical
+    form, for a row whose hash a later, signed one covers: that hash is of the exact bytes signed.
 
     The body must be byte for byte the canonical JSON that was signed, not merely
     parse to it: a body with a repeated key, extra space or an added field parses to
@@ -325,11 +330,11 @@ def verify_row(row: Any, public_hex: str) -> bool:
         record = json.loads(body)
         if not isinstance(record, dict):
             return False
-        data = canonical_bytes(record)
-        if body.encode("utf-8") != data:
+        data = body.encode("utf-8")
+        if public_hex is not None and data != canonical_bytes(record):
             return False
-        # Same value and same JSON type (True is not 1): compared as canonical JSON.
-        if any(canonical_bytes(record.get(f)) != canonical_bytes(row[f]) for f in STORED_FIELDS):
+        # Same value and same JSON type (True is not 1).
+        if any(type(record.get(f)) is not type(row[f]) or record.get(f) != row[f] for f in STORED_FIELDS):
             return False
         digest, signature = row["hash"], row["signature"]
     # RecursionError: json.loads on a deeply nested body (untrusted offline input).
@@ -337,15 +342,19 @@ def verify_row(row: Any, public_hex: str) -> bool:
         return False
     if not isinstance(digest, str) or not isinstance(signature, str):
         return False
-    return sha256_tagged(data) == digest and verify(public_hex, data, signature)
+    return sha256_tagged(data) == digest and (public_hex is None or verify(public_hex, data, signature))
 
 
-def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
+def verify_rows(rows: Iterable[Any], public_hex: str, *, head_only: bool = False) -> Optional[int]:
     """The first broken position of a whole ledger's stored rows in order, or None if
     the chain is intact. Rows must be seq 1, 2, 3... with no gap; the answer is always
     the seq a row should have had (an int), never a value read from the row, so a
     malformed row (a null or repeated seq, a missing field) fails rather than passes.
-    Used by :meth:`Ledger.verify` and by offline checks of a ledger export."""
+    Used by :meth:`Ledger.verify` and by offline checks of a ledger export.
+
+    ``head_only``: check every hash but only the last record's signature, some 10 times faster. It
+    covers all the same: the last record holds the hash of the one before it, and so on."""
+    rows = list(rows)
     prev_hash = GENESIS_HASH
     expected = 0
     for row in rows:
@@ -356,7 +365,8 @@ def verify_rows(rows: Iterable[Any], public_hex: str) -> Optional[int]:
             linked = isinstance(record, dict) and record.get("prev_hash") == prev_hash
         except (TypeError, ValueError, KeyError, IndexError, AttributeError, RecursionError):
             return expected
-        if type(seq) is not int or seq != expected or not linked or not verify_row(row, public_hex):
+        key = None if head_only and expected < len(rows) else public_hex
+        if type(seq) is not int or seq != expected or not linked or not verify_row(row, key):
             return expected
         prev_hash = row["hash"]
     return None

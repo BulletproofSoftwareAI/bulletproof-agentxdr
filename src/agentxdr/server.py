@@ -50,6 +50,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
@@ -67,7 +68,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger
+from ._core.ledger import Ledger, verify_rows
 from .alerts import Alerter
 from .siem import SiemExporter
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
@@ -87,7 +88,7 @@ from .respond.memory import (AlreadyUndone, MemoryBridgeError, MemoryLinkOff, Me
                              MemoryRollbackOff, NotRolledBackHere)
 from .respond.hold import decide
 from .respond.playbooks import MEMORY_INTENT, Link, MemoryLink, PlaybookRunner, Playbooks
-from .tenancy import DEFAULT_TENANT, LEDGER_OWNER, check_ledger_owner
+from .tenancy import DEFAULT_TENANT, LEDGER_OWNER, check_ledger_owner, tenant_name
 
 from ._core.wire import RouterEvent
 
@@ -275,24 +276,20 @@ class Plane:
             # Its folder and files must be its own (no link, no other tenant's file) and its
             # folder 0700, whether new or already there; checked before anything is opened.
             config.check_tenant(tenant, start=True)
-        if key is not None:
-            self.key = key
-        elif config.key_path.exists():
-            self.key = SigningKey.load(config.key_path)
-        else:
-            self.key = SigningKey.generate()
-            self.key.save(config.key_path)
+        self.key = key or SigningKey.load_or_create(config.key_path)
         ledger_path, privacy_path = config.tenant_ledger_path(tenant), config.tenant_privacy_key_path(tenant)
         try:  # tried, not predicted: a node that cannot record would answer and lose every event
             self.ledger = Ledger(ledger_path, self.key)
             self.ledger.check_writable()
-            if not node_links:
-                self.ledger.begin(LEDGER_OWNER, {"tenant": tenant})
+            self.ledger.begin(LEDGER_OWNER, {"tenant": tenant})
         except sqlite3.Error as err:
             raise ValueError(f"{ledger_path} does not take a write: {err} (see \"A ledger or folder the node "
                              f"refuses\" in docs/OPERATIONS.md)") from None
-        check_ledger_owner(self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert"), tenant, ledger_path,
-                           empty=not self.ledger.head())
+        self._owner_records = len(self.ledger.find(LEDGER_OWNER))  # in the ledger, but nothing that happened: not counted
+        if node_links:
+            check_ledger_owner(self.ledger.find(LEDGER_OWNER) + self.ledger.find("alert"), tenant, ledger_path)
+        else:
+            self.check_chain_and_owner()
         try:
             hasher = ContentHasher.load_or_create(privacy_path)
         except (OSError, ValueError) as err:
@@ -494,6 +491,18 @@ class Plane:
             return {"record_id": record["record_id"], "seq": record["seq"],
                     "detections": detections, "disposition": disposition.to_dict()}
 
+    def check_chain_and_owner(self) -> None:
+        """``ValueError`` unless this ledger is whole and this tenant's. On a node with business
+        units: an owner record says nothing about records that are not chained to it."""
+        rows, path = list(self.ledger), self.config.tenant_ledger_path(self.tenant)
+        broken = verify_rows(rows, self.key.public_hex(), head_only=True)
+        if broken is not None:
+            raise ValueError(f"{path}: the chain is broken at record {broken}, so it is not shown to be all of "
+                             f"{tenant_name(self.tenant)}'s (see docs/OPERATIONS.md)")
+        if check_ledger_owner(rows, self.tenant, path) is None:
+            print(f"warning: nothing in {path} shows whose it is; make sure that it is the default tenant's "
+                  f"(see docs/OPERATIONS.md)", file=sys.stderr)
+
     def health(self, counts: bool = True) -> dict[str, Any]:
         """The health/v1 document: one check per dependency, worst status wins.
 
@@ -512,7 +521,7 @@ class Plane:
             head = self.ledger.head()
             failed = self.ledger.write_error
             checks.append({"name": "ledger", "status": "down", "detail": f"the last write failed ({failed})"} if failed else
-                          {"name": "ledger", "status": "ok", "detail": f"{head} records" if counts else "readable"})
+                          {"name": "ledger", "status": "ok", "detail": f"{head - self._owner_records} records" if counts else "readable"})
         except Exception as exc:  # noqa: BLE001 - a health probe reports, it does not raise
             checks.append({"name": "ledger", "status": "down", "detail": f"unreadable ({type(exc).__name__})"})
         judge = self.engine.judge
@@ -824,6 +833,8 @@ class Tenants:
                 # from now on. The plane checks its own.
                 self._failed.add(tenant)  # until it is built, whatever stops that
                 self.config.check_tenant(DEFAULT_TENANT, start=True)
+                if len(self._planes) == 1:  # the first: the default tenant's ledger as well, from now on
+                    self.default.check_chain_and_owner()
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
                 self._failed.discard(tenant)

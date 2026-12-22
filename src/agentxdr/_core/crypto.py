@@ -8,10 +8,49 @@ implementation (which also handles JWKS, did:key and SPIFFE).
 
 from __future__ import annotations
 
+import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
+
+try:
+    import fcntl
+except ImportError:  # native Windows
+    fcntl = None  # type: ignore[assignment]
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Write a key file whole, for its owner only: never there half written or open to others."""
+    p = Path(path)
+    fd, name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.")  # 0600
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, p)
+    except BaseException:
+        os.unlink(name)
+        raise
+
+
+@contextmanager
+def one_at_a_time(folder: Path) -> Iterator[None]:
+    """Hold a folder while looking for a key and making one: of two nodes that start on a new data
+    dir at once, the second then finds the first one's. Not on native Windows, which has no flock."""
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 class SigningKey:
@@ -33,15 +72,26 @@ class SigningKey:
             raise ValueError("node key is not an Ed25519 private key")
         return cls(private)
 
+    @classmethod
+    def load_or_create(cls, path: Path) -> "SigningKey":
+        """``ValueError`` when it can be neither read nor made."""
+        try:
+            with one_at_a_time(Path(path).parent):
+                if Path(path).exists():
+                    return cls.load(path)
+                key = cls.generate()
+                key.save(path)
+                return key
+        except (OSError, ValueError, TypeError) as err:  # TypeError: a key with a password
+            raise ValueError(f"{path} cannot be used: {getattr(err, 'strerror', None) or 'not a node key'}") from None
+
     def save(self, path: Path) -> None:
         pem = self._private.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         )
-        p = Path(path)
-        p.write_bytes(pem)
-        p.chmod(0o600)
+        write_private(path, pem)
 
     def sign(self, data: bytes) -> str:
         return "ed25519:" + self._private.sign(data).hex()

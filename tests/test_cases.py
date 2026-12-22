@@ -352,11 +352,11 @@ def test_export_fails_against_a_ledger_with_one_altered_record(exported):
     c, _t, cfg, _cid, doc = exported
     raw = sqlite3.connect(str(cfg.ledger_path))
     raw.execute("DROP TRIGGER records_no_update")
-    raw.execute("UPDATE records SET body = replace(body, '\"tool\"', '\"tooL\"') WHERE seq = 1")
+    raw.execute("UPDATE records SET body = replace(body, '\"tool\"', '\"tooL\"') WHERE seq = 2")
     raw.commit()
     raw.close()
     v = verify_case_export(doc, _public(c), _ledger(cfg))
-    assert not v.ok and any("ledger itself is broken at seq 1" in p for p in v.problems), v.problems
+    assert not v.ok and any("ledger itself is broken at seq 2" in p for p in v.problems), v.problems
     # Negative control: the export alone still verifies; it is the ledger that broke.
     assert verify_case_export(doc, _public(c)).ok
 

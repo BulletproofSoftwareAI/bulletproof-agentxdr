@@ -31,6 +31,8 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import time
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -43,7 +45,7 @@ import agentxdr.server as server_mod
 
 from agentxdr._core.crypto import SigningKey
 from agentxdr._core.ids import new_id
-from agentxdr._core.ledger import Ledger, read_rows
+from agentxdr._core.ledger import Ledger, read_rows, verify_rows
 from agentxdr.auth import AuthConfigError, TokenStore, add_token
 from agentxdr import cli
 from agentxdr.cli import main as cli_main
@@ -1843,6 +1845,26 @@ def test_a_ledger_verify_ledger_did_not_read_is_never_called_intact(tmp_path, mo
         assert "unfinished write" in out.err
 
 
+def test_a_ledger_switched_to_wal_while_it_is_opened_gets_no_files_beside_it(tmp_path, monkeypatch, capsys):
+    cfg = _two_tenants(tmp_path)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    (copy / "ledger.db").write_bytes(cfg.ledger_path.read_bytes())
+    real = sqlite3.connect
+
+    def switched_first(name, *a, **kw):
+        if "mode=ro" in str(name):
+            db = real(copy / "ledger.db")
+            db.execute("PRAGMA journal_mode = wal")
+            db.close()
+        return real(name, *a, **kw)
+    monkeypatch.setattr(sqlite3, "connect", switched_first)
+    capsys.readouterr()
+    assert cli_main(["verify-ledger", "--file", str(copy / "ledger.db")]) == 2
+    assert os.listdir(copy) == ["ledger.db"] and "was not checked" in capsys.readouterr().err
+
+
 def test_the_node_keeps_sqlites_rollback_journal(tmp_path):
     """docs/OPERATIONS.md says which journal mode a ledger has."""
     cfg = _two_tenants(tmp_path)
@@ -2123,7 +2145,9 @@ OWNER, OTHER = ("ledger_owner", {"tenant": "acme"}), ("agent_event", {"x": 1})
     ("acme", [OWNER, ("alert", {"tenant": "globex"})], "record 2 is an alert of business unit globex, not of business unit acme"),
     ("acme", [OWNER, ("alert", {})], "record 2 is an alert of the default tenant, not of business unit acme"),
     ("acme", [("ledger_owner", {})], "record 1 is the owner record of the default tenant, not of business unit acme"),
-    ("acme", [OTHER], "none shows that they are business unit acme's"),
+    ("acme", [OTHER], "does not begin with an owner record"),
+    ("acme", [OTHER, ("alert", {"tenant": "acme"})], "does not begin with an owner record"),
+    ("acme", [("alert", {"tenant": "acme"}), OTHER], "does not begin with an owner record"),
     (DEFAULT_TENANT, [OWNER], "record 1 is the owner record of business unit acme, not of the default tenant"),
     (DEFAULT_TENANT, [OTHER, ("alert", {"tenant": "acme"})], "record 2 is an alert of business unit acme, not of the default tenant"),
 ])
@@ -2136,8 +2160,8 @@ def test_a_ledger_that_does_not_show_its_owner_as_it_should_is_refused(tmp_path,
     assert says in out.err and "intact" not in out.out
     code, err = _serve(cfg, monkeypatch, capsys)
     assert code == 2 and says in err and str(path) in err
-    if "none shows" in says:
-        assert "a build from before the owner record" in err and "Move it out of the folder and keep it" in err
+    if "does not begin" in says:
+        assert "a build from main from before this record" in err and "Move it out of the folder and keep it" in err
         path.rename(tmp_path / "kept.db")  # what it says to do
         assert _serve(cfg, monkeypatch, capsys)[0] == 0
     # Asked for no tenant, a file that contradicts itself is still refused.
@@ -2145,26 +2169,224 @@ def test_a_ledger_that_does_not_show_its_owner_as_it_should_is_refused(tmp_path,
         assert cli_main(["verify-ledger", "--file", str(path)]) == 2
 
 
-def test_a_unit_ledger_from_before_the_owner_record_is_known_by_its_alerts(tmp_path, monkeypatch, capsys):
+def test_an_empty_ledger_is_not_verified_as_a_units(tmp_path, monkeypatch, capsys):
+    """The wrong backup, a default ledger of 0.4.x with nothing in it yet, was `ledger intact` for any unit."""
     cfg = _two_tenants(tmp_path)
-    path = _rebuilt(cfg, "acme", OTHER, ("alert", {"tenant": "acme"}))
+    _rebuilt(cfg, DEFAULT_TENANT)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    assert cli_main(["verify-ledger", "--tenant", "acme", "--file", str(cfg.ledger_path)]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "does not begin with an owner record" in out.err
+    assert cli_main(["verify-ledger", "--tenant", DEFAULT_TENANT, "--file", str(cfg.ledger_path)]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "is empty: ownership not shown" in out.err
+
+
+def test_a_default_ledger_begins_with_its_owner_too_unless_it_has_records(tmp_path, monkeypatch, capsys):
+    """One from a release has none and stays as it is: named once at the start of a node with units."""
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path / "new"))
+    new = Config(data_dir=tmp_path / "new", mode="shadow", broker_url=None, broker_token=None)
+    client = TestClient(build_app(new))
+    assert [(r["seq"], r["kind"], json.loads(r["body"])["payload"]) for r in read_rows(new.ledger_path)] == \
+        [(1, "ledger_owner", {"tenant": DEFAULT_TENANT})]
+    token = add_token(new.tokens_path, "a", ["auditor"])
+    client = TestClient(build_app(new))
+    assert client.get("/v1/feed?include_console=true", headers=H(token)).json() == {"events": []}
+    def records(app):
+        return next(c["detail"] for c in TestClient(app).get("/health").json()["checks"] if c["name"] == "ledger")
+    assert records(client.app) == "0 records"
+    client.app.state.tenants.default.ledger.append(*OTHER)
+    assert records(client.app) == "1 records"
+    released = Config(data_dir=tmp_path / "released", mode="shadow", broker_url=None, broker_token=None)
+    build_app(released)
+    _rebuilt(released, DEFAULT_TENANT, OTHER)  # without the owner record every record counts
+    assert records(build_app(released)) == "1 records"
+    capsys.readouterr()
+    assert cli_main(["verify-ledger", "--tenant", DEFAULT_TENANT]) == 0
+    assert capsys.readouterr().err == ""
+
+    cfg = _two_tenants(tmp_path / "old")
+    path = _rebuilt(cfg, DEFAULT_TENANT, OTHER)
     before = [r["kind"] for r in read_rows(path)]
+    code, err = _serve(cfg, monkeypatch, capsys)
+    assert code == 0 and [r["kind"] for r in read_rows(path)] == before
+    assert err.count("nothing in") == 1 and f"warning: nothing in {path} shows whose it is" in err
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    assert cli_main(["verify-ledger", "--tenant", DEFAULT_TENANT]) == 0
+    assert "nothing in it shows whose it is" in capsys.readouterr().err  # asked by name: it cannot be confirmed
+    assert cli_main(["verify-ledger"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("state", ["unreadable", "not a key", "read-only folder"])
+def test_a_node_key_that_cannot_be_used_is_one_error_line(tmp_path, monkeypatch, capsys, state):
+    cfg = _cfg(tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    if state != "read-only folder":
+        cfg.key_path.write_text("x")
+    if state == "unreadable":
+        cfg.key_path.chmod(0)
+    if state == "read-only folder":
+        cfg.data_dir.chmod(0o500)
+    if state != "not a key" and os.access(cfg.key_path if cfg.key_path.exists() else cfg.data_dir, os.R_OK | os.W_OK):
+        pytest.skip("this account passes over file modes")
+    try:
+        code, err = _serve(cfg, monkeypatch, capsys)
+    finally:
+        cfg.data_dir.chmod(0o700)
+    assert code == 2 and f"error: {cfg.key_path} cannot be used" in err and "Traceback" not in err
+
+
+def test_a_ledger_in_use_is_checked_or_called_busy_and_never_broken(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    app = build_app(cfg)
+    ledger = app.state.tenants.default.ledger
+    stop, slowest = threading.Event(), [0.0]
+
+    def write():
+        while not stop.is_set():
+            t = time.perf_counter()
+            ledger.append("agent_event", {"x": "y" * 500})
+            slowest[0] = max(slowest[0], time.perf_counter() - t)
+    th = threading.Thread(target=write)
+    th.start()
+    try:
+        codes = [cli_main(["verify-ledger"]) for _ in range(20)]
+    finally:
+        stop.set()
+        th.join()
+    err = capsys.readouterr().err
+    assert "BROKEN" not in err and set(codes) <= {0, 2} and 0 in codes
+    assert codes.count(2) == err.count("it is busy") and ledger.write_error is None
+    assert slowest[0] < 4, "the check held the node's writes up"  # its own wait for a lock ends at 5 s
+
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: real(*a, **{**kw, "timeout": 0.1}))
+    other = real(cfg.ledger_path)
+    other.execute("BEGIN EXCLUSIVE")
+    assert cli_main(["verify-ledger"]) == 2
+    other.rollback()
+    other.close()
+    out = capsys.readouterr()
+    assert out.out == "" and "was not checked: it is busy, another process is writing to it; try again" in out.err
+
+
+def _spliced(cfg, tenant: str, source: str) -> Path:
+    """One tenant's ledger with another's later records put into it: each record is signed, the chain is not whole."""
+    path = cfg.tenant_ledger_path(tenant)
+    rows = [tuple(r) for r in read_rows(cfg.tenant_ledger_path(source)) if r["kind"] == "agent_event"]
+    db = sqlite3.connect(path)
+    top = db.execute("SELECT MAX(seq) FROM records").fetchone()[0]
+    for n, r in enumerate(rows, 1):
+        db.execute("INSERT INTO records VALUES (?,?,?,?,?,?,?,?)", (top + n, *r[1:]))
+    db.commit()
+    db.close()
+    return path
+
+
+@pytest.mark.parametrize("tenant,source", [("acme", "globex"), (DEFAULT_TENANT, "acme")])
+def test_a_node_with_business_units_serves_no_ledger_whose_chain_is_broken(tmp_path, monkeypatch, capsys, tenant, source):
+    """Its owner record says nothing about records that are not chained to it."""
+    cfg = _alerts_in_each(tmp_path)
     assert _serve(cfg, monkeypatch, capsys)[0] == 0
-    assert [r["kind"] for r in read_rows(path)] == before  # nothing added to it
+    path = _spliced(cfg, tenant, source)
+    code, err = _serve(cfg, monkeypatch, capsys)
+    assert code == 2 and err.count("\n") == 1 and f"error: {path}: the chain is broken at record" in err, err
 
 
-def test_a_unit_ledger_begins_with_its_owner_and_the_default_one_does_not(tmp_path, monkeypatch, capsys):
+def test_a_forged_owner_record_is_refused(tmp_path, monkeypatch, capsys):
+    cfg = _two_tenants(tmp_path)
+    path = cfg.tenant_ledger_path("acme")
+    path.unlink()
+    ledger = Ledger(path, SigningKey.generate())  # another key's signature
+    ledger.append(*OWNER)
+    ledger._db.close()
+    code, err = _serve(cfg, monkeypatch, capsys)
+    assert code == 2 and "the chain is broken at record 1" in err
+
+
+def test_a_single_tenant_node_still_starts_on_a_broken_chain_and_says_so(tmp_path, monkeypatch, capsys):
+    """As before: it keeps recording, and the console and verify-ledger show the break."""
+    cfg = _cfg(tmp_path)
+    token = add_token(cfg.tokens_path, "all", ALL_ROLES)
+    client = TestClient(build_app(cfg))
+    client.post("/v1/ingest/otel", json=_span("trc_s", "spn_s", "agent"), headers=H(token))
+    db = sqlite3.connect(cfg.ledger_path)
+    db.executescript("DROP TRIGGER records_no_update; UPDATE records SET hash = 'sha256:0' WHERE seq = 1")
+    db.close()
+    client = TestClient(build_app(cfg))
+    assert client.get("/v1/ledger/verify", headers=H(token)).json()["intact"] is False
+
+
+def test_the_quick_chain_check_agrees_with_the_full_one(tmp_path):
+    """It checks every hash and one signature, the last; that one covers the hashes before it."""
+    key = SigningKey.generate()
+    ledger = Ledger(tmp_path / "l.db", key)
+    for n in range(6):
+        ledger.append("x", {"n": n})
+    good, pub = [dict(r) for r in ledger], key.public_hex()
+    assert verify_rows(good, pub) is None and verify_rows(good, pub, head_only=True) is None
+    assert verify_rows([], pub, head_only=True) is None
+    for n in range(6):
+        for column, value in (("body", good[n]["body"].replace('"n":', '"m":')), ("kind", "alert"), ("hash", good[n - 1]["hash"]),
+                              ("prev_hash", "sha256:1"), ("seq", 9)):
+            bad = [dict(r) for r in good]
+            bad[n][column] = value
+            assert verify_rows(bad, pub) is not None and verify_rows(bad, pub, head_only=True) is not None, (n, column)
+    assert verify_rows(good[1:], pub, head_only=True) == 1
+    for n in range(5):  # two records swapped, as they are and with their numbers put right
+        a, b = good[n], good[n + 1]
+        for pair in ([b, a], [{**b, "seq": a["seq"]}, {**a, "seq": b["seq"]}]):
+            bad = [*good[:n], *pair, *good[n + 2:]]
+            assert verify_rows(bad, pub) is not None and verify_rows(bad, pub, head_only=True) is not None, n
+    # Records missing at the end: what is left is whole, and no check of the ledger alone can tell.
+    assert verify_rows(good[:4], pub) is None and verify_rows(good[:4], pub, head_only=True) is None
+    bad = [dict(r) for r in good]
+    bad[5]["signature"] = good[4]["signature"]
+    assert verify_rows(bad, pub, head_only=True) == 6
+
+
+def test_nodes_that_make_a_fresh_data_dir_at_once_keep_one_set_of_keys(tmp_path):
+    """Two real starts; each made its own key, and the ledger could be signed with the lost one."""
+    code = ("import os, sys, time; from pathlib import Path; from agentxdr.config import Config; "
+            "from agentxdr.server import build_app; from fastapi.testclient import TestClient\n"
+            # Widen the time between looking for a key and saving one, so that a race always shows.
+            "import types, agentxdr.privacy as privacy; from agentxdr._core.crypto import SigningKey; save = SigningKey.save\n"
+            "SigningKey.save = lambda self, path: (time.sleep(0.3), save(self, path))[1]\n"
+            "privacy.secrets = types.SimpleNamespace(token_bytes=lambda n: (time.sleep(0.3), os.urandom(n))[1])\n"
+            "time.sleep(max(0, float(sys.argv[2]) - time.time()))\n"
+            "app = build_app(Config(data_dir=Path(sys.argv[1]), mode='shadow', broker_url=None, broker_token=None))\n"
+            "print(app.state.tenants.default.key.public_hex(), app.state.tenants.get('acme').collector._hasher._key.hex()[:8])")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))},
+           "PYTHONPATH": str(Path(cli.__file__).parents[1])}
+    for n in range(3):
+        cfg = _cfg(tmp_path / str(n))
+        add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+        at = str(time.time() + 3)
+        nodes = [subprocess.Popen([sys.executable, "-c", code, str(cfg.data_dir), at], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        out = [p.communicate(timeout=60) for p in nodes]
+        assert [p.returncode for p in nodes] == [0] * 4, out
+        assert len({o for o, _ in out}) == 1, "the nodes run on different keys"
+        assert out[0][0].split()[0] == SigningKey.load(cfg.key_path).public_hex()
+        assert cfg.key_path.stat().st_mode & 0o777 == 0o600 and cfg.key_path.stat().st_nlink == 1
+        assert verify_rows(read_rows(cfg.tenant_ledger_path("acme")), SigningKey.load(cfg.key_path).public_hex()) is None
+
+
+def test_a_unit_ledger_begins_with_its_owner_and_so_does_a_new_default_one(tmp_path, monkeypatch, capsys):
     cfg = _two_tenants(tmp_path)
     monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
     for _ in range(2):  # and a restart adds none
         assert [(r["seq"], r["kind"], json.loads(r["body"])["payload"]) for r in read_rows(cfg.tenant_ledger_path("acme"))] \
             == [(1, "ledger_owner", {"tenant": "acme"})]
-        assert read_rows(cfg.ledger_path) == []
+        assert [(r["seq"], r["kind"], json.loads(r["body"])["payload"]) for r in read_rows(cfg.ledger_path)] \
+            == [(1, "ledger_owner", {"tenant": DEFAULT_TENANT})]
         assert _serve(cfg, monkeypatch, capsys)[0] == 0
     assert cli_main(["verify-ledger", "--file", str(cfg.tenant_ledger_path("acme"))]) == 0
     assert "the ledger of business unit acme" in capsys.readouterr().err
     assert cli_main(["verify-ledger", "--file", str(cfg.ledger_path)]) == 0
-    assert "nothing in it shows whose it is" in capsys.readouterr().err
+    assert "the ledger of the default tenant" in capsys.readouterr().err
 
 
 def test_a_crash_before_the_owner_record_is_kept_leaves_a_ledger_the_next_start_completes(tmp_path, monkeypatch, capsys):
@@ -2206,11 +2428,15 @@ def test_nodes_that_open_an_empty_ledger_at_once_write_one_owner_record(tmp_path
 
 def test_the_owner_record_is_no_event_to_anyone(tmp_path, monkeypatch, capsys):
     """It is in the export and the chain, and nowhere a user counts or forwards events."""
+    sent = []  # watching from before the start, when the record is written
+    monkeypatch.setattr("agentxdr.siem.SiemExporter.emit", lambda self, *a: sent.append(a))
     client, tokens, cfg = make_node(tmp_path)
     h = H(tokens["acme"])
     owner_id = read_rows(cfg.tenant_ledger_path("acme"))[0]["record_id"]
-    sent = []
-    monkeypatch.setattr(client.app.state.tenants.get("acme").siem, "emit", lambda *a: sent.append(a))
+
+    def counters():
+        return {k: v for k, v in client.get("/v1/stats", headers=h).json()["counters"].items() if v}
+    assert counters() == {}
     assert client.get("/v1/feed", headers=h).json() == {"events": []}
     assert client.get("/v1/feed?include_console=true", headers=h).json() == {"events": []}
     for route in ("/v1/stats", "/v1/alerts", "/v1/cases", "/v1/holds", "/v1/responses", "/v1/verdicts", "/health"):
@@ -2218,7 +2444,7 @@ def test_the_owner_record_is_no_event_to_anyone(tmp_path, monkeypatch, capsys):
         assert r.status_code == 200 and owner_id not in r.text and "ledger_owner" not in r.text, route
     assert sent == []
     client.post("/v1/ingest/otel", json=_span("trc_o", "spn_o", "agent"), headers=h)
-    assert len(sent) == 1
+    assert len(sent) == 1 and counters()["alerts"] == 1
     assert [e["kind"] for e in client.get("/v1/feed?limit=1000", headers=h).json()["events"]][0] == "agent_event"
     export = client.get("/v1/ledger/export", headers=h).text
     assert json.loads(export.splitlines()[0])["kind"] == "ledger_owner"  # without it the export would not verify

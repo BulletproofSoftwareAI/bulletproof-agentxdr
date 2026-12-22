@@ -8,8 +8,8 @@ has only loopback. With it on, this file:
    ``-k``, ``-m``, ``--deselect``, ``--ignore``, ``--ignore-glob``, ``--lf``, ``--ff``,
    ``--sw``, ``--sw-skip``, ``--sw-reset``, ``--collect-only``, ``--setup-only``,
    ``--setup-plan``, ``-o``, ``-c``, ``--rootdir`` or ``--confcutdir`` given, a run
-   from a subfolder, a config file other than pyproject.toml, or pytest's discovery
-   settings narrowed), or when a
+   from a subfolder, a config file other than pyproject.toml, ``testpaths`` other than
+   :data:`TEST_PATHS`, or pytest's discovery settings changed), or when a
    sibling could be reached: a setting the node reads for a broker, event-router, memory
    bridge, Memgraph, judge, webhook, SIEM or feed is present (under either prefix,
    ``AGENTXDR_`` or the pre-0.4.0 ``AGENTDR_``, even empty), or a sibling test gate is;
@@ -107,8 +107,13 @@ SIBLING_REASONS = {
     "tests/test_memgraph.py": "set AGENTXDR_TEST_MEMGRAPH_URI",
 }
 
+# Where the suite is. Kept here, not read from pyproject.toml: a testpaths that lists only
+# some modules would otherwise narrow the run and the inventory it is checked against.
+TEST_PATHS = ["tests"]
+
 # pytest's discovery defaults: narrowing them in a config file is a partial run too.
 DISCOVERY_DEFAULTS = {
+    "norecursedirs": ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"],
     "python_files": ["test_*.py", "*_test.py"],
     "python_classes": ["Test"],
     "python_functions": ["test"],
@@ -144,6 +149,8 @@ def _selection_problems(config) -> list[str]:
             problems.append(f"{flag} given: run the whole suite")
     if config.inipath != config.rootpath / CONFIG_FILE:
         problems.append(f"configured by {config.inipath}, not {CONFIG_FILE}: run the whole suite")
+    if list(config.getini("testpaths")) != TEST_PATHS:
+        problems.append(f"testpaths is {config.getini('testpaths')}, not {TEST_PATHS}: run the whole suite")
     for name, default in DISCOVERY_DEFAULTS.items():
         if list(config.getini(name)) != default:
             problems.append(f"{name} is {config.getini(name)}, not pytest's default: run the whole suite")

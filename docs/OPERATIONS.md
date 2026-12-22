@@ -336,7 +336,13 @@ tenant: one node key signs every tenant's ledger.
 - Each tenant has its own ledger, privacy key, correlation graph, detection state,
   alerts, triage, holds, cases, console records, judge client and SIEM exporter: the
   default tenant in the data dir as before, tenant `t` in `<data dir>/tenants/t/`
-  (`tenants/` and each tenant folder made 0700 at start). A tenant folder, ledger or key
+  (`tenants/` and each tenant folder made 0700 at start). A folder the node will not use
+  stops the start and is left as it is. If it belongs to another account than the node's,
+  check what is in it, then give it to the node's account as an administrator
+  (`chown -R <node account> <folder>`); `chmod` does not help there. If the node's account
+  owns it but cannot read it, `chmod 700` it. Business units need Linux or macOS: on
+  native Windows the node cannot check a folder's owner and refuses to start with a
+  tenant's token. A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
   ledger or key that is a symbolic link or has another hard link. Every ledger is
@@ -384,7 +390,8 @@ is refused. The reason is stripped and must be 8 to 500 characters. Without
 `response` record (`actor`, `reason`, `step_up: true`) and into the broker unfreeze
 reason; the re-entered token is only hashed for the comparison, never stored,
 logged or echoed (a malformed body, on this or any route, answers 422 with each
-error's location, type and message only, never the input). The top-level `reason` field of 0.4.5 is gone: a body that
+error's location, type and message only, never the input; an unknown id in a body
+answers 404 with its place in the list, such as `alert_ids[2]`, not the id). The top-level `reason` field of 0.4.x is gone: a body that
 still sends it answers 403 `step-up required` without `step_up`, and 422 with it.
 
 A script or other non-console caller sends the same body, re-entering the token it

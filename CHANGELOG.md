@@ -6,6 +6,53 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Upgrading from 0.4.x: `POST /v1/release` changes (breaking)
+
+A script or tool that calls `POST /v1/release` must change its request body together with
+the node upgrade; the console comes with the node and needs nothing. A step-up is now
+required, and the top-level `reason` moves to `step_up.reason`:
+
+```jsonc
+// 0.4.x
+{"agent_class": "research", "reason": "cleared after review"}
+// from this release
+{"agent_class": "research",
+ "step_up": {"token": "<the caller's own bearer token, again>", "reason": "cleared after review"}}
+```
+
+- `step_up.token` must be the same token as the request's `Authorization` bearer.
+  `step_up.reason` is 8 to 500 characters once stripped; 0.4.x also accepted a shorter one or none.
+- **No body works on both versions.** Prepare the callers beforehand, upgrade the node,
+  then switch them. Do not send `step_up` to a 0.4.x node: it answers 422, releases
+  nothing, and repeats the rejected input, the token included, in that answer. A caller
+  that must work across the upgrade can read `version` from `GET /health`: 0.4.5 (the
+  first release with this route) to 0.4.9 take the old body, the release that carries this
+  note and later ones the new. A build from main since step-up landed (#9) takes the new
+  body whatever version it reports.
+- After the upgrade an old body is refused and nothing is released: 403 `step-up required`
+  without `step_up`, 422 when `reason` is sent beside it. The class stays frozen until a
+  new body, or the console, releases it. No setting restores the old body.
+- The role (`operator`) and the success answer are unchanged.
+
+Details: `docs/OPERATIONS.md`, "Step-up on destructive requests". Brokers after 0.4.0 also
+need a contain token with the `responder` role only (see Changed, below).
+
+### Fixed (review findings left open on #30 and #32; error answers)
+
+- **Tenant folders are made 0700 by handle, and only when they are the node's own.**
+  `tenants/` and each tenant folder are opened without following a symbolic link, must
+  belong to the account the node runs as, and the mode is set on the folder opened. A
+  folder of another account (`chown` it), or one the node's account cannot read
+  (`chmod 700` it), stops the start and is left as it was. Where the platform cannot tell
+  who owns a folder (native Windows), a node with business units refuses to start.
+- **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops
+  unless `testpaths` is `["tests"]` and `norecursedirs` is pytest's default, so an edit to
+  `pyproject.toml` cannot shrink the suite the job checks.
+- **A 404 for an unknown alert or session no longer repeats the id sent.** Triage and case
+  requests answered `no alert '<what was sent>'`, so a token pasted into `alert_ids` came
+  back in the answer. The answer now gives the place in the list, as in
+  `no alert at alert_ids[2]; nothing was recorded`.
+
 ### Added (Phase 3 done: the zero-sibling CI job, C3.5)
 
 - **CI job `zero-siblings`** runs the whole suite with AgentXDR alone, through

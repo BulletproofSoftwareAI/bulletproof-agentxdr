@@ -315,10 +315,40 @@ class Config:
     def secure_tenant_dir(self, tenant: str) -> None:
         """Make ``tenants/`` and the tenant's folder (new or already there) 0700, so no
         other account can swap an entry between the checks and the opening. Run after
-        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow."""
-        for d in (self.tenants_dir, self.tenant_dir(tenant)):
-            d.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
+        :meth:`check_tenant_paths` (no symbolic links) and before the checks that follow.
+
+        Each folder is opened first (never through a symbolic link, the tenant's from its
+        open parent) and must belong to the account this node runs as; the mode is then set
+        on what was opened, so a folder swapped in since the checks is never changed.
+        ``ValueError`` otherwise. Nothing is done for the default tenant, whose folder is the
+        data folder itself."""
+        if tenant == DEFAULT_TENANT:
+            return
+        if getattr(os, "geteuid", None) is None:
+            raise ValueError("business units (tokens with a tenant) are not supported on this platform: the node "
+                             "cannot check who owns a tenant's folder. Run it on Linux or macOS, or without tenants")
+        parent: int | None = None
+        try:
+            for d, name in ((self.tenants_dir, os.fspath(self.tenants_dir)), (self.tenant_dir(tenant), tenant)):
+                try:
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                except OSError as err:
+                    raise ValueError(f"{d} cannot be opened as a folder of this node's own: {err.strerror} "
+                                     f"(it must be a real folder the node's account can read; mode 0700)") from None
+                if parent is not None:
+                    os.close(parent)
+                parent = fd
+                if os.fstat(fd).st_uid != os.geteuid():
+                    raise ValueError(f"{d} belongs to another account; a tenant's folder must belong to the "
+                                     f"account the node runs as (check what is in it, then chown it to that account)")
+                os.fchmod(fd, 0o700)
+        finally:
+            if parent is not None:
+                os.close(parent)
 
     def check_tenant_files_unshared(self, tenant: str, multi_tenant: bool = True) -> None:
         """Refuse a tenant whose folder or state (ledger, SQLite side files, privacy key)
@@ -340,8 +370,12 @@ class Config:
         if tenant != DEFAULT_TENANT:
             dirs.append((DEFAULT_TENANT, self.data_dir))
         if self.tenants_dir.is_dir():
-            dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
-                     if d.name != tenant and d.is_dir() and not d.is_symlink()]
+            try:
+                dirs += [(d.name, d) for d in sorted(self.tenants_dir.iterdir())
+                         if d.name != tenant and d.is_dir() and not d.is_symlink()]
+            except OSError as err:  # unreadable: cannot show nothing in it is shared
+                raise ValueError(f"{self.tenants_dir} cannot be read: {err.strerror} (it must be a real folder "
+                                 f"the node's account can read; mode 0700)") from None
         files = [(f"tenant {who}'s {n}", d / n) for who, d in dirs for n in TENANT_STATE_FILES]
         files += [("the node key", self.key_path), ("the tokens file", self.tokens_path)]
 

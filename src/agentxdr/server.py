@@ -228,6 +228,11 @@ class CaseStatusBody(BaseModel):
     note: Optional[_Note] = None
 
 
+class UnknownId(KeyError):
+    """An id a request names that this tenant's ledger does not hold. Its text says where in the
+    request the id was, never the id: what a caller sent may be a token pasted in the wrong field."""
+
+
 class CaseClosed(Exception):
     """A note or link on a closed case (reopen it first)."""
 
@@ -266,9 +271,7 @@ class Plane:
         if not node_links:
             # 0700 whether new or already there: one tenant's folder names and files are
             # nobody else's on the host.
-            for d in (config.tenants_dir, config.tenant_dir(tenant)):
-                d.mkdir(mode=0o700, exist_ok=True)
-                os.chmod(d, 0o700)
+            config.secure_tenant_dir(tenant)
         if key is not None:
             self.key = key
         elif config.key_path.exists():
@@ -583,8 +586,8 @@ class Plane:
                skip_status: str | None = None) -> list[dict[str, Any]]:
         """Record a triage status on each alert: one signed ``triage`` record per alert.
 
-        Every id must be an alert record, or nothing is written (KeyError names the
-        first unknown). An alert whose latest triage already has this status and note
+        Every id must be an alert record, or nothing is written (:class:`UnknownId` says
+        which place in the list the first unknown has). An alert whose latest triage already has this status and note
         (or, with ``skip_status``, already has that status) is not recorded again; its
         earlier record is returned with ``recorded: false``.
         """
@@ -593,7 +596,7 @@ class Plane:
             for aid in ids:
                 rec = self.ledger.get(aid)
                 if rec is None or rec["kind"] != "alert":
-                    raise KeyError(aid)
+                    raise UnknownId(f"alert at alert_ids[{alert_ids.index(aid)}]")
             out = []
             for aid in ids:
                 prev = self._triage.get(aid)
@@ -627,13 +630,13 @@ class Plane:
     def _check_links(self, alert_ids: list[str], trace_ids: list[str]) -> None:
         """Every id names an alert record or a session this ledger has seen, or KeyError."""
         with self.ledger.snapshot() as view:
-            for aid in alert_ids:
+            for i, aid in enumerate(alert_ids):
                 rec = view.get(aid)
                 if rec is None or rec["kind"] != "alert":
-                    raise KeyError(f"alert {aid[:80]!r}")
-            for tid in trace_ids:
+                    raise UnknownId(f"alert at alert_ids[{i}]")
+            for i, tid in enumerate(trace_ids):
                 if not view.exists("trace_id", tid):
-                    raise KeyError(f"session {tid[:80]!r}")
+                    raise UnknownId(f"session at trace_ids[{i}]")
 
     def _case_append(self, payload: dict[str, Any]) -> dict[str, Any]:
         rec = self.ledger.append(CASE_KIND, payload)
@@ -1042,8 +1045,8 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         charge_triage(caller, len(set(ids)))
         try:
             return {"triaged": plane.triage(ids, b.status, note or None, caller)}
-        except KeyError as err:
-            raise HTTPException(404, f"no alert {str(err.args[0])[:80]!r}; nothing was recorded") from None
+        except UnknownId as err:
+            raise HTTPException(404, f"no {err.args[0]}; nothing was recorded") from None
 
     @app.post("/v1/alerts/triage")
     def triage_bulk(body: dict, s: Scope = triager) -> dict[str, Any]:
@@ -1092,8 +1095,10 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
     def case_call(fn):
         try:
             return fn()
-        except KeyError as err:
-            raise HTTPException(404, f"no {str(err.args[0])[:100]}; nothing was recorded") from None
+        except UnknownId as err:
+            raise HTTPException(404, f"no {err.args[0]}; nothing was recorded") from None
+        except KeyError:
+            raise HTTPException(404, "no such case; nothing was recorded") from None
         except CaseClosed:
             raise HTTPException(409, "the case is closed; reopen it first") from None
 
@@ -1181,7 +1186,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         # A human's call, with step-up: unfreeze at the broker, recorded as a signed response
         # naming the caller and the step-up reason.
         if "reason" in body:
-            # Through 0.4.5 the reason was a top-level field; it is now the step-up's.
+            # Through 0.4.9 the reason was a top-level field; it is now the step-up's.
             if body.get("step_up") is None:
                 stepped_up(caller, None)  # 403 step-up required
             raise HTTPException(422, "the reason is step_up.reason; drop the top-level reason field")

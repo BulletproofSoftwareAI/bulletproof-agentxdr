@@ -1531,3 +1531,108 @@ def test_negative_control_a_get_route_with_a_header_input_needs_a_probe(tmp_path
     _sweep(client, seeds, app.state.tenants, app, failures)
     assert "no cross-tenant probe for GET /v1/picked: add one to PROBES" in failures
     assert _other_inputs(app, "GET", "/v1/alerts") == set()  # positive control: query-only
+
+
+# --- tenant folders: owner, handle, platform ------------------------------------------------
+
+def test_the_mode_is_set_on_the_folder_whose_owner_was_checked(tmp_path, monkeypatch):
+    """The folder is swapped for a link after it was opened, as its owner is being checked."""
+    cfg = _two_tenants(tmp_path)
+    victim, acme = tmp_path / "victim", cfg.data_dir / "tenants" / "acme"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    os.chmod(acme, 0o600)  # readable, so it can be opened; not 0700 yet
+    ino, real = acme.stat().st_ino, os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        if st.st_ino == ino and not acme.is_symlink():
+            os.rename(acme, tmp_path / "moved")
+            os.symlink(victim, acme)
+        return st
+
+    monkeypatch.setattr("agentxdr.config.os.fstat", fstat)
+    cfg.secure_tenant_dir("acme")
+    assert acme.is_symlink() and victim.stat().st_mode & 0o777 == 0o500
+    assert (tmp_path / "moved").stat().st_mode & 0o777 == 0o700
+
+
+def test_a_plane_built_on_its_own_does_not_follow_a_swapped_tenant_folder(tmp_path):
+    cfg = _two_tenants(tmp_path)
+    key = build_app(cfg).state.tenants.default.key
+    victim, acme = tmp_path / "victim", cfg.data_dir / "tenants" / "acme"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    os.rename(acme, tmp_path / "moved")
+    os.symlink(victim, acme)
+    with pytest.raises(ValueError, match="cannot be opened as a folder"):
+        server_mod.Plane(cfg, tenant="acme", key=key)
+    assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []
+
+
+def test_securing_the_default_tenants_folder_does_nothing(tmp_path):
+    cfg = _cfg(tmp_path)
+    cfg.data_dir.mkdir(parents=True)
+    os.chmod(cfg.data_dir, 0o500)
+    cfg.secure_tenant_dir(DEFAULT_TENANT)
+    assert list(cfg.data_dir.iterdir()) == [] and cfg.data_dir.stat().st_mode & 0o777 == 0o500
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
+@pytest.mark.parametrize("which,mode", [("tenants", 0o300), ("tenants", 0o600), ("tenants/acme", 0o300)])
+def test_a_tenant_folder_the_node_cannot_read_is_refused_with_what_to_do(tmp_path, which, mode):
+    cfg = _two_tenants(tmp_path)
+    folder = cfg.data_dir / which
+    os.chmod(folder, mode)
+    with pytest.raises(ValueError, match="node's account can read; mode 0700"):
+        build_app(cfg)
+    os.chmod(folder, 0o700)
+    TestClient(build_app(cfg))
+
+
+@pytest.mark.parametrize("which", ["tenants", "acme"])
+def test_a_tenant_folder_another_account_owns_is_refused_and_left_as_it_was(tmp_path, monkeypatch, which):
+    cfg = _two_tenants(tmp_path)
+    folders = {"tenants": cfg.data_dir / "tenants", "acme": cfg.data_dir / "tenants" / "acme"}
+    os.chmod(folders[which], 0o500)
+    foreign, real = folders[which].stat().st_ino, os.fstat
+
+    def fstat(fd):  # this one folder belongs to another account
+        st = real(fd)
+        return os.stat_result([*st[:4], st.st_uid + 1, *st[5:10]]) if st.st_ino == foreign else st
+
+    monkeypatch.setattr("agentxdr.config.os.fstat", fstat)
+    with pytest.raises(ValueError, match="belongs to another account"):
+        build_app(cfg)
+    assert folders[which].stat().st_mode & 0o777 == 0o500
+    monkeypatch.undo()
+    TestClient(build_app(cfg))  # negative control: with its real owner the node starts
+    assert folders[which].stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("which", ["tenants", "acme"])
+def test_a_folder_swapped_for_a_link_after_the_checks_changes_nothing_elsewhere(tmp_path, which):
+    """The permission change acts on the folder that was opened, never on what a link names."""
+    cfg = _two_tenants(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o500)
+    folder = cfg.data_dir / "tenants" if which == "tenants" else cfg.data_dir / "tenants" / "acme"
+    os.rename(folder, tmp_path / "moved")
+    os.symlink(victim, folder)
+    with pytest.raises(ValueError, match="cannot be opened as a folder"):
+        cfg.secure_tenant_dir("acme")
+    assert victim.stat().st_mode & 0o777 == 0o500 and list(victim.iterdir()) == []
+
+
+def test_business_units_are_refused_where_folder_owners_cannot_be_checked(tmp_path, monkeypatch):
+    """Native Windows has no os.geteuid: a clear refusal before any folder is made, and a
+    single-tenant node still starts."""
+    cfg = _cfg(tmp_path)
+    add_token(cfg.tokens_path, "ops", ALL_ROLES)
+    monkeypatch.delattr(os, "geteuid")
+    TestClient(build_app(cfg))
+    add_token(cfg.tokens_path, "a", ["auditor"], tenant="acme")
+    with pytest.raises(ValueError, match="not supported on this platform"):
+        build_app(cfg)
+    assert not (cfg.data_dir / "tenants").exists()

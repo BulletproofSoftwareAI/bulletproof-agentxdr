@@ -144,6 +144,14 @@ def test_less_than_the_whole_suite_stops_the_run(tmp_path, args, flag):
      "python_functions is ['test_steps*'], not pytest's default"),
     ({"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\npython_files = ["test_plain.py"]\n'},
      "python_files is ['test_plain.py'], not pytest's default"),
+    ({"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests/test_plain.py", "tests/test_contain_e2e.py", '
+                        '"tests/test_memory_rollback_e2e.py", "tests/test_memgraph.py"]\n',
+      "tests/test_left_out.py": "def test_left_out():\n    assert False\n"},
+     "testpaths is ['tests/test_plain.py', "),
+    ({"pyproject.toml": "[tool.pytest.ini_options]\n"}, "testpaths is [], not ['tests']"),
+    ({"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\nnorecursedirs = ["sub"]\n',
+      "tests/sub/test_left_out.py": "def test_left_out():\n    assert False\n"},
+     "norecursedirs is ['sub'], not pytest's default"),
 ])
 def test_a_narrowed_configuration_stops_the_run(tmp_path, files, problem):
     rc, out = run(tmp_path, {**SKIPPING, **PLAIN, **files})

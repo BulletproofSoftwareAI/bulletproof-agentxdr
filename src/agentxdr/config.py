@@ -332,9 +332,8 @@ class Config:
         ``start``: the node is about to use them. Then the tenant's folders must also belong
         to its account, are made 0700, and are checked again, since nothing can be swapped
         in after that. Without it nothing is changed, and another account (root, say) may
-        look. The node must also be able to read the state files and write the ledger: one it
-        could not write would start, look healthy and lose every event. The default tenant is
-        held to this only on a node with business units (``multi_tenant``), so a single-tenant
+        look. Whether a ledger takes a write is not asked here: the node tries one
+        (server.Plane). The default tenant is held to this only on a node with business units (``multi_tenant``), so a single-tenant
         node is unchanged."""
         if tenant == DEFAULT_TENANT and not multi_tenant:
             return
@@ -349,19 +348,6 @@ class Config:
             self._secure_tenant_dir(tenant)
             self._check_tenant_paths(tenant)
             self._check_tenant_files_unshared(tenant)
-        if tenant == DEFAULT_TENANT and not start:
-            return
-        for p in (self.tenant_dir(tenant) / n for n in TENANT_STATE_FILES):
-            key = p.name == self.privacy_key_path.name
-            # Checking a ledger does not use the privacy key, and writes nothing.
-            needs = [] if key and not start else [(os.R_OK, "read")]
-            if start and not key:
-                needs.append((os.W_OK, "written"))
-            for mode, what in needs:
-                if p.exists() and not os.access(p, mode):
-                    raise ValueError(f"{p} cannot be {what}; the account the node runs as must be able to read its "
-                                     f"state and write its ledger (check that the file has one hard link, then chown it "
-                                     f"to that account, or chmod 600 it if it is that account's already)")
 
     def _check_tenant_paths(self, tenant: str) -> None:
         """Refuse a business unit's state that is not plainly its own: a symbolic link at
@@ -404,7 +390,7 @@ class Config:
             return  # not there yet, or behind a folder the node cannot read: refused as such
         if owner != os.geteuid():
             raise ValueError(f"{folder} belongs to another account; a tenant's folder must belong to the "
-                             f"account the node runs as (check what is in it, then chown it to that account)")
+                             f"account the node runs as (see docs/OPERATIONS.md)")
 
     @classmethod
     def _unreadable(cls, folder: Path, err: OSError) -> ValueError:
@@ -451,10 +437,13 @@ class Config:
                 parent = fd
                 if os.fstat(fd).st_uid != os.geteuid():
                     raise ValueError(f"{d} belongs to another account; a tenant's folder must belong to the "
-                                     f"account the node runs as (check what is in it, then chown it to that account)")
+                                     f"account the node runs as (see docs/OPERATIONS.md)")
                 listed = sys.platform == "darwin" and _acl_allows(fd)  # before the mode: a refused folder keeps its own
                 if not listed:
-                    os.fchmod(fd, 0o700)
+                    try:
+                        os.fchmod(fd, 0o700)
+                    except OSError as err:
+                        raise ValueError(f"{d}: its mode cannot be set to 0700: {err.strerror}") from None
                     listed = sys.platform == "darwin" and _acl_allows(fd)  # one added meanwhile
                 if listed:
                     raise ValueError(f"{d} has an access list that lets an account in whatever its mode; a tenant's "

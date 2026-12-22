@@ -42,14 +42,17 @@ need a contain token with the `responder` role only (see Changed, below).
 - **Tenant folders are made 0700 by handle, and only when they are the node's own.**
   `tenants/` and each tenant folder are opened without following a symbolic link, must
   belong to the account the node runs as, and the mode is set on the folder opened. A
-  folder of another account (`chown` it), or one the node's account cannot read
+  folder of another account, or one the node's account cannot read
   (`chmod 700` it), stops the start and is left as it was. On macOS, so does one with an
   access list that allows anything (`chmod -N` it). Where the platform cannot tell
   who owns a folder (native Windows), a node with business units refuses to start.
-- **A node with business units does not start when it cannot write a ledger.** With a
-  read-only `ledger.db`, a tenant's ingest answered 500 while `/health` said `ok`. The
-  start now stops and names the file; `verify-ledger` still needs to read the ledger only.
-  `serve` prints a refusal as one `error:` line and exits 2, without a traceback.
+- **A node does not start when a ledger does not take a write.** With a read-only ledger or
+  folder, ingest answered 500 while `/health` said `ok`. The start now writes one record to
+  each ledger and rolls it back, on single-tenant nodes too, and a failure is one `error:` line.
+- **`/health` is `down` after a failed ledger write**, until a write succeeds.
+- **`verify-ledger` opens the ledger read-only.** It added missing indexes to the ledger it was
+  checking, and failed on one it could not write. `--file` checks a copy. The remedy for files
+  of another account is now to copy them (`docs/OPERATIONS.md`, "A ledger or folder the node refuses").
 - **An alert id that is empty, over 128 characters or not valid Unicode answers 422** in
   `POST /v1/alerts/triage`, as in the case routes; the last of these answered 500.
 - **The zero-siblings check no longer trusts the repository's `testpaths`.** The run stops

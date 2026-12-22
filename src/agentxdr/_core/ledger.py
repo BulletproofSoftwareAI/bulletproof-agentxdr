@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timezone
 from contextlib import contextmanager
@@ -74,13 +75,37 @@ class Ledger:
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
         self._db.commit()
+        self._path = path
+        #: The error of the last write, by class name; None once a write succeeds.
+        self.write_error: Optional[str] = None
+
+    def check_writable(self) -> None:
+        """Write a record as :meth:`append` does and roll it back: raises what a real one would."""
+        with self._lock:
+            self._append_locked("start_check", {}, keep=False)
 
     def append(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append one record and return it (seq, hashes and signature filled)."""
         with self._lock:
             return self._append_locked(kind, payload)
 
-    def _append_locked(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _append_locked(self, kind: str, payload: dict[str, Any], keep: bool = True) -> dict[str, Any]:
+        try:
+            record = self._insert(kind, payload)
+            if keep:
+                self._db.commit()
+            else:
+                self._db.rollback()
+        except sqlite3.Error as err:
+            self._db.rollback()
+            if self.write_error is None and keep:  # once per outage; /health says so meanwhile
+                print(f"{self._path}: a record could not be written ({type(err).__name__}: {err})", file=sys.stderr)
+            self.write_error = type(err).__name__
+            raise
+        self.write_error = None
+        return record
+
+    def _insert(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         row = self._db.execute("SELECT seq, hash FROM records ORDER BY seq DESC LIMIT 1").fetchone()
         seq = (row["seq"] + 1) if row else 1
         prev_hash = row["hash"] if row else GENESIS_HASH
@@ -108,7 +133,6 @@ class Ledger:
                 signature,
             ),
         )
-        self._db.commit()
         return {**record, "hash": record_hash, "signature": signature}
 
     @contextmanager
@@ -232,6 +256,28 @@ class LedgerView:
     def get(self, record_id: str) -> Optional[dict[str, Any]]:
         row = self._ledger._db.execute("SELECT * FROM records WHERE record_id = ?", (record_id,)).fetchone()
         return dict(row) if row else None
+
+
+def read_rows(path: Path) -> list[Any]:
+    """Every stored row of a ledger file, opened read-only: nothing is created, migrated or
+    rolled back. ``ValueError`` with the reason when it cannot be read that way."""
+    try:
+        with open(path, "rb") as fh:
+            wal = fh.read(20)[18:20] == b"\x02\x02"  # SQLite's file format: 2 is WAL
+        db = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            db.row_factory = sqlite3.Row
+            return db.execute("SELECT * FROM records ORDER BY seq").fetchall()
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error) as err:
+        why = err.strerror if isinstance(err, OSError) else str(err)
+        journal = Path(f"{path}-journal")
+        if isinstance(err, sqlite3.Error) and wal:
+            why += "; it is in WAL mode, which SQLite can only read in a folder it can write to"
+        elif isinstance(err, sqlite3.Error) and journal.exists() and journal.stat().st_size:
+            why += "; an unfinished write (the -journal file beside it) has to be rolled back first"
+        raise ValueError(f"{path} was not checked: {why}") from None
 
 
 #: Stored columns that repeat a field of the signed body; they must agree with it.

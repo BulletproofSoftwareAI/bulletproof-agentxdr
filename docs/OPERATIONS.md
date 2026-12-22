@@ -339,17 +339,7 @@ tenant: one node key signs every tenant's ledger.
   (`tenants/` and each tenant folder made 0700 at start). Keep the data dir itself
   writable by the node's account only: whoever can write it can replace `tenants/`.
   Business units need Linux or macOS: on native Windows the node cannot check a folder's
-  owner and refuses to start with a tenant's token. `serve` prints one `error:` line and
-  exits 2 for a folder or file it will not use, and leaves it as it is:
-
-  | The refusal says | What to do |
-  |---|---|
-  | a folder `belongs to another account` | Check what is in it. Then, as an administrator, `chown <node account> <folder>`, not `-R`: a file inside may be a hard link to one elsewhere. Do the same for each state file (`ledger.db*`, `privacy.key`) whose link count is 1 (`ls -l`, second column). |
-  | a folder `cannot be read` | The node's account owns it: `chmod 700 <folder>`. |
-  | a folder `has an access list` (macOS) | `ls -lde <folder>` shows it, `chmod -N <folder>` removes it. A new folder can inherit one from the data dir, whose own list is yours to check. |
-  | a state file `cannot be read` or `cannot be written` | Check that its link count is 1, then `chown` it to the node's account, or `chmod 600` it if that account owns it. The node must read the state and write the ledger. |
-
-  `verify-ledger` checks a `ledger.db` it can only read, and does not need the privacy key.
+  owner and refuses to start with a tenant's token.
   A tenant folder, ledger or key
   that is a symbolic link, resolves elsewhere, lies off `AGENTXDR_STATE_ROOT`, or has
   more than one hard link (SQLite side files included), or is the same folder or file as another tenant's (a bind mount), is refused at start; with business units, so is a default
@@ -379,6 +369,40 @@ tenant: one node key signs every tenant's ledger.
 - Verify a tenant's ledger on the host with `agentxdr verify-ledger --tenant finance`;
   replay it with `agentxdr replay --ledger <data dir>/tenants/finance/ledger.db`. There
   is no cross-tenant read API. The design: `docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md`.
+
+#### A ledger or folder the node refuses
+
+At start the node writes one record to each ledger, the default tenant's included, and rolls it
+back. A ledger that does not take it stops the start, as does a tenant folder that is not the
+node's own: `serve` prints one `error:` line with the reason, exits 2 and leaves everything as it
+is. While the node runs, `/health` is `down` (503) from a failed ledger write until one succeeds.
+It names the default ledger; for business units it says how many, because it is public, and the
+node's stderr names the file.
+
+- A folder of the node's account that `cannot be read`: `chmod 700 <folder>`.
+- A folder that `has an access list` (macOS): `ls -lde <folder>` shows it, `chmod -N <folder>`
+  removes it. A new folder can inherit one from the data dir, whose own list is yours to check.
+- A full or read-only disk: free it or make it writable, then start the node again.
+- Anything else, a folder or file of another account among them: do not repair the files in
+  place, copy them. A copy is a new file with no other name, so nothing outside changes owner.
+  1. Stop the node.
+  2. As an administrator make a new folder outside `tenants/` (`mkdir -m 700 <new>`) and copy the
+     ledger, every file SQLite keeps beside it and the privacy key:
+     `cp -P <folder>/ledger.db* <folder>/privacy.key <new>/`. `ledger.db*` covers `-journal`, `-wal` and
+     `-shm`; without them the last writes can be lost. `-P` copies a symbolic link as a link, and
+     the node refuses one.
+  3. Give the new folder to the node's account: `chown -hR <node account> <new>`.
+  4. As the node's account: `agentxdr verify-ledger --file <new>/ledger.db`. Go on only if it says
+     `ledger intact`. If it reports an unfinished write, let SQLite roll it back in the copy
+     (`sqlite3 <new>/ledger.db "PRAGMA integrity_check"`) and run it again.
+  5. Move the old folder out of `tenants/` and the new one into its place. Keep the old one until
+     the node has run and `verify-ledger --tenant <id>` passes.
+  For the default tenant copy the same files out of the data dir and put them back there.
+
+`verify-ledger` opens a ledger read-only and changes nothing in it. It needs no privacy key. A
+ledger it could not read `was not checked`: it says why and exits 2. The node uses SQLite's rollback
+journal (`journal_mode=delete`), which can be read in a folder without write access. A ledger
+someone switched to WAL mode cannot; copy it as above and check the copy.
 
 ### Step-up on destructive requests
 

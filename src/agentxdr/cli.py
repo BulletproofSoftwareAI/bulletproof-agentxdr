@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger
+from ._core.ledger import Ledger, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import Config
 from .privacy import ContentHasher
@@ -63,7 +63,9 @@ def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEF
     return 0
 
 
-def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
+def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT, file: str | None = None) -> int:
+    if file is not None:  # a copy, say: only read, so where it lies does not matter
+        return _verify_rows(config, Path(file))
     try:
         path = config.tenant_ledger_path(tenant)
     except TenantIdError as err:
@@ -82,9 +84,16 @@ def _verify_ledger(config: Config, tenant: str = DEFAULT_TENANT) -> int:
         # Opening it would create an empty ledger and call it intact.
         print(f"error: tenant {tenant} has no ledger on this node ({path})", file=sys.stderr)
         return 2
-    key = SigningKey.load(config.key_path)
-    ledger = Ledger(path, key)
-    broken = ledger.verify(key.public_hex())
+    return _verify_rows(config, path)
+
+
+def _verify_rows(config: Config, path: Path) -> int:
+    try:
+        rows = read_rows(path)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    broken = verify_rows(rows, SigningKey.load(config.key_path).public_hex())
     if broken is None:
         print("ledger intact")
         return 0
@@ -281,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     p_verify = sub.add_parser("verify-ledger", help="verify the signed hash chain")
     p_verify.add_argument("--tenant", default=DEFAULT_TENANT, type=_tenant_arg,
                           help="verify this business unit's ledger (default: the default tenant's)")
+    p_verify.add_argument("--file", help="verify this ledger file instead, a copy for example (opened read-only)")
 
     p_case = sub.add_parser("verify-case", help="verify a case export (GET /v1/cases/{id}/export)")
     p_case.add_argument("export", help="the exported case JSON file")
@@ -320,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "serve":
         return _serve(config, args.host, args.port)
     if args.cmd == "verify-ledger":
-        return _verify_ledger(config, args.tenant)
+        return _verify_ledger(config, args.tenant, args.file)
     if args.cmd == "verify-case":
         return _verify_case(config, args.export, args.public_key, args.ledger, args.no_ledger)
     if args.cmd == "replay":

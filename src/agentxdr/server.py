@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -281,8 +282,18 @@ class Plane:
         else:
             self.key = SigningKey.generate()
             self.key.save(config.key_path)
-        self.ledger = Ledger(config.tenant_ledger_path(tenant), self.key)
-        self.collector = Collector(self.ledger, ContentHasher.load_or_create(config.tenant_privacy_key_path(tenant)))
+        ledger_path, privacy_path = config.tenant_ledger_path(tenant), config.tenant_privacy_key_path(tenant)
+        try:  # tried, not predicted: a node that cannot record would answer and lose every event
+            self.ledger = Ledger(ledger_path, self.key)
+            self.ledger.check_writable()
+        except sqlite3.Error as err:
+            raise ValueError(f"{ledger_path} does not take a write: {err} (see \"A ledger or folder the node "
+                             f"refuses\" in docs/OPERATIONS.md)") from None
+        try:
+            hasher = ContentHasher.load_or_create(privacy_path)
+        except (OSError, ValueError) as err:
+            raise ValueError(f"{privacy_path} cannot be used: {getattr(err, 'strerror', None) or 'not a privacy key'}") from None
+        self.collector = Collector(self.ledger, hasher)
         self.graph = self._graph(config, tenant)
         judge = Judge(config.judge_url, config.judge_model, config.judge_timeout_s) if config.judge_url else None
         self.engine = Engine(graph=self.graph, judge=judge)
@@ -486,7 +497,7 @@ class Plane:
         record counts, feed cursors and contained/held/owed numbers, which would show one
         tenant's activity to anyone.
 
-        The ledger is required (down if it cannot be read). The judge, each
+        The ledger is required (down if it cannot be read, or if the last write to it failed). The judge, each
         feed and the alert webhook are optional: "off" when not configured,
         "degraded" with the reason when configured and failing, never "down".
         Details carry counts, error class names and fixed messages
@@ -495,7 +506,9 @@ class Plane:
         checks: list[dict[str, str]] = []
         try:
             head = self.ledger.head()
-            checks.append({"name": "ledger", "status": "ok", "detail": f"{head} records" if counts else "readable"})
+            failed = self.ledger.write_error
+            checks.append({"name": "ledger", "status": "down", "detail": f"the last write failed ({failed})"} if failed else
+                          {"name": "ledger", "status": "ok", "detail": f"{head} records" if counts else "readable"})
         except Exception as exc:  # noqa: BLE001 - a health probe reports, it does not raise
             checks.append({"name": "ledger", "status": "down", "detail": f"unreadable ({type(exc).__name__})"})
         judge = self.engine.judge
@@ -951,7 +964,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             # Each tenant has its own judge client, alerter and SIEM exporter: a check is as
             # healthy as its worst tenant's (count-free details, no tenant named).
             for p in others:
-                theirs = {c["name"]: c for c in p.health(counts=False)["checks"]}
+                theirs = {c["name"]: c for c in p.health(counts=False)["checks"] if c["name"] != "ledger"}  # its own line below
                 for c in doc["checks"]:
                     t = theirs.get(c["name"])
                     if t is not None and HEALTH_RANK[t["status"]] > HEALTH_RANK[c["status"]]:
@@ -963,11 +976,12 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
             for p in others:
                 try:
                     p.ledger.head()
+                    unreadable += p.ledger.write_error is not None
                 except Exception:  # noqa: BLE001 - a health probe reports, it does not raise
                     unreadable += 1
             doc["checks"].append({"name": "tenant_ledgers",
                                   "status": "down" if unreadable else "ok",
-                                  "detail": f"{unreadable} unreadable" if unreadable else "all readable"})
+                                  "detail": f"{unreadable} unreadable or not taking writes" if unreadable else "all readable"})
             if unreadable:
                 doc["status"], doc["ok"] = "down", False
         return JSONResponse(doc, status_code=503 if doc["status"] == "down" else 200,

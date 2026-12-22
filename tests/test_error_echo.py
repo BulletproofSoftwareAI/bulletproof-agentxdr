@@ -306,6 +306,26 @@ def test_an_id_that_is_not_text_utf8_can_hold_answers_422(node):
         assert r.status_code == 422, (ids[:20], r.status_code, r.text)
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/v1/alerts/triage", {"status": "acknowledged", "alert_ids": [MARK], "note": MARK}),
+    ("/v1/alerts/{alert}/triage", {"status": "acknowledged", "note": MARK}),
+    ("/v1/cases", {"title": MARK, "note": MARK}),
+    ("/v1/cases/{case}/notes", {"text": MARK})])
+def test_a_spent_write_limit_repeats_nothing(tmp_path, path, body):
+    cfg = Config(data_dir=tmp_path / "node", mode="shadow", broker_url=None, broker_token=None,
+                 triage_per_minute=1, case_writes_per_minute=2)
+    mine = add_token(cfg.tokens_path, "ops", ["ingest", "auditor", "analyst", "operator"])
+    client = TestClient(build_app(cfg))
+    _, ids = _seed(client, mine)
+    h = {"Authorization": f"Bearer {mine}"}
+    url = path.format(alert=MARK, case=ids["case_id"])
+    answers = [client.post(url, json=body, headers=h) for _ in range(4)]
+    assert answers[-1].status_code == 429, answers[-1].text
+    for r in answers:
+        if r.status_code >= 400:
+            assert not holds(r, MARK) and not holds(r, mine)
+
+
 def test_no_error_answer_repeats_a_path_or_query_value(node):
     client, mine = node
     h = {"Authorization": f"Bearer {mine}"}

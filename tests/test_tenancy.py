@@ -1613,7 +1613,7 @@ def test_an_unreadable_folder_of_another_account_is_refused_with_its_owner(tmp_p
 
     monkeypatch.setattr("agentxdr.config.os.stat", stat)
     try:
-        with pytest.raises(ValueError, match="belongs to another account.*chown"):
+        with pytest.raises(ValueError, match="belongs to another account.*OPERATIONS.md"):
             build_app(cfg)
     finally:
         monkeypatch.undo()
@@ -1701,7 +1701,7 @@ def test_verify_ledger_refuses_a_tenant_where_folder_owners_cannot_be_checked(tm
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
 @pytest.mark.parametrize("what,mode,says", [
     ("", 0o000, "acme cannot be read"), ("", 0o400, "acme cannot be read"),
-    ("ledger.db", 0o000, "ledger.db cannot be read")])
+    ("ledger.db", 0o000, "ledger.db")])
 def test_state_the_node_cannot_read_is_refused_with_a_reason(tmp_path, monkeypatch, capsys, what, mode, says):
     """A refusal that names the folder or file, not a traceback, offline and at start."""
     cfg = _two_tenants(tmp_path)
@@ -1718,37 +1718,162 @@ def test_state_the_node_cannot_read_is_refused_with_a_reason(tmp_path, monkeypat
         os.chmod(acme / what, 0o700)
 
 
-@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
-@pytest.mark.parametrize("what,mode,says", [
-    ("ledger.db", 0o400, "ledger.db cannot be written"), ("ledger.db-wal", 0o400, "ledger.db-wal cannot be written"),
-    ("privacy.key", 0o000, "privacy.key cannot be read")])
-def test_state_only_the_node_needs_stops_the_start_but_not_verify_ledger(tmp_path, monkeypatch, capsys, what, mode, says):
-    """A node that cannot write a tenant's ledger would answer /health `ok` and lose every event.
-    Checking the chain writes nothing and does not use the privacy key."""
-    cfg = _two_tenants(tmp_path)
-    p = cfg.data_dir / "tenants" / "acme" / what
-    p.touch()
-    build_app(cfg)  # control: the same files with their own modes
-    p.touch()
-    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
-    os.chmod(p, mode)
-    try:
-        with pytest.raises(ValueError, match=f"{says}.*chown"):
-            build_app(cfg)
-        if what != "ledger.db-wal":  # SQLite itself decides about its side files
-            assert cli_main(["verify-ledger", "--tenant", "acme"]) == 0, capsys.readouterr()
-    finally:
-        os.chmod(p, 0o600)
+no_mode_stops_root = pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="no mode keeps root out")
 
 
-def test_a_default_ledger_the_node_cannot_write_stops_a_node_with_business_units(tmp_path):
-    cfg = _two_tenants(tmp_path)
-    if os.geteuid() == 0:
-        pytest.skip("no mode keeps root out")
-    os.chmod(cfg.ledger_path, 0o400)
-    with pytest.raises(ValueError, match="ledger.db cannot be written"):
+def _serve(cfg, monkeypatch, capsys) -> tuple[int, str]:
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    capsys.readouterr()
+    return cli._serve(cfg, "127.0.0.1", 0), capsys.readouterr().err
+
+
+@no_mode_stops_root
+@pytest.mark.parametrize("units", [True, False], ids=["business units", "single tenant"])
+@pytest.mark.parametrize("which", ["file", "folder"])
+@pytest.mark.parametrize("tenant", [DEFAULT_TENANT, "acme"])
+def test_a_ledger_that_does_not_take_a_write_stops_the_start(tmp_path, monkeypatch, capsys, tenant, which, units):
+    """Such a node would start, answer /health `ok` and lose every event."""
+    if tenant != DEFAULT_TENANT and not units:
+        pytest.skip("no such tenant on that node")
+    cfg = _two_tenants(tmp_path) if units else _cfg(tmp_path)
+    if not units:
+        add_token(cfg.tokens_path, "a", ["auditor"])
         build_app(cfg)
-    cfg.check_tenant(DEFAULT_TENANT)  # looking needs no more than reading
+    ledger = cfg.tenant_ledger_path(tenant)
+    before = ledger.read_bytes()
+    assert _serve(cfg, monkeypatch, capsys)[0] == 0  # control, and the trial leaves nothing behind
+    assert ledger.read_bytes() == before
+    p = ledger if which == "file" else ledger.parent
+    was = p.stat().st_mode & 0o777
+    # A tenant's own folder is made 0700 at start: only what holds the default ledger can stay read-only.
+    if which == "folder" and tenant != DEFAULT_TENANT:
+        monkeypatch.setattr(os, "fchmod", lambda *a: None)
+    os.chmod(p, 0o500 if which == "folder" else 0o400)
+    try:
+        code, err = _serve(cfg, monkeypatch, capsys)
+    finally:
+        os.chmod(p, was)
+    assert code == 2 and err.count("\n") == 1, err
+    assert f"error: {ledger} does not take a write" in err
+
+
+def test_health_names_a_ledger_whose_write_failed_until_one_succeeds(tmp_path, capsys):
+    client, tokens, _ = make_node(tmp_path)
+    client = TestClient(client.app, raise_server_exceptions=False)
+
+    def send(tenant):
+        return client.post("/v1/ingest/otel", json=_span("trc_w", f"spn_{new_id('x')}", "agent"), headers=H(tokens[tenant])).status_code
+
+    def health():
+        r = client.get("/health")
+        lines = {c["name"]: (c["status"], c["detail"]) for c in r.json()["checks"]}
+        assert "acme" not in r.text  # public: a business unit is counted, not named
+        return r.status_code, r.json()["status"], lines["ledger"], lines["tenant_ledgers"]
+
+    fine = (200, "ok", ("ok", "readable"), ("ok", "all readable"))
+    assert health() == fine
+    for tenant, ledger, others in ((DEFAULT_TENANT, ("down", "the last write failed (OperationalError)"), ("ok", "all readable")),
+                                   ("acme", ("ok", "readable"), ("down", "1 unreadable or not taking writes"))):
+        db = client.app.state.tenants.get(tenant).ledger._db
+        db.execute("PRAGMA query_only = ON")  # what a full or read-only disk does to a running node
+        capsys.readouterr()
+        assert send(tenant) == 500
+        assert health() == (503, "down", ledger, others)
+        assert f"{client.app.state.tenants.config.tenant_ledger_path(tenant)}: a record could not be written" in capsys.readouterr().err
+        db.execute("PRAGMA query_only = OFF")
+        assert health()[0] == 503  # not before a write succeeds
+        assert send(tenant) == 200
+        assert health() == fine
+
+
+@no_mode_stops_root
+@pytest.mark.parametrize("tenant", [DEFAULT_TENANT, "acme"])
+def test_verify_ledger_only_reads(tmp_path, monkeypatch, capsys, tenant):
+    """A ledger of an earlier release (fewer indexes) that cannot be written is checked, and stays as it is."""
+    cfg = _two_tenants(tmp_path)
+    ledger = cfg.tenant_ledger_path(tenant)
+    db = sqlite3.connect(ledger)
+    db.execute("DROP INDEX records_case")
+    db.commit()
+    db.close()
+    before = ledger.read_bytes()
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    for mode in (0o600, 0o400):
+        os.chmod(ledger, mode)
+        os.chmod(cfg.tenant_privacy_key_path(tenant), 0)
+        assert cli_main(["verify-ledger", "--tenant", tenant]) == 0, capsys.readouterr()
+        assert ledger.read_bytes() == before
+
+
+@no_mode_stops_root
+@pytest.mark.parametrize("why", ["wal", "unreadable", "not a ledger", "unfinished write"])
+def test_a_ledger_verify_ledger_did_not_read_is_never_called_intact(tmp_path, monkeypatch, capsys, why):
+    cfg = _two_tenants(tmp_path)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    ledger = copy / "ledger.db"
+    ledger.write_bytes(cfg.ledger_path.read_bytes())
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    assert cli_main(["verify-ledger", "--file", str(ledger)]) == 0, capsys.readouterr()  # control
+    if why == "wal":
+        db = sqlite3.connect(ledger)
+        db.execute("PRAGMA journal_mode = wal")
+        db.close()
+        os.chmod(copy, 0o500)
+    elif why == "unreadable":
+        os.chmod(ledger, 0)
+    elif why == "not a ledger":
+        ledger.write_bytes(b"")
+    else:  # what a killed node leaves: a journal that has to be rolled back by a writer
+        code = ("import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute('PRAGMA cache_size = 1'); "
+                "db.execute('CREATE TABLE t(x)'); db.executemany('INSERT INTO t VALUES (?)', [('x' * 4000,)] * 200); os._exit(0)")
+        subprocess.run([sys.executable, "-c", code, str(ledger)], check=True)
+        assert (copy / "ledger.db-journal").stat().st_size > 0
+    capsys.readouterr()
+    try:
+        assert cli_main(["verify-ledger", "--file", str(ledger)]) == 2
+    finally:
+        os.chmod(copy, 0o700)
+    out = capsys.readouterr()
+    assert "intact" not in out.out and "was not checked" in out.err and "Traceback" not in out.err
+    if why == "wal":
+        assert "WAL mode" in out.err
+    if why == "unfinished write":
+        assert "unfinished write" in out.err
+
+
+def test_the_node_keeps_sqlites_rollback_journal(tmp_path):
+    """docs/OPERATIONS.md says which journal mode a ledger has."""
+    cfg = _two_tenants(tmp_path)
+    db = sqlite3.connect(cfg.ledger_path)
+    assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    db.close()
+
+
+@no_mode_stops_root
+def test_a_privacy_key_the_node_cannot_use_is_refused_by_name(tmp_path, monkeypatch, capsys):
+    cfg = _two_tenants(tmp_path)
+    key = cfg.tenant_privacy_key_path("acme")
+    good = key.read_text()
+    for spoil in (lambda: key.write_text("not hex"), lambda: key.write_text("ab"), lambda: os.chmod(key, 0)):
+        spoil()
+        code, err = _serve(cfg, monkeypatch, capsys)
+        assert code == 2 and err.count("\n") == 1 and f"error: {key} cannot be used" in err, err
+        assert "not hex" not in err
+    os.chmod(key, 0o600)
+    key.write_text(good)
+    assert _serve(cfg, monkeypatch, capsys)[0] == 0
+
+
+def test_a_folder_whose_mode_cannot_be_set_is_refused_by_name(tmp_path, monkeypatch, capsys):
+    cfg = _two_tenants(tmp_path)
+
+    def refuse(*a):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "fchmod", refuse)
+    code, err = _serve(cfg, monkeypatch, capsys)
+    assert code == 2 and "tenants: its mode cannot be set to 0700: Operation not permitted" in err
 
 
 def test_serve_prints_a_refusal_and_no_traceback(tmp_path, monkeypatch, capsys):
@@ -1768,11 +1893,12 @@ def test_serve_prints_a_refusal_and_no_traceback(tmp_path, monkeypatch, capsys):
 def test_a_folder_refused_for_its_access_list_keeps_its_mode(tmp_path, which):
     cfg = _two_tenants(tmp_path)
     folder = cfg.data_dir / which
-    os.chmod(folder, 0o750)
+    os.chmod(folder, 0o500)
     subprocess.run(["/bin/chmod", "+a", "everyone allow add_file,delete_child", str(folder)], check=True)
     with pytest.raises(ValueError, match="access list"):
         build_app(cfg)
-    assert folder.stat().st_mode & 0o777 == 0o750
+    assert folder.stat().st_mode & 0o777 == 0o500
+    os.chmod(folder, 0o700)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS access lists")

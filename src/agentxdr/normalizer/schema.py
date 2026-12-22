@@ -195,6 +195,28 @@ def from_routing_row(row: dict[str, Any]) -> AgentEvent:
                                          payload=payload))
 
 
+def is_foreign_row(row: dict[str, Any]) -> bool:
+    """For a routing-log row :func:`from_routing_row` refused: True when it is a sound event of another
+    sender, which uses one of our field names for something else or carries no object.
+
+    False for a broken row (it does not parse, or holds characters no record can carry) and for a step
+    with a wrong value: one that names a step kind or uses the suite's own ``bulletproof.*`` or
+    ``gen_ai.*`` keys."""
+    try:
+        raw = row.get("payload_json")
+        payload = json.loads(raw) if isinstance(raw, str) and raw else {}
+        json.dumps([row, payload], ensure_ascii=False).encode()
+        if not all(isinstance(row[k], str) for k in ("category", "type", "timestamp")):
+            return False
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return True
+    kinds = {k.value for k in SpanKind}
+    return not (any(k.startswith(("bulletproof.", "gen_ai.")) for k in payload)
+                or any(isinstance(payload.get(k), str) and payload[k] in kinds for k in ("kind", "span_kind")))
+
+
 def from_broker_record(record: dict[str, Any],
                        agent_of: Callable[[str], str | None] | None = None) -> AgentEvent | None:
     """Map one authz-broker ledger record (``GET /v1/feed``) to an AgentEvent.

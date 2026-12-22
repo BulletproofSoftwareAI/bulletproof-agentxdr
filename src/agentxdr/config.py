@@ -105,8 +105,8 @@ def parse_mode(value: str | None, name: str = "AGENTXDR_MODE") -> str:
     return mode
 
 
-def mode_from_env() -> str:
-    """The mode, from every place that can name it, under the current name and the pre-0.4.0 one.
+def mode_and_places() -> tuple[str, list[str]]:
+    """The mode, and the places that name it (none = the default). Every place counts, under the current name and the pre-0.4.0 one.
 
     One rule: places that name different modes are refused, and so is a name that was emptied
     while another place sets a mode. None wins without a word, not the current name either.
@@ -126,12 +126,23 @@ def mode_from_env() -> str:
              for name, value, where in places if value is not None]
     named = [p for p in found if p[1] != "empty"]
     if not named:
-        return "shadow"
+        return "shadow", []
     other = next((p for p in found if p[1] != named[0][1]), None)
     if other is not None:
         said = [f"{name} is {value} ({where})" for name, value, where in (named[0], other)]
         raise SettingError(f"two different modes: {said[0]}, and {said[1]}. Name the mode in only one of these places")
-    return named[0][1]
+    return named[0][1], [f"{name} ({where})" for name, _, where in named]
+
+
+def mode_from_env() -> str:
+    """The mode by the rule of :func:`mode_and_places`."""
+    return mode_and_places()[0]
+
+
+def mode_line() -> str:
+    """The log line of every start: the mode and where it came from, no other setting."""
+    mode, places = mode_and_places()
+    return f"mode: {mode}, from {' and '.join(places)}" if places else f"mode: {mode} (the default; no place names a mode)"
 
 
 def refuse_memory_rollback(value: str | None) -> bool:

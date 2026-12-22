@@ -165,18 +165,26 @@ on_volume "$D" || die "AGENTXDR_DATA_DIR resolves to '$D', which is not on the a
 on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on the agentxdr-data volume at /data. Set it under /data (or remove it) and run install.sh again."
 # END path-check
 # Ask the new image whether the node would start with these settings, before the running one
-# is replaced. A check that cannot run stops nothing.
+# is replaced. A check that cannot run stops nothing. The mode lines of .env go along (no other
+# line): Compose hides them from the node when an override and the shell both name a mode.
+FILE_MODES=$(grep -E '^[[:space:]]*(export[[:space:]]+)?AGENT(XDR|DR)_MODE[[:space:]]*=' .env 2>/dev/null) || FILE_MODES=
 rc=0
 WHY=$(docker compose run --rm --no-deps -T --entrypoint python agentxdr -c '
 import sys
 from agentxdr.config import WHERE_TO_CHANGE, Config, SettingError
 from agentxdr.server import check_settings
 try:
-    check_settings(Config.from_env())
+    config = Config.from_env()
+    check_settings(config)
+    for name, value in dict(line.split("=", 1) for line in sys.argv[1].splitlines()).items():
+        name, value = name.split()[-1], value.split(" #")[0].strip(" \t\r\"\x27").lower()
+        if value in ("shadow", "enforce") and value != config.mode:
+            raise SettingError(f"two different modes: {name} is {value} (in .env), and the node would run in {config.mode}, "
+                               "as compose.override.yaml and your shell say. Name the mode in only one of these places")
 except SettingError as exc:
     print(f"error: {exc}. {WHERE_TO_CHANGE}")
     sys.exit(3)
-' 2>/dev/null) || rc=$?
+' "$FILE_MODES" 2>/dev/null) || rc=$?
 if [ "$rc" = 3 ]; then
   printf '%s\n' "$WHY" >&2
   die "not installed, nothing was changed; a node that was running still runs. Run install.sh again when the setting is right."

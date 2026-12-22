@@ -488,7 +488,7 @@ function renderSessions(d) {
   const sess = d.sessions.find((s) => s.trace === state.trace);
   if (!sess && missing) {
     head.replaceChildren(el('span', 'label', 'Session'), el('code', null, state.trace),
-                         el('span', 'muted', `is not in the last ${FEED_LIMIT} ledger records; a case's timeline still has its records.`));
+                         el('span', 'muted', state.trace.startsWith('feed:') ? 'is a notice about this feed, not a session.' : `is not in the last ${FEED_LIMIT} ledger records; a case's timeline still has its records.`));
     return;
   }
   if (!sess) { head.replaceChildren(el('span', 'label', 'Timeline')); return; }

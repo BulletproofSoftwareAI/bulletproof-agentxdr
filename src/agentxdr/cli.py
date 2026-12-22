@@ -21,7 +21,7 @@ from . import __version__
 from ._core.crypto import SigningKey
 from ._core.ledger import Ledger, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
-from .config import WHERE_TO_CHANGE, Config, SettingError
+from .config import WHERE_TO_CHANGE, Config, SettingError, mode_line
 from .privacy import ContentHasher
 from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_tenant_id, tenant_name
 
@@ -271,6 +271,7 @@ def _serve(config: Config, host: str, port: int) -> int:
     except ValueError as err:  # a token or a tenant's folder the node refuses
         print(f"error: {err}", file=sys.stderr)
         return 2
+    print(mode_line(), file=sys.stderr, flush=True)
     uvicorn.run(app, host=host, port=port)
     return 0
 

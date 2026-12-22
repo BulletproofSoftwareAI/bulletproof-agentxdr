@@ -34,6 +34,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from . import __version__
+from .alerts import room_for_notice
 from .config import SettingError
 
 #: OTLP severity numbers (logs data model): INFO, WARN, ERROR.
@@ -355,8 +356,10 @@ class _Sink:
         self._thread = threading.Thread(target=self._worker, name=f"agentxdr-siem-{name}", daemon=True)
         self._thread.start()
 
-    def put(self, doc: dict[str, Any]) -> None:
+    def put(self, doc: dict[str, Any], notice: bool = False) -> None:
         try:
+            if notice and not room_for_notice(self._q):
+                raise queue.Full
             self._q.put_nowait(doc)
         except queue.Full:
             self._count(f"siem_{self.name}_dropped")
@@ -464,13 +467,13 @@ class SiemExporter:
         with self._lock:
             return dict(self.counters)
 
-    def emit(self, alert: dict[str, Any], record: dict[str, Any]) -> None:
+    def emit(self, alert: dict[str, Any], record: dict[str, Any], notice: bool = False) -> None:
         """Queue one alert on each sink (``record``: its signed ledger record). A no-op when off."""
         if not self._sinks:
             return
         doc = export_document(alert, record)
         for sink in self._sinks.values():
-            sink.put(doc)
+            sink.put(doc, notice)
 
     def _send_otlp(self, doc: dict[str, Any]) -> None:
         assert self._client is not None and self.otlp_url is not None

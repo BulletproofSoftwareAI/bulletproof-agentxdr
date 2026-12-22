@@ -148,3 +148,38 @@ def test_compose_hands_over_the_mode_under_a_name_of_its_own():
         entries = yaml.safe_load(text)["services"]["agentxdr"]["environment"]
         for name, handed_over in NAMES.items():
             assert entries[handed_over] == "${" + name + ":-}" and name not in entries
+
+
+FRONT = "in front of the compose command, or else in .env"
+INSIDE = "in compose.override.yaml or an env_file it names, or else in .env"
+
+
+@pytest.mark.parametrize("env,line", [
+    ({}, "mode: shadow (the default; no place names a mode)"),
+    ({"AGENTXDR_MODE": "Enforce"}, "mode: enforce, from AGENTXDR_MODE (in this node's environment)"),
+    ({"AGENTDR_MODE": "enforce"}, "mode: enforce, from AGENTDR_MODE (in this node's environment)"),
+    ({"AGENTXDR_COMPOSE_MODE": "", "AGENTXDR_COMPOSE_OLD_MODE": ""}, "mode: shadow (the default; no place names a mode)"),
+    ({"AGENTXDR_COMPOSE_MODE": "enforce"}, f"mode: enforce, from AGENTXDR_MODE ({FRONT})"),
+    ({"AGENTXDR_COMPOSE_MODE": "", "AGENTDR_MODE": "shadow"}, f"mode: shadow, from AGENTDR_MODE ({INSIDE})"),
+    ({"AGENTXDR_COMPOSE_MODE": "shadow", "AGENTXDR_MODE": "shadow"},
+     f"mode: shadow, from AGENTXDR_MODE ({FRONT}) and AGENTXDR_MODE ({INSIDE})"),
+])
+def test_every_start_logs_the_mode_and_where_it_came_from(monkeypatch, tmp_path, capsys, env, line):
+    import uvicorn
+
+    from agentxdr.cli import main
+
+    for name in (*NAMES, *NAMES.values()):
+        monkeypatch.setenv(name, env[name]) if name in env else monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTXDR_BROKER_TOKEN", "do-not-print")
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    for _ in range(2):
+        assert main(["serve"]) == 0
+        out = capsys.readouterr()
+        assert [l for l in out.err.splitlines() if l.startswith("mode:")] == [line]
+        assert "do-not-print" not in out.out + out.err
+    assert len(started) == 2
+    with TestClient(started[-1]) as client:
+        assert client.get("/health").json()["mode"] == line.split()[1].rstrip(",")

@@ -15,7 +15,7 @@ longer wins over the old one for the mode. Until now a mode in your `compose.ove
 in the folder of `compose.yaml`:
 
 ```bash
-docker compose config | grep "_MODE:"; grep "^AGENT.*_MODE=" .env 2>/dev/null; env | grep "^AGENT.*_MODE="
+docker compose config | grep "_MODE:"; grep -E "^ *(export +)?AGENT.*_MODE *=" .env 2>/dev/null; env | grep "^AGENT.*_MODE="
 ```
 
 - **Nothing, or the same mode in every line** (`AGENTXDR_MODE: enforce`, `AGENTXDR_MODE=enforce`):
@@ -43,7 +43,8 @@ are new. Keep a copy of today's tokens before you update:
 docker compose exec agentxdr cp /data/tokens.yaml /data/tokens-0.4.yaml
 ```
 
-To go back, put it in place while the new version still runs, then run the 0.4.9 `install.sh` again.
+With `AGENTXDR_TOKENS_FILE` set, use that path instead of `/data/tokens.yaml`. To go back, put the copy in
+place while the new version still runs, then run the `install.sh` of the release v0.4.9 again.
 Tokens made since the copy are gone then; the ledger stays as it is.
 
 ```bash
@@ -114,12 +115,19 @@ such a build hid stay hidden, and this version cannot bring them back: undo them
 - **`AGENTXDR_MODE=shadow docker compose up -d` was ignored** when `.env` said `enforce`, and the
   other way round, without a word. It now counts, and two different modes stop the start (see
   "Before you upgrade"). It needs the new `compose.yaml` (`install.sh` writes it).
+- At every start the log has one line with the mode and the places it came from.
+- `install.sh` also reads the mode in `.env` itself and stops when the node would run in the
+  other one. Compose does not tell the node about that line when your override and the front
+  of the command both name a mode.
 
 ### Fixed (feeds and alert export)
 
-- **An unreadable feed row is skipped, counted and reported; the feed goes on.** The report is a signed
-  `feed_skip` record, an alert `unreadable_feed_row`, a line in the log, the counter `unreadable` in
-  `GET /v1/stats` and a note in `/health`.
+- **An unreadable feed row is skipped, counted and reported; the feed goes on.** The rows are reported in
+  groups: a signed `feed_skip` record and an alert `unreadable_feed_row` when it starts (`medium`), then at
+  most one summary an hour; 20 or more within 10 minutes are `high`. The log names every row, and
+  `/health` and `GET /v1/stats` count them. Events of other senders in event-router's log raise no alert
+  (counter `foreign`). See "Feeds" in `docs/OPERATIONS.md`.
+- A feed that answers again is no longer shown as failed until its next new row.
 - **An alert the OTLP collector rejects counts as failed**, not as sent, and `/health` shows it. A
   collector can answer 200 and say in the body that it took nothing.
 

@@ -923,3 +923,37 @@ def test_an_alert_the_collector_rejects_counts_as_failed(answer, sent):
     finally:
         exp.close()
         collector.close()
+
+
+@pytest.mark.parametrize("queue", ["webhook", "siem"])
+def test_a_notice_stays_out_of_a_queue_that_is_more_than_half_full(queue):
+    """Only a detection may take the second half: a notice about the feed never costs a detection its place."""
+    from agentxdr.alerts import Alerter
+    from agentxdr.siem import _Sink
+
+    busy, hold, sent, dropped = threading.Event(), threading.Event(), [], []
+
+    def send(what):
+        busy.set()
+        hold.wait(20)
+        sent.append(what)
+
+    if queue == "siem":
+        sink = _Sink("otlp", lambda doc: send(doc["n"]), 10, dropped.append)
+        put, wait = (lambda n, notice=False: sink.put({"n": n}, notice)), sink.join
+    else:
+        alerter = Alerter("high", "http://hook.test", max_queue=10, client=httpx.Client(transport=httpx.MockTransport(
+            lambda r: (send(json.loads(r.content)["payload"]["n"]), httpx.Response(200))[1])))
+        put, wait = (lambda n, notice=False: alerter.emit({"n": n, "trace_id": "t"}, notice)), alerter.drain
+    put(0)
+    assert busy.wait(5)  # the worker holds this one; the queue itself is empty
+    for n in range(1, 6):
+        put(n)
+    put("fits", True)
+    put("too late", True)
+    for n in range(6, 10):
+        put(n)
+    hold.set()
+    wait(20)
+    assert sent == [0, 1, 2, 3, 4, 5, "fits", 6, 7, 8, 9]
+    assert (dropped.count("siem_otlp_dropped") if queue == "siem" else alerter.counters["alerts_dropped"]) == 1

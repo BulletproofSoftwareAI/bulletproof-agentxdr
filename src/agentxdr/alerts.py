@@ -28,6 +28,11 @@ def check_threshold(value: str) -> str:
     return value
 
 
+def room_for_notice(q: queue.Queue) -> bool:
+    """A notice about the node's own feeds takes only the first half of a queue; the rest is for detections."""
+    return q.qsize() <= q.maxsize // 2
+
+
 class Alerter:
     def __init__(self, threshold: str = "high", webhook: Optional[str] = None,
                  token: Optional[str] = None, max_queue: int = 1000,
@@ -58,11 +63,13 @@ class Alerter:
             alert["tenant"] = tenant
         return alert
 
-    def emit(self, alert: dict[str, Any]) -> None:
+    def emit(self, alert: dict[str, Any], notice: bool = False) -> None:
         self.counters["alerts"] += 1
         if not self.webhook:
             return
         try:
+            if notice and not room_for_notice(self._q):
+                raise queue.Full
             self._q.put_nowait(alert)
         except queue.Full:
             self.counters["alerts_dropped"] += 1

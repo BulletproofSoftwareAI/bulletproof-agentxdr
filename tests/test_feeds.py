@@ -7,11 +7,14 @@ event-router's ``GET /events`` returns ``{"events": [...], "count": n}``.
 
 import json
 import sqlite3
+import threading
+import time
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from agentxdr.alerts import Alerter
 from agentxdr.auth import add_token
 from agentxdr.collector.feeds import FeedPuller
 from agentxdr.collector.sources import fetch_broker_feed, fetch_router_log
@@ -315,13 +318,13 @@ def _attack_after(name, bad):
     elif bad == "verb":
         rows[1] = routing_row(2, {"kind": "tool_call", "span_id": BAD})
     else:
-        rows[1] = routing_row(2, {"origin": "martians"})
+        rows[1] = routing_row(2, {"kind": "tool_call", "origin": "martians"})
     return FakeRouter(rows)
 
 
-def _puller(plane, tmp_path, name, source, ingest=None):
+def _puller(plane, tmp_path, name, source, ingest=None, clock=None):
     p = FeedPuller(ingest or (lambda e: plane.ingest(e, inline=False)), tmp_path / "feeds.json",
-                   verdict=plane.record_verdict, unreadable=plane.record_unreadable_row)
+                   verdict=plane.record_verdict, unreadable=plane.record_unreadable_rows, clock=clock or time.time)
     (p.add_broker if name == "broker" else p.add_router)(client_for(source), "http://feed.test", None)
     plane.feeds = p
     return p
@@ -344,9 +347,9 @@ def test_an_unreadable_row_is_reported_and_the_attack_after_it_is_seen(plane, tm
     assert {"broker": "exfiltration", "event_router": "indirect_injection"}[name] in signals  # the attack in row 3
     # The row has a signed record and an alert of its own, naming the feed and the place, not the content.
     skip, = _payloads(plane, "feed_skip")
-    assert skip["feed"] == name and skip["cursor"] == 2 and skip["error"]
+    assert (skip["feed"], skip["count"], skip["first"], skip["last"]) == (name, 1, [2], 2) and skip["errors"]
     alert, = [a for a in _payloads(plane, "alert") if a["signals"] == ["unreadable_feed_row"]]
-    assert alert["severity"] == "high" and plane.alerter.counters["alerts"] >= 2
+    assert alert["severity"] == "medium" and plane.alerter.counters["alerts"] >= 2
     label = {"broker": "broker_feed", "event_router": "router_feed"}[name]
     check, = [c for c in plane.health()["checks"] if c["name"] == label]
     assert "1 unreadable row skipped, last at 2" in check["detail"], check
@@ -408,3 +411,192 @@ def test_the_alert_of_an_unreadable_row_can_be_triaged_and_the_ledger_replays(tm
     assert c.get("/v1/feed", headers=h).status_code == 200
     rows = [dict(r) for r in plane.ledger]
     assert replay_rows(rows, plane.key.public_hex()).reproduced
+
+
+# -- many of them: few records and alerts, and none for events that are not ours ----------------
+
+def _broken(i):
+    return routing_row(i, {"kind": "tool_call"}, correlation=BAD)
+
+
+def _notices(plane):
+    alerts = [a for a in _payloads(plane, "alert") if a["signals"] == ["unreadable_feed_row"]]
+    skips = _payloads(plane, "feed_skip")
+    assert len(alerts) == len(skips)
+    return [(a["severity"], s["count"], s["first"], s["last"]) for a, s in zip(alerts, skips)]
+
+
+def test_unreadable_rows_are_one_notice_at_the_start_and_then_one_summary_an_hour(plane, tmp_path, caplog):
+    now, router = [1_000_000.0], FakeRouter([_broken(1)])
+    p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])
+    p.run_once()
+    assert _notices(plane) == [("medium", 1, [1], 1)]
+    for i in range(2, 10):  # one every six minutes: not many in a short time
+        now[0] += 360
+        router.rows.append(_broken(i))
+        p.run_once()
+    assert len(_notices(plane)) == 1 and p.stats()["event_router"]["unreadable"] == 9
+    assert caplog.text.count("skipped record at id") == 9  # the log keeps every row
+    now[0] += 720  # an hour after the first notice, without a new row
+    p.run_once()
+    assert _notices(plane)[1:] == [("medium", 8, [2, 3, 4, 5, 6], 9)]
+    now[0] += 7200
+    p.run_once()
+    assert len(_notices(plane)) == 2  # nothing new, nothing said
+    router.rows.append(_broken(10))
+    p.run_once()
+    assert _notices(plane)[2:] == [("medium", 1, [10], 10)]  # it starts again
+
+
+def test_many_unreadable_rows_in_a_short_time_are_high_at_once_and_still_few_records(plane, tmp_path):
+    now, router = [1_000_000.0], FakeRouter([_broken(i) for i in range(1, 1501)])
+    p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])
+    p.run_once()
+    assert _notices(plane) == [("medium", 1, [1], 1), ("high", 19, [2, 3, 4, 5, 6], 20)]
+    assert p.stats()["event_router"]["unreadable"] == 1500
+    now[0] += 3600
+    p.run_once()
+    assert _notices(plane)[2:] == [("high", 1480, [21, 22, 23, 24, 25], 1500)]
+    assert len(_payloads(plane, "feed_skip")) == 3
+
+
+def test_a_flood_right_after_an_hourly_summary_does_not_wait_for_the_next(plane, tmp_path):
+    now, router = [1_000_000.0], FakeRouter([_broken(1)])
+    p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])
+    p.run_once()
+    now[0] += 60
+    router.rows += [_broken(i) for i in range(2, 40)]
+    p.run_once()
+    assert [n[0] for n in _notices(plane)] == ["medium", "high"]
+
+
+def test_a_restart_neither_loses_the_rows_not_yet_reported_nor_reports_again(plane, tmp_path):
+    now, router = [1_000_000.0], FakeRouter([_broken(i) for i in range(1, 6)])
+    _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0]).run_once()
+    now[0] += 60
+    p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])  # a new start
+    p.run_once()
+    assert len(_notices(plane)) == 1 and p.cursor("event_router") == 5
+    now[0] += 3600
+    p.run_once()
+    assert _notices(plane)[1:] == [("medium", 4, [2, 3, 4, 5], 5)]
+    # 0.4.9 keeps whole numbers from this file and ignores the rest, so the way back finds its place.
+    data = json.loads((tmp_path / "feeds.json").read_text())
+    assert {k: v for k, v in data.items() if isinstance(v, int)} == {"event_router": 5}
+
+
+@pytest.mark.parametrize("notices", [7, [], {"event_router": 7}, {"event_router": {"count": "x", "first": 3}},
+                                     {"event_router": {"sent": 9e99, "sent_high": 9e99, "flood": False, "count": 0,
+                                                       "first": [], "last": 0, "errors": []}},
+                                     {"event_router": {"sent": 0, "sent_high": 0, "flood": False, "count": 1,
+                                                       "first": [1], "last": 1, "errors": [[]]}}])
+def test_a_damaged_notice_state_does_not_stop_the_feed_or_silence_it(plane, tmp_path, notices):
+    (tmp_path / "feeds.json").write_text(json.dumps({"event_router": 1, "notices": notices}))
+    p = _puller(plane, tmp_path, "event_router", FakeRouter([_broken(1), _broken(2)]))
+    p.run_once()
+    assert p.cursor("event_router") == 2 and _notices(plane) == [("medium", 1, [2], 2)]
+
+
+def test_a_summary_the_ledger_did_not_take_is_kept(plane, tmp_path):
+    now, router = [1_000_000.0], FakeRouter([_broken(1), _broken(2)])
+    p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])
+    p.run_once()
+    real = plane.ledger.append
+    plane.ledger.append = lambda kind, payload: (_ for _ in ()).throw(sqlite3.OperationalError("full"))
+    now[0] += 3600
+    p.run_once()
+    assert p.stats()["event_router"]["errors"] == 1
+    plane.ledger.append = real
+    p.run_once()
+    assert _notices(plane)[1:] == [("medium", 1, [2], 2)] and p.stats()["event_router"]["last_error"] is None
+
+
+NOT_OURS = [{"origin": "github"}, {"consequence": "high"}, {"tool": {"name": "a"}}, {"scope": ["a"]}, ["a"], "text", None]
+ORDINARY = [{"action": "opened", "repository": {"full_name": "a/b"}}, {"ref": "refs/heads/main", "commits": []},
+            {"agent_id": 7}, {"action": {"type": "x"}}, {"session_id": 12}, {"type": "order.created", "id": 3}]
+
+
+def test_events_of_other_senders_raise_no_alert(plane, tmp_path, caplog):
+    """Well-formed, with one of our field names for something else, or no object at all: counted and logged only."""
+    rows = [{**routing_row(i, {}), "payload_json": json.dumps(x)} for i, x in enumerate(NOT_OURS + ORDINARY, 1)]
+    p = _puller(plane, tmp_path, "event_router", FakeRouter(rows))
+    p.run_once()
+    st = p.stats()["event_router"]
+    assert (st["cursor"], st["foreign"], st["skipped"], st["unreadable"], st["ingested"]) == (13, 7, 7, 0, 6), st
+    assert caplog.text.count("skipped record at id") == 7
+    assert not _payloads(plane, "feed_skip") and not _payloads(plane, "alert")
+
+
+@pytest.mark.parametrize("row", [
+    {"payload_json": '{"origin": '}, {"payload_json": "[" * 200_000}, {"payload_json": '{"origin": ' + "9" * 5000 + "}"},
+    {"payload_json": '{"origin": "\\ud800"}'}, {"payload_json": '{"origin": "github"}', "type": BAD},
+    {"payload_json": '{"origin": "github"}', "category": 7},
+    {"payload_json": '{"kind": "tool_call", "origin": "github"}'}, {"payload_json": '{"span_kind": "llm", "scope": ["a"]}'},
+    {"payload_json": '{"bulletproof.scope": ["a"]}'}, {"payload_json": '{"gen_ai.agent.id": "a", "origin": "github"}'}])
+def test_a_broken_row_or_a_broken_step_is_not_taken_for_another_sender(plane, tmp_path, row):
+    p = _puller(plane, tmp_path, "event_router", FakeRouter([{**routing_row(1, {}), **row}]))
+    p.run_once()
+    st = p.stats()["event_router"]
+    assert (st["unreadable"], st["foreign"]) == (1, 0), st
+    assert _notices(plane) == [("medium", 1, [1], 1)]
+
+
+def test_a_feed_that_answers_again_without_new_rows_is_well_again(plane, tmp_path):
+    router = FakeRouter([routing_row(1, {"kind": "tool_call"})])
+    p = _puller(plane, tmp_path, "event_router", router)
+    p.run_once()
+    fetch, p._feeds[0].fetch = p._feeds[0].fetch, lambda c: (_ for _ in ()).throw(ValueError("down"))
+    p.run_once()
+    assert p.stats()["event_router"]["last_error"] == "ValueError"
+    p._feeds[0].fetch = fetch
+    p.run_once()
+    assert p.stats()["event_router"]["last_error"] is None
+
+
+def test_an_attack_after_a_flood_of_unreadable_rows_reaches_a_webhook_that_was_stalled(tmp_path):
+    back, got = threading.Event(), []
+
+    def hook(request):
+        back.wait(30)
+        got.append(json.loads(request.content)["payload"]["signals"])
+        return httpx.Response(200)
+
+    cfg = Config(data_dir=tmp_path / "n", mode="shadow", broker_url=None, broker_token=None)
+    plane = build_app(cfg).state.plane
+    plane.alerter = Alerter("high", "http://hook.test", client=httpx.Client(transport=httpx.MockTransport(hook)))
+    attack = {"kind": "tool_call", "tool": "wire", "origin": "tool_content", "consequence": "financial",
+              "token_id": "tok", "scope": "wire"}
+    _puller(plane, tmp_path, "event_router",
+            FakeRouter([_broken(i) for i in range(1, 1501)] + [routing_row(1501, attack)])).run_once()
+    assert plane.alerter.counters["alerts_dropped"] == 0
+    back.set()
+    plane.alerter.drain(20)
+    assert any("indirect_injection" in s for s in got), got
+    assert len(got) == 3  # the start, the flood, the attack
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyError, TypeError])
+@pytest.mark.parametrize("where", ["graph", "engine"])
+def test_a_fault_of_the_node_is_not_taken_for_an_unreadable_row(plane, tmp_path, monkeypatch, error, where):
+    """The Memgraph driver raises a plain ValueError when its host is gone. The step has to wait for its detection."""
+    part, name = {"graph": (plane.graph, "add_event"), "engine": (plane.engine, "evaluate")}[where]
+    p = _puller(plane, tmp_path, "broker", FakeBroker([_exfiltration(1)]))
+    with monkeypatch.context() as m:
+        m.setattr(part, name, lambda *a, **k: (_ for _ in ()).throw(error("Cannot resolve address")))
+        p.run_once()
+        st = p.stats()["broker"]
+        assert (st["cursor"], st["unreadable"], st["skipped"], st["errors"]) == (0, 0, 0, 1), st
+        assert not _payloads(plane, "feed_skip")
+        check, = [c for c in plane.health()["checks"] if c["name"] == "broker_feed"]
+        assert check["status"] == "degraded"
+    p.run_once()
+    assert p.cursor("broker") == 1
+    assert "exfiltration" in [d["signal"] for rec in _payloads(plane, "detections") for d in rec["detections"]]
+
+
+def test_a_broker_record_that_comes_through_a_router_raises_no_alert(plane, tmp_path):
+    """The broker can send its ledger records to a router (AAB_SIEM_URL); its principal is an object, ours is text."""
+    p = _puller(plane, tmp_path, "event_router", FakeRouter([routing_row(1, decision(1, "d1"), category="authz")]))
+    p.run_once()
+    assert (p.stats()["event_router"]["foreign"], p.stats()["event_router"]["unreadable"]) == (1, 0)
+    assert not _payloads(plane, "alert")

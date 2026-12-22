@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from agentxdr import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -325,6 +327,34 @@ def test_install_keeps_a_linked_compose_file_a_link(tmp_path):
     r, _ = _install(tmp_path, data=data, settings=TWO_MODES)
     assert r.returncode == 1 and (home / "compose.yaml").is_symlink()
     assert (tmp_path / "real.yaml").read_text() == "# the old version's file\n"
+
+
+BOTH_SHADOW = {"AGENTXDR_COMPOSE_MODE": "shadow", "AGENTXDR_MODE": "shadow"}
+
+
+@pytest.mark.parametrize("line,name", [
+    ("AGENTXDR_MODE=enforce", "AGENTXDR_MODE"), ("AGENTDR_MODE=enforce", "AGENTDR_MODE"),
+    ('export AGENTXDR_MODE = "Enforce"  # since May', "AGENTXDR_MODE"), ("AGENTXDR_MODE='enforce'\r", "AGENTXDR_MODE"),
+    ("AGENTXDR_MODE=shadow\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE")])
+def test_install_stops_on_a_mode_in_the_settings_file_that_compose_hides(tmp_path, line, name):
+    # The override and the front of the command both say shadow, so the node never hears of enforce.
+    data, home = _existing_node(tmp_path)
+    (home / ("." + "env")).write_text(f"AGENTXDR_BROKER_TOKEN=do-not-print\n{line}\nOTHER_MODE=enforce\n")
+    r, log = _install(tmp_path, data=data, settings=BOTH_SHADOW)
+    assert r.returncode == 1 and not [l for l in log.splitlines() if l.startswith("up")], r.stderr
+    assert f"error: two different modes: {name} is enforce (in .env), and the node would run in shadow" in r.stderr
+    assert "do-not-print" not in r.stdout + r.stderr + log
+    assert (home / "compose.yaml").read_text() == "# the old version's file\n"
+
+
+@pytest.mark.parametrize("text", ["", "AGENTXDR_MODE=shadow\n", "AGENTXDR_MODE=\n", "# AGENTXDR_MODE=enforce\n",
+                                  "AGENTXDR_MODE=${ELSEWHERE}\n", "MY_AGENTXDR_MODE=enforce\n",
+                                  "AGENTXDR_MODE=enforce\nAGENTXDR_MODE=shadow\n"])
+def test_install_goes_on_when_the_settings_file_names_no_other_mode(tmp_path, text):
+    data, home = _existing_node(tmp_path)
+    (home / ("." + "env")).write_text(text)
+    r, log = _install(tmp_path, data=data, settings=BOTH_SHADOW)
+    assert r.returncode == 0 and "up -d" in log, r.stderr
 
 
 def test_install_stops_on_a_setting_only_the_start_checks(tmp_path):

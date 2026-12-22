@@ -74,7 +74,7 @@ from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
 from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, gather_case, records_digest,
                     timeline_entry)
 from .collector import Collector
-from .collector.feeds import FeedPuller
+from .collector.feeds import ROW_ERRORS, FeedPuller, UnrecordableRow
 from .respond.verdicts import BrokerVerdict
 from .config import Config, normalize_origin
 from .detect import Engine, Judge, detection_dict
@@ -338,7 +338,7 @@ class Plane:
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
-                                verdict=self.record_verdict, unreadable=self.record_unreadable_row)
+                                verdict=self.record_verdict, unreadable=self.record_unreadable_rows)
         # The broker and event-router feeds are the operator's: they feed the default tenant.
         if node_links and config.broker_url:
             self.feeds.add_broker(broker_client or httpx.Client(timeout=10.0), config.broker_url, config.broker_token)
@@ -384,7 +384,12 @@ class Plane:
         # A freeze an earlier broker outage left owed (no-op unless one is
         # pending and the back-off window has passed).
         self.responses.retry_pending(self.engine.mode())
-        stored, record = self.collector.ingest_event(raw)
+        try:
+            stored, record = self.collector.ingest_event(raw)
+        except ROW_ERRORS as exc:
+            if inline:
+                raise
+            raise UnrecordableRow("the step cannot be recorded") from exc
         self.graph.add_event(stored)
         evaluation = self.engine.evaluate(raw, stored)
         detections = [detection_dict(d) for d in evaluation.detections]
@@ -436,18 +441,23 @@ class Plane:
         return {"record_id": record["record_id"], "seq": record["seq"],
                 "detections": detections, "alert": alerted, "disposition": disposition.to_dict()}
 
-    def record_unreadable_row(self, feed: str, cursor: int, error: str) -> None:
-        """Sign that a feed row was skipped, and alert: somebody may send such a row on purpose."""
+    def record_unreadable_rows(self, feed: str, rows: dict[str, Any], severity: str) -> None:
+        """Sign that feed rows were skipped, and alert, whatever the alert threshold: somebody may send
+        such rows on purpose. ``rows``: ``count``, the ``first`` few, the ``last`` and the ``errors``."""
+        n = rows["count"]
+        note = (f"row {rows['last']} of the feed {feed} could not be read and was skipped" if n == 1 else
+                f"{n} rows of the feed {feed} could not be read and were skipped; the first: "
+                f"{', '.join(map(str, rows['first']))}; the last: {rows['last']}")
         with self._ingest_lock:
-            record = self.ledger.append("feed_skip", {"feed": feed, "cursor": cursor, "error": error})
+            record = self.ledger.append("feed_skip", {"feed": feed, **rows})
             alert = self.alerter.build(
                 record_id=record["record_id"], trace_id=f"feed:{feed}", agent_id="unknown", mode=self.engine.mode(),
-                detections=[{"signal": "unreadable_feed_row", "severity": "high", "maps_to": "feed integrity",
-                             "note": f"row {cursor} of the feed {feed} could not be read and was skipped", "tier": 1,
+                detections=[{"signal": "unreadable_feed_row", "severity": severity, "maps_to": "feed integrity",
+                             "note": note, "tier": 1,
                              "catalog_version": self.engine.catalog.version, "tiers": [1]}])
             alert_record = self.ledger.append("alert", alert)
-            self.alerter.emit(alert)
-            self.siem.emit(alert, alert_record)
+            self.alerter.emit(alert, notice=True)
+            self.siem.emit(alert, alert_record, notice=True)
 
     def record_verdict(self, v: BrokerVerdict) -> dict[str, Any] | None:
         """Sign a person's approve/reject of a broker escalation into this ledger (C2.5).
@@ -474,9 +484,12 @@ class Plane:
             checks = self.ledger.find("check", "$.payload.span_id", v.decision_id)
             check_id = checks[0]["record_id"] if checks else None
             holds = self.ledger.find("hold", "$.payload.record_id", check_id) if check_id else []
-            record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
-                                                    "check_candidates": len(checks),
-                                                    "hold_record_id": holds[0]["record_id"] if holds else None})
+            try:
+                record = self.ledger.append("verdict", {**v.payload(), "check_record_id": check_id,
+                                                        "check_candidates": len(checks),
+                                                        "hold_record_id": holds[0]["record_id"] if holds else None})
+            except ROW_ERRORS as exc:
+                raise UnrecordableRow("the verdict cannot be recorded") from exc
             self._verdicts_seen.add(v.broker_record_id)
             self.engine.counters["verdict_" + v.verdict] += 1
             return record

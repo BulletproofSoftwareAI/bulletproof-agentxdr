@@ -1026,6 +1026,8 @@ Not available in this version. A poisoned memory write is detected and alerted o
 A step may name the ids it wrote (`bulletproof.memory_ids` in an OTel span, `memory_ids` in
 an event-router payload: 1 to 1000 printable strings of up to 128 characters; a malformed
 list is refused at ingest). They are kept on the step's record.
+A rollback can take only ids that are a decimal number or a UUID; it leaves out any other and names it in
+`unsupported_ids` on its result.
 
 ### The broker's check (`POST /v1/check`)
 

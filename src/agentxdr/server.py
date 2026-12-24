@@ -76,7 +76,7 @@ from .cases import (CASE_KIND, EXPORT_FORMAT, apply_case_record, case_summary, g
 from .collector import Collector
 from .collector.feeds import ROW_ERRORS, FeedPuller, UnrecordableRow
 from .respond.verdicts import BrokerVerdict
-from .config import Config, normalize_origin
+from .config import Config, mode_line, normalize_origin
 from .detect import Engine, Judge, detection_dict
 from .detect.engine import content_text, merge_detections
 from .graph import GraphStore, InMemoryGraph
@@ -271,7 +271,10 @@ class Plane:
         self.config = config
         self.tenant = tenant
         node_links = tenant == DEFAULT_TENANT
-        config.data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config.data_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            raise ValueError(f"the data folder {config.data_dir} cannot be used: {err.strerror}") from None
         if not node_links:
             # Its folder and files must be its own (no link, no other tenant's file) and its
             # folder 0700, whether new or already there; checked before anything is opened.
@@ -968,13 +971,20 @@ def check_settings(config: Config) -> None:
 
 def build_app(config: Config | None = None, tokens: TokenStore | None = None,
               broker_client: httpx.Client | None = None, memory_client: httpx.Client | None = None) -> FastAPI:
-    config = config or Config.from_env()
+    if config is None:  # a Uvicorn factory: `agentxdr serve` passes its config and logs this itself
+        config = Config.from_env()
+        print(mode_line(), file=sys.stderr, flush=True)
     # The same AGENTXDR_STATE_ROOT check as `agentxdr serve`, before any state is opened, so
     # starting this as a Uvicorn factory (agentxdr.server:build_app) cannot skip it.
     config.check_state_paths()
     check_settings(config)  # a refused setting stops the node before it makes a key or a ledger
     # Fail-closed: with no tokens file, no token authenticates.
     tokens = tokens if tokens is not None else TokenStore.load_or_empty(config.tokens_path)
+    units = {e.tenant for e in tokens.entries} - {DEFAULT_TENANT}
+    if config.mode == "enforce" and units:
+        print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
+              "the default tenant's broker feed, so a business unit's held steps are never "
+              "released (run a node with business units in shadow mode)", file=sys.stderr)
     tenants = Tenants(config, tokens, broker_client=broker_client, memory_client=memory_client)
     # The default tenant's plane: node-wide things only (health, the node key, feeds, SIEM).
     # Routes that read or write tenant data take their plane from scoped(), never this one.
@@ -1215,7 +1225,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
         plane = s.plane
         p = plane.responses.playbooks
         return {"version": p.version, "containment_link": plane.responses.link.configured,
-                "memory_link": plane.responses.memory.configured,
+                **({"memory_link": plane.responses.memory.configured} if config.memory_rollback else {}),
                 "playbooks": [{"id": pb.id, "signals": list(pb.signals), "actions": list(pb.actions),
                                "description": pb.description} for pb in p.playbooks]}
 

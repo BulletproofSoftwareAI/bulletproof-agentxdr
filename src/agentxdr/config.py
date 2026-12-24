@@ -57,6 +57,7 @@ import errno
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -69,6 +70,8 @@ DEFAULT_CONSOLE_IDLE_S = 15 * 60
 DEFAULT_TRIAGE_PER_MINUTE = 400
 #: Case writes (open, note, link, status) one token may make per minute.
 DEFAULT_CASE_WRITES_PER_MINUTE = 120
+#: The largest setting in seconds: the longest wait this platform can do.
+MAX_SECONDS = int(threading.TIMEOUT_MAX)
 
 
 # A tenant's own state: its ledger, SQLite's side files for it, and its privacy key.
@@ -92,9 +95,12 @@ def _named(name: str) -> str:
 
 def _seconds(name: str, value: str) -> float:
     try:
-        return float(value)
+        seconds = float(value)
     except ValueError:
-        raise SettingError(f"{_named(name)} must be a number of seconds, not {value!r}") from None
+        seconds = -1
+    if not 0 <= seconds <= MAX_SECONDS:  # nan is not
+        raise SettingError(f"{_named(name)} must be a number of seconds from 0 to {MAX_SECONDS}, not {value!r}")
+    return seconds
 
 
 def _num_ctx(value: str) -> int:

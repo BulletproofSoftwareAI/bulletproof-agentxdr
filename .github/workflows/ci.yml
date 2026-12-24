@@ -12,10 +12,10 @@ jobs:
       - run: python -m pytest -q
       # The tests run from the source tree; the image installs the wheel. Content
       # files missing from it would load in tests and fail in the image.
-      - name: wheel ships the detection catalog and the playbooks
+      - name: the wheel holds every package file
         run: |
           pip wheel --no-deps -w dist .
-          python -c "import sys, zipfile, glob; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); missing = [f for f in ('agentxdr/detect/catalog.yaml', 'agentxdr/respond/playbooks.yaml') if f not in names]; sys.exit(f'missing from wheel: {missing}' if missing else 0)"
+          python scripts/check-wheel.py dist/*.whl
   # C3.5: the whole suite with AgentXDR alone. scripts/zero-siblings.sh runs it in a
   # network namespace that has only loopback, with AGENTXDR_ZERO_SIBLINGS=1, so
   # tests/conftest.py refuses to start if it is not the whole suite, or if a broker,

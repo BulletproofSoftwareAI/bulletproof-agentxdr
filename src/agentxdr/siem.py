@@ -35,7 +35,7 @@ import httpx
 
 from . import __version__
 from .alerts import room_for_notice
-from .config import SettingError
+from .config import SettingError, _named
 
 #: OTLP severity numbers (logs data model): INFO, WARN, ERROR.
 OTLP_SEVERITY = {"low": 9, "medium": 13, "high": 17}
@@ -79,15 +79,15 @@ def parse_otlp_headers(value: Optional[str]) -> dict[str, str]:
         key, sep, val = item.partition("=")
         key = key.strip(" \t")
         if not sep or not _HEADER_NAME.fullmatch(key):
-            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS must be key=value pairs separated by commas")
+            raise SiemConfigError(f"{_named('SIEM_OTLP_HEADERS')} must be key=value pairs separated by commas")
         if key.lower() in _RESERVED_HEADERS or key.lower() in {k.lower() for k in out}:
-            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS names a header twice or one the exporter sets")
+            raise SiemConfigError(f"{_named('SIEM_OTLP_HEADERS')} names a header twice or one the exporter sets")
         try:
             val = unquote(val.strip(" \t"), errors="strict")
         except UnicodeDecodeError as err:
-            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values must be ASCII") from err
+            raise SiemConfigError(f"{_named('SIEM_OTLP_HEADERS')} values must be ASCII") from err
         if not _HEADER_VALUE.fullmatch(val):
-            raise SiemConfigError("AGENTXDR_SIEM_OTLP_HEADERS values must be visible ASCII "
+            raise SiemConfigError(f"{_named('SIEM_OTLP_HEADERS')} values must be visible ASCII "
                                   "(no control characters or line breaks)")
         out[key] = val
     return out
@@ -96,7 +96,7 @@ def parse_otlp_headers(value: Optional[str]) -> dict[str, str]:
 def check_otlp_url(url: Optional[str]) -> Optional[str]:
     if not url:
         return None
-    bad = SiemConfigError("AGENTXDR_SIEM_OTLP_URL must be an http(s) URL, e.g. http://collector:4318/v1/logs")
+    bad = SiemConfigError(f"{_named('SIEM_OTLP_URL')} must be an http(s) URL, e.g. http://collector:4318/v1/logs")
     if _CONTROL.search(url):
         raise bad
     try:
@@ -124,7 +124,7 @@ class SyslogTarget:
 def parse_syslog_url(url: Optional[str]) -> Optional[SyslogTarget]:
     if not url:
         return None
-    bad = SiemConfigError("AGENTXDR_SIEM_SYSLOG_URL must be udp://, tcp:// or tls://host[:port]")
+    bad = SiemConfigError(f"{_named('SIEM_SYSLOG_URL')} must be udp://, tcp:// or tls://host[:port]")
     if _CONTROL.search(url):
         raise bad
     try:
@@ -141,7 +141,7 @@ def parse_syslog_url(url: Optional[str]) -> Optional[SyslogTarget]:
 def parse_facility(value: Optional[str]) -> int:
     name = (value or "local0").strip().lower()
     if name not in SYSLOG_FACILITIES:
-        raise SiemConfigError(f"AGENTXDR_SIEM_SYSLOG_FACILITY must be one of {sorted(SYSLOG_FACILITIES)}")
+        raise SiemConfigError(f"{_named('SIEM_SYSLOG_FACILITY')} must be one of {sorted(SYSLOG_FACILITIES)}")
     return SYSLOG_FACILITIES[name]
 
 
@@ -150,7 +150,7 @@ def tls_context(ca_file: Optional[str]) -> ssl.SSLContext:
     try:
         return ssl.create_default_context(cafile=ca_file)
     except (OSError, ssl.SSLError, ValueError) as err:
-        raise SiemConfigError("AGENTXDR_SIEM_SYSLOG_CA_FILE is not a readable CA bundle") from err
+        raise SiemConfigError(f"{_named('SIEM_SYSLOG_CA_FILE')} is not a readable CA bundle") from err
 
 
 def _ascii_token(value: str, limit: int) -> str:

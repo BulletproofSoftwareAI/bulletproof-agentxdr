@@ -17,14 +17,14 @@ from typing import Any, Optional
 
 import httpx
 
-from .config import SettingError
+from .config import SettingError, _named
 
 RANK = {"low": 0, "medium": 1, "high": 2}
 
 
 def check_threshold(value: str) -> str:
     if value not in RANK:
-        raise SettingError(f"AGENTXDR_ALERT_THRESHOLD must be low, medium or high, not {value!r}")
+        raise SettingError(f"{_named('ALERT_THRESHOLD')} must be low, medium or high, not {value!r}")
     return value
 
 

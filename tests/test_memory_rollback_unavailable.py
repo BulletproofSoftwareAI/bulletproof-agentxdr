@@ -114,6 +114,12 @@ def test_the_routes_say_so_after_the_role_check(tmp_path):
     assert calls == []
 
 
+def test_the_playbooks_answer_does_not_name_a_memory_link(tmp_path):
+    c, t = _node(tmp_path, [])
+    doc = c.get("/v1/playbooks", headers=_head(t["auditor"])).json()
+    assert "memory_link" not in doc and doc["playbooks"] and "containment_link" in doc
+
+
 def test_health_says_off_and_stays_ok(tmp_path):
     c, _ = _node(tmp_path, [])
     doc = c.get("/health").json()

@@ -104,7 +104,24 @@ def test_compose_environment_keeps_its_listed_entries():
             "AGENTXDR_JUDGE_URL", "AGENTXDR_JUDGE_MODEL", "AGENTXDR_BROKER_URL", "AGENTXDR_BROKER_TOKEN",
             "AGENTXDR_BROKER_CONTAIN_TOKEN", "AGENTXDR_COMPOSE_MODE", "AGENTXDR_COMPOSE_OLD_MODE", "AGENTXDR_ROUTER_URL", "AGENTXDR_ROUTER_TOKEN",
             "AGENTXDR_ALERT_THRESHOLD", "AGENTXDR_ALERT_WEBHOOK", "AGENTXDR_ALERT_WEBHOOK_TOKEN",
-            "AGENTXDR_MEMGRAPH_URI"}
+            "AGENTXDR_MEMGRAPH_URI", "AGENTDR_MEMGRAPH_URI"}
+
+
+def test_compose_hides_no_old_name_behind_a_default(monkeypatch):
+    # An entry with a default of its own always reaches the container, so the app never looked
+    # at the pre-0.4.0 name in the settings file. Empty = the old name, then the app's default.
+    from agentxdr.config import Config
+    for svc in _compose_services():
+        for name in ("AGENTDR_JUDGE_MODEL", "AGENTDR_ALERT_THRESHOLD"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in svc["environment"].items():  # as Compose fills it in when nothing is set
+            monkeypatch.setenv(name, re.sub(r"\$\{\w+:-([^}]*)\}", r"\1", value))
+        cfg = Config.from_env()
+        assert (cfg.judge_model, cfg.alert_threshold) == ("llama3.2", "high")
+        monkeypatch.setenv("AGENTDR_JUDGE_MODEL", "old-name")
+        monkeypatch.setenv("AGENTDR_ALERT_THRESHOLD", "low")
+        cfg = Config.from_env()
+        assert (cfg.judge_model, cfg.alert_threshold) == ("old-name", "low")
 
 
 def test_an_empty_setting_falls_back_to_the_old_name_then_the_default(monkeypatch):
@@ -181,11 +198,51 @@ def test_install_refuses_a_multi_line_path_setting(tmp_path):
     assert "more than one line" in r.stderr
 
 
+def _probe(cwd, data, tokens=None):
+    """What the installer's probe prints for these settings, run in ``cwd``: (data folder, tokens file)."""
+    import os
+    import subprocess
+    probe = (ROOT / "install.sh").read_text().split("NODE_PATHS='", 1)[1].split("'\n", 1)[0]
+    env = {"PATH": os.environ["PATH"], "AGENTXDR_DATA_DIR": str(data), **({"AGENTXDR_TOKENS_FILE": str(tokens)} if tokens else {})}
+    r = subprocess.run(["sh", "-c", probe], cwd=cwd, capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and not r.stderr, r.stderr
+    return tuple(r.stdout.splitlines())
+
+
 def test_install_follows_symlinks_inside_the_container(tmp_path):
-    # The probe resolves paths where the app runs, so a symlink out of the volume is caught.
-    script = (ROOT / "install.sh").read_text()
-    probe = script.split("NODE_PATHS='", 1)[1].split("'\n", 1)[0]
-    assert 'readlink -f -- "$d"' in probe and 'readlink -f -- "$t"' in probe
+    # The probe resolves paths where the app runs, so a symlink out of the volume is caught,
+    # also when folders behind it, or its own target, are not there yet.
+    base = tmp_path.resolve()
+    vol, out = base / "vol", base / "out"
+    vol.mkdir(); out.mkdir()
+    (vol / "export").symlink_to(out)
+    (vol / "later").symlink_to(out / "not" / "yet")
+    (vol / "up").symlink_to("../out/new")
+    (vol / "here").symlink_to("node")
+    (vol / "chain").symlink_to("later")
+    for given, want in (("export", out), ("export/new", out / "new"), ("export/new/deep", out / "new" / "deep"),
+                        ("later", out / "not" / "yet"), ("later/", out / "not" / "yet"), ("later/x", out / "not" / "yet" / "x"),
+                        ("chain/x", out / "not" / "yet" / "x"), ("up/x", out / "new" / "x"), ("here/x", vol / "node" / "x"),
+                        ("new/node", vol / "new" / "node"), ("", vol), ("with space/x", vol / "with space" / "x")):
+        assert _probe(base, f"{vol}/{given}") == (str(want), str(want / "tokens.yaml")), given
+        assert _probe(base, vol, f"{vol}/{given}/t.yaml") == (str(vol), str(want / "t.yaml")), given
+
+
+def test_install_resolves_a_relative_path_through_a_missing_folder(tmp_path):
+    base = tmp_path.resolve()
+    (base / "app").mkdir(); (base / "data").mkdir()
+    assert _probe(base / "app", "../data/new/node") == (f"{base}/data/new/node", f"{base}/data/new/node/tokens.yaml")
+    assert _probe(base / "app", "node/new")[0] == f"{base}/app/node/new"
+    assert _probe(base, "/") == ("/", "/tokens.yaml")  # not empty, which has a message of its own
+
+
+def test_install_refuses_a_loop_of_links(tmp_path):
+    (tmp_path / "a").symlink_to("b")
+    (tmp_path / "b").symlink_to("a")
+    said = _probe(tmp_path, tmp_path / "a" / "x")
+    assert all(s.startswith("a loop of links at ") for s in said)  # not a path under /data: refused
+    r = _path_check(tmp_path, {"AGENTXDR_DATA_DIR": str(tmp_path / "a" / "x")})
+    assert r.returncode == 1 and "a loop of links" in r.stderr
 
 
 def test_install_creates_missing_tokens_for_an_existing_node():
@@ -205,6 +262,7 @@ def test_compose_keeps_memgraph_off_for_the_stock_image():
     # The stock image has no neo4j driver, so a Memgraph URI from .env must not reach it.
     for svc in _compose_services():
         assert svc["environment"]["AGENTXDR_MEMGRAPH_URI"] == ""
+        assert svc["environment"].get("AGENTDR_MEMGRAPH_URI") == ""  # the pre-0.4.0 name does the same
 
 
 DOCKER_STUB = '''#!{python}
@@ -251,7 +309,7 @@ sys.exit(subprocess.run(["sh", "-c", to_fake(args[1]), *map(to_fake, args[2:])],
 '''
 
 
-def _install(tmp_path, *args, data=None, settings=None, check_fails=False, pull_fails=False):
+def _install(tmp_path, *args, data=None, settings=None, check_fails=False, pull_fails=False, home=None):
     """Runs install.sh end to end against stub `docker` and `curl`; the volume is ``data``."""
     import json
     import os
@@ -269,7 +327,7 @@ def _install(tmp_path, *args, data=None, settings=None, check_fails=False, pull_
     log = tmp_path / "docker.log"
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTXDR_", "AGENTDR_"))}
     env = {**clean, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path),
-           "AGENTXDR_HOME": str(tmp_path / "home"), "AGENTXDR_SKIP_VERIFY": "1",
+           "AGENTXDR_HOME": str(home or tmp_path / "home"), "AGENTXDR_SKIP_VERIFY": "1",
            "FAKE_DATA": str(data), "FAKE_LOG": str(log), "PYTHONPATH": str(ROOT / "src"),
            "FAKE_SETTINGS": json.dumps(settings or {}), **({"FAKE_CHECK_FAILS": "1"} if check_fails else {}),
            **({"FAKE_PULL_FAILS": "1"} if pull_fails else {})}
@@ -335,7 +393,10 @@ BOTH_SHADOW = {"AGENTXDR_COMPOSE_MODE": "shadow", "AGENTXDR_MODE": "shadow"}
 @pytest.mark.parametrize("line,name", [
     ("AGENTXDR_MODE=enforce", "AGENTXDR_MODE"), ("AGENTDR_MODE=enforce", "AGENTDR_MODE"),
     ('export AGENTXDR_MODE = "Enforce"  # since May', "AGENTXDR_MODE"), ("AGENTXDR_MODE='enforce'\r", "AGENTXDR_MODE"),
-    ("AGENTXDR_MODE=shadow\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE")])
+    ("AGENTXDR_MODE=shadow\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE"),
+    ("AGENTXDR_MODE=shadow\nexport AGENTXDR_MODE=enforce", "AGENTXDR_MODE"),
+    ("NOTE=it's\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE"), ("# it's\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE"),
+    ("NOTE='a\nb'\nAGENTXDR_MODE=enforce", "AGENTXDR_MODE"), ('NOTE="a\\\\"\nAGENTXDR_MODE=enforce', "AGENTXDR_MODE")])
 def test_install_stops_on_a_mode_in_the_settings_file_that_compose_hides(tmp_path, line, name):
     # The override and the front of the command both say shadow, so the node never hears of enforce.
     data, home = _existing_node(tmp_path)
@@ -349,7 +410,10 @@ def test_install_stops_on_a_mode_in_the_settings_file_that_compose_hides(tmp_pat
 
 @pytest.mark.parametrize("text", ["", "AGENTXDR_MODE=shadow\n", "AGENTXDR_MODE=\n", "# AGENTXDR_MODE=enforce\n",
                                   "AGENTXDR_MODE=${ELSEWHERE}\n", "MY_AGENTXDR_MODE=enforce\n",
-                                  "AGENTXDR_MODE=enforce\nAGENTXDR_MODE=shadow\n"])
+                                  "AGENTXDR_MODE=enforce\nAGENTXDR_MODE=shadow\n",
+                                  "export AGENTXDR_MODE=enforce\nAGENTXDR_MODE=shadow\n",
+                                  "NOTE='first\nAGENTXDR_MODE=enforce\nlast'\n",
+                                  'NOTE = "a \\" b\nAGENTXDR_MODE=enforce\n"\n'])
 def test_install_goes_on_when_the_settings_file_names_no_other_mode(tmp_path, text):
     data, home = _existing_node(tmp_path)
     (home / ("." + "env")).write_text(text)
@@ -362,6 +426,55 @@ def test_install_stops_on_a_setting_only_the_start_checks(tmp_path):
     r, log = _install(tmp_path, data=data, settings={"AGENTXDR_ALERT_THRESHOLD": "loud"})
     assert r.returncode == 1 and "AGENTXDR_ALERT_THRESHOLD must be low, medium or high" in r.stderr
     assert not [l for l in log.splitlines() if l.startswith("up")]
+
+
+@pytest.mark.parametrize("case", ["a file links off the volume", "the tokens folder is a mount of its own"])
+def test_install_stops_on_a_state_file_off_the_volume_before_the_running_node_is_replaced(tmp_path, case):
+    # The path check looks at two paths only. The node refuses these at its start, which would
+    # be after the old version was taken down.
+    data, home = _existing_node(tmp_path)
+    settings = {"AGENTXDR_STATE_ROOT": str(data), "AGENTXDR_DATA_DIR": str(data)}
+    r, log = _install(tmp_path, data=data, settings=settings)
+    assert r.returncode == 0 and "up -d" in log, r.stderr  # negative control
+    (tmp_path / "docker.log").unlink()
+    (home / "compose.yaml").write_text("# the old version's file\n")
+    if case == "a file links off the volume":
+        (data / "ledger.db").symlink_to(tmp_path / "ledger.db")
+        said = "the ledger resolves to"
+    else:  # /dev is a mount of its own on every system the tests run on
+        (data / "dev").symlink_to("/dev")
+        settings["AGENTXDR_TOKENS_FILE"] = str(data / "dev" / "tokens.yaml")
+        said = "the tokens file resolves to /dev/tokens.yaml"
+    r, log = _install(tmp_path, data=data, settings=settings)
+    assert r.returncode == 1 and f"error: {said}" in r.stderr and "nothing was changed" in r.stderr, r.stderr
+    assert not [l for l in log.splitlines() if l.startswith("up")], log
+    assert (home / "compose.yaml").read_text() == "# the old version's file\n"
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0, reason="root can write anywhere")
+@pytest.mark.parametrize("case", ["no folder can be made", "the folder is a file", "the folder", "the compose file"])
+def test_install_says_when_its_folder_cannot_be_written(tmp_path, case):
+    home = tmp_path / "home"
+    locked = {"no folder can be made": tmp_path / "locked", "the folder is a file": home, "the folder": home,
+              "the compose file": home / "compose.yaml"}[case]
+    if case == "no folder can be made":
+        locked.mkdir()
+        home = locked / "home"
+    elif case == "the folder is a file":
+        home.write_text("")
+    else:
+        home.mkdir()
+    if case == "the compose file":
+        locked.write_text("# the old version's file\n")
+    mode = locked.stat().st_mode
+    locked.chmod(0o500 if locked.is_dir() else 0o400)
+    try:
+        r, log = _install(tmp_path, home=home)
+    finally:
+        locked.chmod(mode)
+    assert r.returncode == 1 and log == "", (r.stderr, log)
+    last = r.stderr.strip().splitlines()[-1]
+    assert last.startswith("install.sh: cannot ") and str(home) in last and last.endswith("Nothing was changed."), r.stderr
 
 
 def test_a_first_install_on_two_modes_leaves_no_compose_file(tmp_path):

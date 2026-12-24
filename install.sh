@@ -68,8 +68,13 @@ case "$CMAJ$CMIN" in *[!0-9]*|'') die "cannot read the docker compose version ($
 [ "$CMAJ" -gt 2 ] || { [ "$CMAJ" -eq 2 ] && [ "$CMIN" -ge 24 ]; } \
   || die "docker compose $CV is too old: 2.24 or later is needed"
 
-mkdir -p "$HOME_DIR"
-cd "$HOME_DIR"
+if ! { mkdir -p "$HOME_DIR" && cd "$HOME_DIR"; }; then
+  die "cannot make or open the folder $HOME_DIR; set AGENTXDR_HOME to a folder you can write to. Nothing was changed."
+fi
+if [ -e compose.yaml ]; then W=compose.yaml; else W=.; fi
+if [ ! -r "$W" ] || [ ! -w "$W" ]; then
+  die "cannot write compose.yaml in $HOME_DIR; make it writable for you, or set AGENTXDR_HOME to another folder. Nothing was changed."
+fi
 # Until the new image has accepted the settings, every exit puts the old compose file back (its
 # content only: a link stays a link).
 OLD=
@@ -103,18 +108,20 @@ services:
       # The stock image has no Memgraph driver: a URI from .env would stop it at startup.
       # To use Memgraph, build with the memgraph extra and override this in compose.override.yaml.
       AGENTXDR_MEMGRAPH_URI: ""
+      AGENTDR_MEMGRAPH_URI: ""
       # The mode in front of the compose command (AGENTXDR_MODE=shadow docker compose up). Not
       # named AGENTXDR_MODE here: that entry would hide the mode of an env_file, even when empty.
       AGENTXDR_COMPOSE_MODE: ${AGENTXDR_MODE:-}
       AGENTXDR_COMPOSE_OLD_MODE: ${AGENTDR_MODE:-}
       AGENTXDR_JUDGE_URL: ${AGENTXDR_JUDGE_URL:-}
-      AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-llama3.2}
+      # Empty = the app's own default. A default written here would hide the pre-0.4.0 name in .env.
+      AGENTXDR_JUDGE_MODEL: ${AGENTXDR_JUDGE_MODEL:-}
       AGENTXDR_BROKER_URL: ${AGENTXDR_BROKER_URL:-}
       AGENTXDR_BROKER_TOKEN: ${AGENTXDR_BROKER_TOKEN:-}
       AGENTXDR_BROKER_CONTAIN_TOKEN: ${AGENTXDR_BROKER_CONTAIN_TOKEN:-}
       AGENTXDR_ROUTER_URL: ${AGENTXDR_ROUTER_URL:-}
       AGENTXDR_ROUTER_TOKEN: ${AGENTXDR_ROUTER_TOKEN:-}
-      AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-high}
+      AGENTXDR_ALERT_THRESHOLD: ${AGENTXDR_ALERT_THRESHOLD:-}
       AGENTXDR_ALERT_WEBHOOK: ${AGENTXDR_ALERT_WEBHOOK:-}
       AGENTXDR_ALERT_WEBHOOK_TOKEN: ${AGENTXDR_ALERT_WEBHOOK_TOKEN:-}
     read_only: true
@@ -149,8 +156,27 @@ fi
 # relative paths inside the container, and refuse anything that does not land under /data.
 # The raw values are checked for a line break inside the probe (exit 3), before any command
 # substitution could strip a trailing one: the app would use the path with it.
+# real() resolves the longest part of a path that exists and appends the rest as written; a link
+# to a folder that is not there yet is followed too.
 # shellcheck disable=SC2016 # expanded by the probe's own shell, in the container
-NODE_PATHS='d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}; n=$(printf "\n."); case "$d$t" in *"${n%.}"*) exit 3 ;; esac; [ -z "$d" ] || d=$(readlink -f -- "$d" 2>/dev/null || printf %s "$d"); t=$(readlink -f -- "$t" 2>/dev/null || printf %s "$t"); printf "%s\n%s\n" "$d" "$t"'
+NODE_PATHS='real() {
+  p=$1; rest=; i=0
+  while :; do
+    while [ "$p" != / ] && [ "$p" != "${p%/}" ]; do p=${p%/}; done
+    [ ! -e "$p" ] || break
+    i=$((i + 1)); [ "$i" -le 200 ] || { printf "a loop of links at %s" "$1"; return; }
+    if [ -L "$p" ]; then
+      l=$(readlink -- "$p")
+      case $l in /*) p=$l ;; *) p=$(dirname -- "$p")/$l ;; esac
+    else
+      rest=/$(basename -- "$p")$rest; p=$(dirname -- "$p")
+    fi
+  done
+  p=$(readlink -f -- "$p"); p=${p%/}$rest; printf %s "${p:-/}"
+}
+d=${AGENTXDR_DATA_DIR:-${AGENTDR_DATA_DIR:-}}; t=${AGENTXDR_TOKENS_FILE:-${AGENTDR_TOKENS_FILE:-${d:-.agentxdr}/tokens.yaml}}
+n=$(printf "\n."); case "$d$t" in *"${n%.}"*) exit 3 ;; esac
+[ -z "$d" ] || d=$(real "$d"); t=$(real "$t"); printf "%s\n%s\n" "$d" "$t"'
 rc=0
 CUR=$(docker compose run --rm --no-deps -T --entrypoint sh agentxdr -c "$NODE_PATHS") || rc=$?
 [ "$rc" != 3 ] \
@@ -166,8 +192,25 @@ on_volume "$T" || die "AGENTXDR_TOKENS_FILE resolves to '$T', which is not on th
 # END path-check
 # Ask the new image whether the node would start with these settings, before the running one
 # is replaced. A check that cannot run stops nothing. The mode lines of .env go along (no other
-# line): Compose hides them from the node when an override and the shell both name a mode.
-FILE_MODES=$(grep -E '^[[:space:]]*(export[[:space:]]+)?AGENT(XDR|DR)_MODE[[:space:]]*=' .env 2>/dev/null) || FILE_MODES=
+# line): Compose hides them from the node when an override and the shell both name a mode. As in
+# Compose, a quoted value may run over several lines, and a line inside it is not a setting.
+# shellcheck disable=SC2016 # awk's own $0
+MODE_LINES='{
+  s = $0
+  while (1) {
+    if (q == "") {
+      if (s ~ /^[ \t]*#/ || !match(s, /^[^=:]*[=:][ \t]*/)) next
+      if (s ~ /^[ \t]*(export[ \t]+)?AGENT(XDR|DR)_MODE[ \t]*=/) print s
+      s = substr(s, RLENGTH + 1); q = substr(s, 1, 1)
+      if (q != "\"" && q != "\047") { q = ""; next }
+      s = substr(s, 2)
+    }
+    for (i = 1; i <= length(s) && substr(s, i, 1) != q; i++) if (substr(s, i, 1) == "\\") i++
+    if (i > length(s)) next
+    s = substr(s, i + 1); q = ""
+  }
+}'
+FILE_MODES=$(awk "$MODE_LINES" .env 2>/dev/null) || FILE_MODES=
 rc=0
 WHY=$(docker compose run --rm --no-deps -T --entrypoint python agentxdr -c '
 import sys
@@ -175,14 +218,16 @@ from agentxdr.config import WHERE_TO_CHANGE, Config, SettingError
 from agentxdr.server import check_settings
 try:
     config = Config.from_env()
+    config.check_state_paths()
     check_settings(config)
-    for name, value in dict(line.split("=", 1) for line in sys.argv[1].splitlines()).items():
-        name, value = name.split()[-1], value.split(" #")[0].strip(" \t\r\"\x27").lower()
+    modes = (line.split("=", 1) for line in sys.argv[1].splitlines())
+    for name, value in {name.split()[-1]: value for name, value in modes}.items():
+        value = value.split(" #")[0].strip(" \t\r\"\x27").lower()
         if value in ("shadow", "enforce") and value != config.mode:
             raise SettingError(f"two different modes: {name} is {value} (in .env), and the node would run in {config.mode}, "
                                "as compose.override.yaml and your shell say. Name the mode in only one of these places")
-except SettingError as exc:
-    print(f"error: {exc}. {WHERE_TO_CHANGE}")
+except ValueError as exc:  # a refused setting, or a state file that would not be on the volume
+    print(f"error: {str(exc).rstrip(chr(46))}. {WHERE_TO_CHANGE}")
     sys.exit(3)
 ' "$FILE_MODES" 2>/dev/null) || rc=$?
 if [ "$rc" = 3 ]; then

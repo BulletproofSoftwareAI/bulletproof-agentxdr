@@ -61,10 +61,12 @@ need care:
   `/data`: anywhere else the node key, tokens and ledger are lost when the container is
   replaced. `install.sh` refuses to go on, and the node itself refuses to start: the
   image sets `AGENTXDR_STATE_ROOT=/data`, and every state file must resolve under it,
-  on that mount (symlinks followed).
+  on that mount (symlinks followed). `install.sh` asks the new version for both
+  checks before it replaces a running node.
 - The `AGENTXDR_MEMGRAPH_*` settings need the `memgraph` extra, which the standalone image
-  does not install; its compose file keeps `AGENTXDR_MEMGRAPH_URI` empty. With your own
-  image, set it in a `compose.override.yaml`.
+  does not install; its compose file keeps `AGENTXDR_MEMGRAPH_URI` and the old
+  `AGENTDR_MEMGRAPH_URI` empty, whatever `.env` says. With your own image, set
+  `AGENTXDR_MEMGRAPH_URI` in a `compose.override.yaml`.
 - `AGENTXDR_SIEM_SYSLOG_CA_FILE` is a path inside the container. Mount the bundle
   read-only, for example `- ./syslog-ca.pem:/run/syslog-ca.pem:ro` under `volumes:` in a
   `compose.override.yaml`, and set the setting to `/run/syslog-ca.pem`.
@@ -72,8 +74,8 @@ need care:
 From the first release after 0.4.5, AgentXDR refuses to start when `AGENTXDR_MODE` is
 anything but `shadow` or `enforce` (case and spaces don't matter), so a typo can't leave it
 in shadow while you think it enforces. With any version, check the `mode` that `/health`
-reports after a change. At every start `agentxdr serve`, which the container runs,
-logs one line with the mode and the places it came from, for example `mode: enforce, from AGENTXDR_MODE (in this node's environment)`.
+reports after a change. At every start the node (`agentxdr serve`, which the container runs, or
+`agentxdr.server:build_app` as a Uvicorn factory) logs one line with the mode and the places it came from, for example `mode: enforce, from AGENTXDR_MODE (in this node's environment)`.
 
 A refused setting is one `error:` line that names the setting, what is allowed and where to
 change it. A container restarts until the setting is right, so look in `docker compose logs`
@@ -90,10 +92,10 @@ when the node does not answer after a change.
 | `AGENTXDR_MEMORY_ROLLBACK` | unset | memory rollback is not available in this version: leave it unset or `off`. Any other value is refused at startup |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
-| `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed |
+| `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed, 0 or more |
 | `AGENTXDR_JUDGE_URL` | — (judge off) | Ollama base URL for the tier-3 judge, e.g. `http://127.0.0.1:11434` |
 | `AGENTXDR_JUDGE_MODEL` | `llama3.2` | model the judge calls |
-| `AGENTXDR_JUDGE_TIMEOUT_S` | `20` | seconds for all judge calls of one step together; what is not judged by then is recorded and counted (fail-open) |
+| `AGENTXDR_JUDGE_TIMEOUT_S` | `20` | seconds for all judge calls of one step together, 0 or more; what is not judged by then is recorded and counted (fail-open) |
 | `AGENTXDR_JUDGE_NUM_CTX` | `8192` | context in tokens that the judge asks Ollama for, from 1024 to 1048576; lower it on a small machine: text that does not fit is then not judged, and recorded |
 | `AGENTXDR_MEMGRAPH_URI` | — (in-memory) | Bolt URL of a shared Memgraph; needs the `memgraph` extra, from a checkout: `pip install '.[memgraph]'` |
 | `AGENTXDR_MEMGRAPH_USER` / `_PASSWORD` | — | Memgraph auth, if enabled |

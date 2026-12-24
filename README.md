@@ -5,8 +5,8 @@ Formerly AgentDR (renamed 2026-12-11: AgentXDR = agent extended detection and re
 ![bulletproof-agentxdr — overview](docs/media/infographic.png)
 
 > 📺 **Media:** a generated slide deck, explainer video, and briefing document live in
-> [`media/`](media/). They and the overview image above describe version 0.4.5; this README and
-> [CHANGELOG.md](CHANGELOG.md) are current.
+> [`media/`](media/). The deck, the video and the overview image above describe version 0.4.5, the
+> briefing document 0.5.1; this README and [CHANGELOG.md](CHANGELOG.md) are current.
 
 The agent detection-and-response control plane (AIEM + ADR) for the Bulletproof
 suite — it records every agent interaction as structured, identity-bound,
@@ -141,7 +141,7 @@ the reason, when it is missing. CI runs:
 
 | Job | What |
 | --- | --- |
-| `test` | the suite, and that the wheel ships the detection catalog and playbooks |
+| `test` | the suite, and that the wheel holds every package file |
 | `zero-siblings` | the whole suite with AgentXDR alone (`bash scripts/zero-siblings.sh -q -rs`, Linux with sudo): no sibling setting, package, interface, route off the host or default port, and every sibling test skipped with a reason; then two negative controls that must stop it |
 | `console-browser` | the console in Chromium at 1440 and 400 px |
 | `contain-e2e` | containment against two pinned authz-broker commits |

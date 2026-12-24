@@ -49,6 +49,8 @@ _NO_ROLLBACK_GRANT = re.compile(r'AccessDenied: principal "[^"\n]{0,200}" has no
 MAX_ID_LEN = 128
 #: Most ids kept from any one list in a bridge answer (a rollback takes at most 1000).
 MAX_IDS = 1000
+#: The ids the bridge takes: a decimal number or a UUID. One other id makes it refuse the whole retire.
+MEMORY_ID = re.compile(r"[0-9]+|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 DEFAULT_TIMEOUT_S = 5.0
 
 
@@ -117,6 +119,18 @@ def clean_ids(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [i for i in (clean_id(v) for v in value[:MAX_IDS]) if i is not None]
+
+
+def is_id_list(value: Any) -> bool:
+    """True for a list of at most MAX_IDS ids, each one usable: nothing :func:`clean_ids` would drop."""
+    return (isinstance(value, list) and len(value) <= MAX_IDS
+            and all(clean_id(v) is not None and MEMORY_ID.fullmatch(v) for v in value))
+
+
+def split_ids(ids: Sequence[Any]) -> tuple[list[str], list[Any]]:
+    """The ids of a step the bridge takes, and the ones it does not; both in order."""
+    usable = [i for i in ids if isinstance(i, str) and MEMORY_ID.fullmatch(i)]
+    return usable, [i for i in ids if not (isinstance(i, str) and MEMORY_ID.fullmatch(i))]
 
 
 def clean_copies(value: Any) -> dict[str, int]:
@@ -193,11 +207,12 @@ class MemoryRollback:
     def undo(self, rollback_id: str, *, actor: str) -> dict[str, Any]:
         """Restore the id set one retire took. 404 (NotFound): unknown, or already undone.
 
-        A 200 must carry the ``restored`` list (and ``incomplete``, when present, a list);
-        anything else raises, so the rollback stays held and can be undone again."""
+        A 200 must carry the ``restored`` list (and ``incomplete``, when present, a list), and
+        every entry must be an id: a dropped one could be an id still retired. Anything else
+        raises, so the rollback stays held and can be undone again."""
         doc = self._call({"operation": "undo", "rollback_id": rollback_id, "actor": actor})
-        if not isinstance(doc.get("restored"), list) or not isinstance(doc.get("incomplete", []), list):
-            raise ValueError("memory bridge answered an undo with no restored list")
+        if not is_id_list(doc.get("restored")) or not is_id_list(doc.get("incomplete", [])):
+            raise ValueError("memory bridge answered an undo with no usable restored or incomplete list")
         return doc
 
     def get(self, rollback_id: str) -> dict[str, Any]:

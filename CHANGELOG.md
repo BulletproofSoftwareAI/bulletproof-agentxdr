@@ -36,10 +36,24 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - Started as a Uvicorn factory (`agentxdr.server:build_app`), the node also logs its mode and warns about business units
   in enforce mode.
 
+Memory rollback, which is still not available in this version (#18):
+
+- A memory id that is not a decimal number or a UUID no longer makes the memory server refuse the whole retire. The other
+  ids are retired, and the result names the ones left out in `unsupported_ids`. Such a step is still recorded and checked.
+- A retire that was first sent from the retry queue gets its one follow-up when the bridge answers that it is incomplete.
+- Undoing a rollback cancels only the retry owed for that rollback, not the narrower retire that replaced it.
+- An undo answer with an entry that is not a memory id is a failed undo: the rollback stays held and can be undone again.
+- After an undo that left some memories retired, the list and the console show how many, also after a restart.
+
 ### Changed
 
 - CI checks that the built wheel holds every package file (`scripts/check-wheel.py`). Until now it looked for two.
 - `media/system-overview.md` describes 0.5.1. The slide deck and the video still describe 0.4.5.
+
+### Tests
+
+- The tenant sweep also sends ids in headers, cookies and keyed bodies. It fails for a route input no probe sends, for a
+  route whose inputs it cannot see, and for a probe that does not reach its route. (#35)
 
 ## 0.5.1 — 2026-12-22 — the judge says what it did not see; decimal token counts
 

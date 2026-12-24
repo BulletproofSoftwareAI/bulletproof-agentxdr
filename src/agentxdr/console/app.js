@@ -582,12 +582,24 @@ function renderHolds(d) {
   }
 }
 
+// What an undo left retired; empty for a complete one, and for anything else.
+function stillRetired(o) {
+  return o.outcome === 'undone' && Array.isArray(o.incomplete) && o.incomplete.length
+    ? `, ${plural(o.incomplete.length, 'memory id')} still retired (undo again to finish)` : '';
+}
+
+// The ids a rollback did not send, because the memory server does not take them.
+function leftOut(s) {
+  return Array.isArray(s.unsupported_ids) && s.unsupported_ids.length
+    ? `, ${plural(s.unsupported_ids.length, 'memory id')} left out (not a decimal number or a UUID)` : '';
+}
+
 function stepText(s) {
   const t = s.target || {};
   const target = t.agent_class ? ` ${t.agent_class}`
     : t.rollback_id ? ` ${t.rollback_id}`
       : Array.isArray(t.ids) ? ` ${plural(t.ids.length, 'memory id')}` : '';
-  return `${s.action}${target}: ${s.outcome}${Array.isArray(s.why) && s.why.length ? ` (${s.why.join(', ')})` : ''}`;
+  return `${s.action}${target}: ${s.outcome}${Array.isArray(s.why) && s.why.length ? ` (${s.why.join(', ')})` : ''}${leftOut(s)}${stillRetired(s)}`;
 }
 
 function renderResponses(d) {
@@ -633,6 +645,10 @@ function renderResponses(d) {
   }
 }
 
+function heldText(h) {
+  return h.partial ? 'part-way' : `${plural(h.retired_count, 'memory id')} ${h.undo_incomplete ? 'still ' : ''}retired`;
+}
+
 // Memory rollbacks this node made and holds (C2.4); Undo restores what one retired.
 function renderRollbacks(m) {
   const box = $('rollbacks');
@@ -643,7 +659,7 @@ function renderRollbacks(m) {
   if (m.memory_link && !m.held.length && !m.owed.length) box.append(el('p', 'muted', 'No memory rollback is held by this node.'));
   for (const h of m.held) {
     const row = el('div', 'crow');
-    row.append(el('code', null, h.rollback_id), pill(h.partial ? 'part-way' : `${plural(h.retired_count, 'memory id')} retired`, h.partial ? 'sev-medium' : 'sev-high'),
+    row.append(el('code', null, h.rollback_id), pill(heldText(h), h.partial ? 'sev-medium' : 'sev-high'),
                el('span', 'muted small', h.playbook || ''));
     const b = el('button', 'danger', 'Undo…');
     b.type = 'button';
@@ -752,7 +768,7 @@ async function submitRelease() {
       : await act('/v1/release', { agent_class: agentClass, step_up: stepUp });
     clearStepUp();
     $('release-dialog').close();
-    $(rollbackId ? 'rollbacks-msg' : 'responses-msg').textContent = `${rollbackId || r.agent_class}: ${r.outcome}.`;
+    $(rollbackId ? 'rollbacks-msg' : 'responses-msg').textContent = `${rollbackId || r.agent_class}: ${r.outcome}${stillRetired(r)}.`;
     load();
   } catch (err) {
     if (err instanceof StaleSession) return;

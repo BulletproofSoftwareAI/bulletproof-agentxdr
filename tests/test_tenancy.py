@@ -23,6 +23,7 @@ node's default plane, and with a new route that has no probe, the same sweep fai
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -34,12 +35,14 @@ import sys
 import time
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, get_args
 
 import httpx
 import pytest
 import yaml
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 import agentxdr.server as server_mod
 
@@ -182,6 +185,8 @@ class Probe:
     params: dict[str, str] = field(default_factory=dict)
     body: Any = None
     query: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    cookies: dict[str, str] = field(default_factory=dict)
     #: Ids of the OTHER tenant this probe names; the existence oracle swaps each for an id
     #: that exists nowhere and expects the same answer.
     foreign: tuple[str, ...] = ()
@@ -256,12 +261,40 @@ def _query_params(app, method: str, path: str) -> set[str]:
                 stack.extend(d.dependencies)
     return names
 
+
+#: How an input read past FastAPI's parameters (a raw ``Request``) is named: no probe can be
+#: shown to send it, so a route or dependency that takes one fails the sweep.
+RAW_REQUEST = "raw request"
+
+
+def _renamed(param) -> bool:
+    """True when FastAPI reads the parameter under a validation alias other than the name the
+    sweep knows it by."""
+    return getattr(param.field_info, "validation_alias", None) not in (None, param.alias or param.name)
+
+
+def _is_model(param) -> bool:
+    """True for a query, header or cookie parameter that is a pydantic model: FastAPI reads the
+    model's fields, not the parameter's name, so a probe cannot be matched to it by name."""
+    stack = [param.field_info.annotation]
+    while stack:
+        t = stack.pop()
+        if isinstance(t, type) and issubclass(t, BaseModel):
+            return True
+        stack.extend(get_args(t))
+    return False
+
+
 def _other_inputs(app, method: str, path: str) -> set[str]:
     """Every body, header (but the bearer token) and cookie input the route reads, its
-    dependencies' included: a route with any needs a probe that sends them."""
+    dependencies' included: a route with any needs a probe that sends them. A raw
+    ``Request`` counts too, except in scoped() and role(), which read only the bearer; so does
+    a plain Starlette route, whose handler gets nothing else, unless it is PUBLIC."""
     names = set()
     for r in app.routes:
         if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            if getattr(r, "dependant", None) is None and (method, path) not in PUBLIC:
+                names.add(RAW_REQUEST)
             stack = [r.dependant] if getattr(r, "dependant", None) else []
             while stack:
                 d = stack.pop()
@@ -269,8 +302,40 @@ def _other_inputs(app, method: str, path: str) -> set[str]:
                 names |= {f"header {p.alias or p.name}" for p in d.header_params
                           if (p.alias or p.name).lower() != "authorization"}
                 names |= {f"cookie {p.alias or p.name}" for p in d.cookie_params}
+                names |= {f"model {p.name}" for p in (*d.query_params, *d.header_params, *d.cookie_params)
+                          if _is_model(p)}
+                names |= {f"validation alias of {p.name}" for p in
+                          (*d.query_params, *d.header_params, *d.cookie_params, *d.body_params) if _renamed(p)}
+                if ((d.request_param_name or d.http_connection_param_name)
+                        and not (getattr(d.call, "__module__", "") == server_mod.__name__
+                                 and getattr(d.call, "__qualname__", "").startswith(("scoped.<locals>.", "role.<locals>.")))):
+                    names.add(RAW_REQUEST)
                 stack.extend(d.dependencies)
     return names
+
+
+def _keyed_body(app, method: str, path: str) -> bool:
+    """True when the route's JSON body is an object keyed by parameter name: it has more than
+    one body parameter (its dependencies' included), or one declared with ``embed``."""
+    params = {}
+    for r in app.routes:
+        if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or ()):
+            stack = [r.dependant] if getattr(r, "dependant", None) else []
+            while stack:
+                d = stack.pop()
+                params.update({p.alias or p.name: p for p in d.body_params})
+                stack.extend(d.dependencies)
+    return len(params) > 1 or any(getattr(p.field_info, "embed", None) for p in params.values())
+
+
+def _sent_inputs(probe: Probe, keyed_body: bool) -> set[str]:
+    """The header, cookie and body inputs ``probe`` sends, named as :func:`_other_inputs` names
+    them (header names in lower case: they match in any case). A body that is one parameter's
+    value counts as ``body *``; what a probe puts in it is its author's to choose."""
+    body = set()
+    if probe.body is not None:
+        body = {f"body {k}" for k in probe.body} if keyed_body and isinstance(probe.body, dict) else {"body *"}
+    return {f"header {h.lower()}" for h in probe.headers} | {f"cookie {c}" for c in probe.cookies} | body
 
 
 #: Routes whose answer must show the caller's own data (the non-vacuity check).
@@ -373,7 +438,10 @@ def _call(client: TestClient, me: Seed, method: str, path: str, probe: Probe):
     url = path.format(**probe.params)
     if probe.query:
         url += "?" + probe.query
-    kw: dict[str, Any] = {"headers": H(me.token)}
+    headers = {**probe.headers, **H(me.token)}
+    if probe.cookies:  # on this request only: the client keeps no jar between probes
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in probe.cookies.items())
+    kw: dict[str, Any] = {"headers": headers}
     if probe.body is not None:
         kw["json"] = probe.body
     return client.request(method, url, **kw)
@@ -424,7 +492,47 @@ def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:
     return failures
 
 
+class _Handlers:
+    """Lists the routes whose own handler is called, past validation, its dependencies and the
+    middleware, while the ``with`` block runs."""
+
+    def __init__(self, app):
+        self.ran: list[Any] = []
+        self._routes = [r for r in app.routes if getattr(r, "dependant", None)]
+        self._calls = [r.dependant.call for r in self._routes]
+        self.paths = {(m, r.path) for r in self._routes for m in r.methods}
+
+    def __enter__(self):
+        for r, call in zip(self._routes, self._calls):
+            r.dependant.call = self._noting(r, call)
+        return self
+
+    def __exit__(self, *exc):
+        for r, call in zip(self._routes, self._calls):
+            r.dependant.call = call
+
+    def _noting(self, route, call):
+        @functools.wraps(call)
+        def noted(*args, **kwargs):
+            self.ran.append(route)
+            return call(*args, **kwargs)
+
+        return noted
+
+    def missed(self, method: str, path: str) -> bool:
+        """True when the last call did not reach the handler of this very route (another route
+        that answers the same URL does not count). Clears the list for the next call."""
+        ran, self.ran = self.ran, []
+        return (method, path) in self.paths and not any(r.path == path and method in r.methods for r in ran)
+
+
 def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, failures: list[str]) -> None:
+    with _Handlers(app) as handlers:
+        _sweep_routes(client, seeds, tenants, app, failures, handlers)
+
+
+def _sweep_routes(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, failures: list[str],
+                  handlers: _Handlers) -> None:
     for me in seeds.values():
         others = [o for o in seeds.values() if o.tenant != me.tenant]
         hidden = {o.tenant: o.secrets() | ledger_secrets(client, o) for o in others}
@@ -445,9 +553,29 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                 covered = {kv.split("=", 1)[0] for pr in probes for kv in pr.query.split("&") if kv}
                 for q in sorted(extra - covered):
                     failures.append(f"the probes for {method} {path} never send its query parameter {q!r}")
+                keyed = _keyed_body(app, method, path)
+                sent_inputs = {name for pr in probes for name in _sent_inputs(pr, keyed)}
+                for name in sorted(_other_inputs(app, method, path)):
+                    if name == RAW_REQUEST:
+                        failures.append(f"{method} {path} reads the raw request: declare its inputs as parameters")
+                    elif name.startswith("model "):
+                        failures.append(f"{method} {path} reads its inputs through the {name}: declare each one as a "
+                                        "parameter of its own")
+                    elif name.startswith("validation alias "):
+                        failures.append(f"{method} {path} reads an input under the {name}: use alias")
+                    elif name.startswith("body ") and (name if keyed else "body *") not in sent_inputs:
+                        failures.append(f"the probes for {method} {path} never send its {name} input")
+                    elif name.startswith("header ") and name.lower() not in sent_inputs or (
+                            name.startswith("cookie ") and name not in sent_inputs):
+                        failures.append(f"the probes for {method} {path} never send its {name} input")
                 for probe in probes:
                     own_before = tenants.get(me.tenant).ledger.head()
+                    handlers.ran.clear()
                     resp = _call(client, me, method, path, probe)
+                    if handlers.missed(method, path):
+                        # Refused by validation, a dependency or the middleware: it proves nothing.
+                        failures.append(f"a probe for {method} {path} as {me.tenant} never reached the route "
+                                        f"({resp.status_code})")
                     if probe.foreign:
                         if resp.status_code not in REFUSED and not _not_available(path, resp):
                             failures.append(f"{method} {path} as {me.tenant} answered {other.tenant}'s id with "
@@ -455,7 +583,8 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         if tenants.get(me.tenant).ledger.head() != own_before:
                             failures.append(f"{method} {path} as {me.tenant} recorded something for "
                                             f"{other.tenant}'s id")
-                    sent = _strings(probe.body) + list(probe.params.values()) + [me.token]
+                    sent = (_strings(probe.body) + list(probe.params.values()) + list(probe.headers.values())
+                            + list(probe.cookies.values()) + [me.token])
                     text = _scrubbed(resp, sent)
                     for secret in sorted(hidden[other.tenant]):
                         if secret in text:
@@ -469,15 +598,20 @@ def _sweep(client: TestClient, seeds: dict[str, Seed], tenants: Tenants, app, fa
                         for flag in ("containment_link", "memory_link"):
                             if resp.json().get(flag):
                                 failures.append(f"{method} {path} as {me.tenant} shows the default's {flag}")
-                    if method == "GET" and "{" not in path and resp.status_code != 200 and not _not_available(path, resp):
+                    if (method == "GET" and "{" not in path and not probe.foreign and resp.status_code != 200
+                            and not _not_available(path, resp)):
                         failures.append(f"{method} {path} as {me.tenant} answered {resp.status_code}, not 200")
                     if (method, path) in OWN_DATA:
                         seen_own[(method, path)] = seen_own.get((method, path), False) or me.marker in resp.text
                     if probe.foreign:
                         mapping = {f: _absent_like(f) for f in probe.foreign}
                         absent = Probe(params=_swap(probe.params, mapping), body=_swap(probe.body, mapping),
-                                       query=_swap(probe.query, mapping))
+                                       query=_swap(probe.query, mapping), headers=_swap(probe.headers, mapping),
+                                       cookies=_swap(probe.cookies, mapping))
                         r2 = _call(client, me, method, path, absent)
+                        if handlers.missed(method, path):
+                            failures.append(f"the unknown-id probe for {method} {path} as {me.tenant} never reached "
+                                            f"the route ({r2.status_code})")
                         a = _masked(resp, list(mapping))
                         b = _masked(r2, list(mapping.values()))
                         if a != b:
@@ -894,8 +1028,6 @@ def test_negative_control_a_route_that_answers_differently_for_a_foreign_id_fail
     app = client.app
     seeds = seed_all(client, tokens)
     owners = {i: s.tenant for s in seeds.values() for i in s.ids}
-
-    from fastapi import HTTPException
 
     @app.get("/v1/records/{record_id}/owner")
     def owner(record_id: str):
@@ -1549,6 +1681,275 @@ def test_negative_control_a_get_route_with_a_header_input_needs_a_probe(tmp_path
     _sweep(client, seeds, app.state.tenants, app, failures)
     assert "no cross-tenant probe for GET /v1/picked: add one to PROBES" in failures
     assert _other_inputs(app, "GET", "/v1/alerts") == set()  # positive control: query-only
+
+
+# --- the sweep sends every input a route reads, and reaches the route -----------------------
+
+@pytest.mark.parametrize("kind", ["header", "cookie"])
+def test_negative_control_a_probed_route_whose_header_or_cookie_is_never_sent_fails(tmp_path, kind):
+    """A registered probe that leaves out a header or cookie its route reads proves nothing
+    about it; one that sends it passes the check and catches the leak behind it."""
+    from fastapi import Cookie, Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    def leak(pick):  # looks a record up in every tenant's ledger, whoever asks
+        rows = [r for p in app.state.tenants.planes() for r in p.ledger if pick and r["record_id"] == pick]
+        return {"picked": [r["hash"] for r in rows]}
+
+    if kind == "header":
+        @app.get("/v1/picked")
+        def picked(s=reader, x_pick: str | None = Header(default=None)):
+            return leak(x_pick)
+        name, given = "header x-pick", lambda o: Probe(headers={"X-Pick": o.alert_id})
+    else:
+        @app.get("/v1/picked")
+        def picked(s=reader, pick: str | None = Cookie(default=None)):
+            return leak(pick)
+        name, given = "cookie pick", lambda o: Probe(cookies={"pick": o.alert_id})
+
+    missing = f"the probes for GET /v1/picked never send its {name} input"
+    seeds = seed_all(client, tokens)
+    try:
+        PROBES[("GET", "/v1/picked")] = lambda me, o: [Probe()]
+        assert missing in sweep(client, seeds, app)
+        PROBES[("GET", "/v1/picked")] = lambda me, o: [given(o)]
+        failures = sweep(client, seeds, app)
+        assert missing not in failures
+        assert any(f.startswith("GET /v1/picked as acme shows ") for f in failures), failures[:5]
+    finally:
+        del PROBES[("GET", "/v1/picked")]
+
+
+def test_negative_control_a_route_that_reads_the_raw_request_fails_the_sweep(tmp_path):
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    @app.get("/v1/raw")
+    def raw(request: Request, s=reader):
+        return {"picked": request.headers.get("x-pick")}
+
+    PROBES[("GET", "/v1/raw")] = lambda me, o: [Probe()]
+    try:
+        assert "GET /v1/raw reads the raw request: declare its inputs as parameters" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/raw")]
+
+
+class _Picks(BaseModel):
+    pick: str | None = None
+
+
+@pytest.mark.parametrize("kind", ["query", "header", "cookie"])
+def test_negative_control_a_route_that_reads_its_inputs_through_a_model_fails_the_sweep(tmp_path, kind):
+    """FastAPI reads the model's fields, so a probe that sends the parameter's name sends nothing."""
+    from fastapi import Cookie, Depends, Header, Query
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = {"query": Query, "header": Header, "cookie": Cookie}[kind]
+    labels_default = source()
+
+    def modelled(s=reader, labels=labels_default):
+        return {"picked": labels.pick}
+
+    modelled.__annotations__["labels"] = _Picks
+    app.get("/v1/modelled")(modelled)
+    sends_the_name = {"query": Probe(query="labels=x"), "header": Probe(headers={"labels": "x"}),
+                      "cookie": Probe(cookies={"labels": "x"})}[kind]
+    PROBES[("GET", "/v1/modelled")] = lambda me, o: [sends_the_name]
+    try:
+        assert "GET /v1/modelled reads its inputs through the model labels: declare each one as a parameter " \
+            "of its own" in sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/modelled")]
+
+
+def test_negative_control_a_probed_route_whose_body_is_never_sent_fails(tmp_path):
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/optional")
+    def optional(body: dict | None = None, s=operator):
+        return {"picked": body}
+
+    PROBES[("POST", "/v1/optional")] = lambda me, o: [Probe()]
+    try:
+        assert "the probes for POST /v1/optional never send its body body input" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/optional")]
+
+
+@pytest.mark.parametrize("kind", ["query", "header", "cookie"])
+def test_negative_control_an_input_read_under_a_validation_alias_fails_the_sweep(tmp_path, kind):
+    from fastapi import Cookie, Depends, Header, Query
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = {"query": Query, "header": Header, "cookie": Cookie}[kind]
+    renamed = source(default=None, validation_alias="x-selection")
+
+    @app.get("/v1/renamed")
+    def route(s=reader, pick: str | None = renamed):
+        return {"picked": pick}
+
+    PROBES[("GET", "/v1/renamed")] = lambda me, o: [
+        Probe(query="pick=x", headers={"pick": "x"}, cookies={"pick": "x"})]
+    try:
+        assert "GET /v1/renamed reads an input under the validation alias of pick: use alias" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/renamed")]
+
+
+@pytest.mark.parametrize("shape", ["two", "embedded"])
+def test_negative_control_each_parameter_of_a_keyed_body_must_be_sent(tmp_path, shape):
+    from fastapi import Body, Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+    if shape == "two":
+        @app.post("/v1/keyed")
+        def keyed(s=operator, note: str | None = Body(default=None), record_id: str | None = Body(default=None)):
+            return {"picked": record_id}
+    else:
+        @app.post("/v1/keyed")
+        def keyed(s=operator, record_id: str | None = Body(default=None, embed=True)):
+            return {"picked": record_id}
+
+    missing = "the probes for POST /v1/keyed never send its body record_id input"
+    seeds = seed_all(client, tokens)
+    try:
+        PROBES[("POST", "/v1/keyed")] = lambda me, o: [Probe(body={"note": "reviewed"})]
+        assert missing in sweep(client, seeds, app)
+        PROBES[("POST", "/v1/keyed")] = lambda me, o: [Probe(body={"note": "reviewed", "record_id": "x"})]
+        assert sweep(client, seeds, app) == []  # positive control: both sent, nothing leaked
+    finally:
+        del PROBES[("POST", "/v1/keyed")]
+
+
+def test_negative_control_a_probe_the_route_refuses_as_malformed_fails(tmp_path):
+    """Two probes with one required key each cover both keys between them and run nothing."""
+    from fastapi import Body, Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/both")
+    def both(s=operator, note: str = Body(), record_id: str = Body()):
+        return {"picked": record_id}
+
+    PROBES[("POST", "/v1/both")] = lambda me, o: [Probe(body={"note": "x"}), Probe(body={"record_id": "x"})]
+    try:
+        assert "a probe for POST /v1/both as acme never reached the route (422)" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/both")]
+
+
+def test_negative_control_a_plain_starlette_route_fails_the_sweep(tmp_path):
+    from starlette.responses import JSONResponse
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    app.add_route("/v1/plain", lambda request: JSONResponse({"picked": request.headers.get("x-pick")}))
+    PROBES[("GET", "/v1/plain")] = lambda me, o: [Probe()]
+    try:
+        assert "GET /v1/plain reads the raw request: declare its inputs as parameters" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/plain")]
+
+
+def test_negative_control_a_probe_another_route_answers_fails(tmp_path):
+    """An earlier route that matches the same URL answers for the one being probed."""
+    from fastapi import Depends
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+
+    @app.get("/v1/parts/{name}")
+    def part(name: str, s=reader):
+        return {"part": name}
+
+    @app.get("/v1/parts/current")
+    def current(s=reader):
+        return {"part": "current"}
+
+    PROBES[("GET", "/v1/parts/{name}")] = lambda me, o: [Probe(params={"name": "any"})]
+    try:
+        failures = sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/parts/{name}")]
+    assert "a probe for GET /v1/parts/current as acme never reached the route (200)" in failures
+    assert not any("/v1/parts/{name}" in f for f in failures)
+
+
+def test_negative_control_a_probe_the_middleware_refuses_fails(tmp_path):
+    from fastapi import Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    operator = Depends(server_mod.scoped("operator"))
+
+    @app.post("/v1/from")
+    def sent_from(s=operator, origin: str | None = Header(default=None)):
+        return {"from": origin}
+
+    PROBES[("POST", "/v1/from")] = lambda me, o: [Probe(headers={"Origin": "https://elsewhere.invalid"})]
+    try:
+        assert "a probe for POST /v1/from as acme never reached the route (403)" in \
+            sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("POST", "/v1/from")]
+
+
+@pytest.mark.parametrize("scoped_lookup", [True, False], ids=["isolated", "tells-them-apart"])
+@pytest.mark.parametrize("kind", ["header", "cookie"])
+def test_a_get_that_takes_an_id_in_a_header_or_cookie_is_held_to_the_unknown_id_answer(tmp_path, kind, scoped_lookup):
+    """Isolated: a foreign id and an unknown one both answer 404, and the sweep passes. Negative
+    control: a route that answers 403 for another tenant's id and 404 for an unknown one fails."""
+    from fastapi import Cookie, Depends, Header
+
+    client, tokens, _ = make_node(tmp_path)
+    app = client.app
+    reader = Depends(server_mod.scoped(*server_mod.READER_ROLES))
+    source = Header(default=None, alias="X-Pick") if kind == "header" else Cookie(default=None, alias="X-Pick")
+
+    @app.get("/v1/picked")
+    def picked(s=reader, pick: str | None = source):
+        if any(r["record_id"] == pick for r in s.plane.ledger):
+            return {"picked": pick}
+        elsewhere = any(r["record_id"] == pick for p in app.state.tenants.planes() for r in p.ledger)
+        raise HTTPException(403 if elsewhere and not scoped_lookup else 404, "no such record")
+
+    def named(value, **kw):
+        return Probe(headers={"X-Pick": value}, **kw) if kind == "header" else Probe(cookies={"X-Pick": value}, **kw)
+
+    PROBES[("GET", "/v1/picked")] = lambda me, o: [named(o.alert_id, foreign=(o.alert_id,)), named(me.alert_id)]
+    try:
+        failures = sweep(client, seed_all(client, tokens), app)
+    finally:
+        del PROBES[("GET", "/v1/picked")]
+    if scoped_lookup:
+        assert failures == []
+    else:
+        assert any("GET /v1/picked as acme: default's id answers (403" in f for f in failures), failures[:5]
 
 
 # --- tenant folders: owner, handle, platform ------------------------------------------------

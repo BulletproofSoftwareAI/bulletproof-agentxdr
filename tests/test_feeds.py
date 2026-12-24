@@ -497,6 +497,15 @@ def test_a_damaged_notice_state_does_not_stop_the_feed_or_silence_it(plane, tmp_
     assert p.cursor("event_router") == 2 and _notices(plane) == [("medium", 1, [2], 2)]
 
 
+@pytest.mark.parametrize("text", ["[]", "7", "null", '"x"', "[" * 100_000], ids=["list", "number", "null", "text", "too deep"])
+def test_a_cursor_file_that_is_not_an_object_starts_from_the_beginning(plane, tmp_path, caplog, text):
+    (tmp_path / "feeds.json").write_text(text)
+    p = _puller(plane, tmp_path, "event_router", FakeRouter([_broken(1), _broken(2)]))
+    assert "unreadable cursor file" in caplog.text
+    p.run_once()
+    assert p.cursor("event_router") == 2 and json.loads((tmp_path / "feeds.json").read_text())["event_router"] == 2
+
+
 def test_a_summary_the_ledger_did_not_take_is_kept(plane, tmp_path):
     now, router = [1_000_000.0], FakeRouter([_broken(1), _broken(2)])
     p = _puller(plane, tmp_path, "event_router", router, clock=lambda: now[0])

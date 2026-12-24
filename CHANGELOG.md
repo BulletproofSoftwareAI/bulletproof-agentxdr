@@ -4,6 +4,43 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Before you upgrade
+
+- **Old names in `.env` that the standalone compose file used to hide now count.** If `.env` still has
+  `AGENTDR_ALERT_THRESHOLD` or `AGENTDR_JUDGE_MODEL` and not the `AGENTXDR_` name, that value now applies.
+  Until now `high` and `llama3.2` were used without a word.
+- **Your own image with Memgraph:** the compose file now also keeps the old `AGENTDR_MEMGRAPH_URI` empty. If you set
+  it in `.env`, set `AGENTXDR_MEMGRAPH_URI` in `compose.override.yaml` instead. Otherwise the node starts with its
+  graph in memory.
+- **`AGENTXDR_FEED_INTERVAL_S` and `AGENTXDR_JUDGE_TIMEOUT_S`** no longer accept `nan`, `inf` or a negative number.
+  The node says so and does not start; `install.sh` says so before it replaces a running node.
+- **`GET /v1/playbooks` has no `memory_link` any more**, since memory rollback is not available.
+
+### Fixed
+
+- `install.sh` asks the new version whether every state file is on the data volume before it replaces a running node.
+  A file that links off the volume, or a folder that is a mount of its own, was found only when the new node started.
+- `install.sh` resolves a data path through folders that do not exist yet, and through links to them. Such a path was
+  refused, or taken as written.
+- `install.sh` says so when it cannot write its folder or `compose.yaml`, before it does anything.
+- `install.sh` reads the mode lines of `.env` as Compose does: with and without `export` they are one setting, the last
+  one counts, and a line inside a quoted value of several lines is not a setting.
+- A tokens file that is broken or cannot be read, and a data folder whose path runs through a file, are one `error:`
+  line and no longer a traceback. The line shows nothing of the file's content.
+- A `feeds.json` that is JSON but not an object no longer stops the start; the feeds start from the beginning, as with
+  any other unreadable file.
+- Error lines about the alert threshold, the SIEM settings and Memgraph name the old `AGENTDR_` setting when that is the
+  one that is set.
+- Started as a Uvicorn factory (`agentxdr.server:build_app`), the node also logs its mode and warns about business units
+  in enforce mode.
+
+### Changed
+
+- CI checks that the built wheel holds every package file (`scripts/check-wheel.py`). Until now it looked for two.
+- `media/system-overview.md` describes 0.5.1. The slide deck and the video still describe 0.4.5.
+
 ## 0.5.1 — 2026-12-22 — the judge says what it did not see; decimal token counts
 
 An update for every node with a judge (`AGENTXDR_JUDGE_URL`), and for senders that write token counts as decimals.

@@ -183,3 +183,25 @@ def test_every_start_logs_the_mode_and_where_it_came_from(monkeypatch, tmp_path,
     assert len(started) == 2
     with TestClient(started[-1]) as client:
         assert client.get("/health").json()["mode"] == line.split()[1].rstrip(",")
+
+
+def test_a_uvicorn_factory_logs_the_mode_and_the_business_unit_warning_too(monkeypatch, tmp_path, capsys):
+    # `uvicorn --factory agentxdr.server:build_app` never goes through `agentxdr serve`.
+    for name in (*NAMES, *NAMES.values()):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENTXDR_MODE", "enforce")
+    add_token(tmp_path / "tokens.yaml", "a", ["auditor"])
+    build_app()
+    err = capsys.readouterr().err
+    assert err.splitlines() == ["mode: enforce, from AGENTXDR_MODE (in this node's environment)"]
+    add_token(tmp_path / "tokens.yaml", "b", ["auditor"], tenant="acme")
+    build_app()
+    err = capsys.readouterr().err
+    assert err.count("mode: enforce, from") == 1 and err.count("enforce mode with 1 business unit(s)") == 1
+
+
+def test_a_configuration_given_in_code_is_not_logged_as_the_environments(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv("AGENTXDR_MODE", raising=False)
+    build_app(Config(data_dir=tmp_path, mode="enforce", broker_url=None, broker_token=None))
+    assert "mode:" not in capsys.readouterr().err

@@ -75,7 +75,14 @@ class TokenStore:
 
     @classmethod
     def load(cls, path: str | os.PathLike) -> "TokenStore":
-        doc = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        try:
+            doc = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        except OSError as err:
+            raise AuthConfigError(f"tokens file {path} cannot be read: {err.strerror}") from None
+        except (yaml.YAMLError, ValueError, RecursionError) as err:  # the place only, never what stands there
+            mark = getattr(err, "problem_mark", None)
+            where = f" (line {mark.line + 1})" if mark else ""
+            raise AuthConfigError(f"tokens file {path} is not valid YAML{where}") from None
         if not isinstance(doc, dict) or not isinstance(doc.get("tokens", []), list):
             raise AuthConfigError("tokens file must contain a 'tokens' list")
         entries = []
@@ -87,7 +94,7 @@ class TokenStore:
                 raise AuthConfigError("token name must be a non-empty string")
             if not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
                 raise AuthConfigError(f"token {name}: sha256 must be 64 lower-case hex characters")
-            if not isinstance(roles, list) or not roles or not set(roles) <= ROLES:
+            if not isinstance(roles, list) or not roles or not all(isinstance(r, str) and r in ROLES for r in roles):
                 raise AuthConfigError(f"token {name}: roles must be a non-empty subset of {sorted(ROLES)}")
             tenant = t.get("tenant", DEFAULT_TENANT)
             try:

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Iterable
 
-from ..config import SettingError
+from ..config import SettingError, _named
 from ..models import AgentEvent
 from ..tenancy import DEFAULT_TENANT, graph_label_prefix
 from .correlate import MAX_DELEGATION_DEPTH
@@ -26,7 +26,7 @@ def require_driver() -> None:
     try:
         import neo4j  # noqa: F401
     except ImportError as err:
-        raise SettingError("AGENTXDR_MEMGRAPH_URI is set, but its driver is not installed: remove the setting, or "
+        raise SettingError(f"{_named('MEMGRAPH_URI')} is set, but its driver is not installed: remove the setting, or "
                            "pip install 'bulletproof-agentxdr[memgraph]'") from err
 
 

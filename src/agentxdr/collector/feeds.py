@@ -109,7 +109,9 @@ class FeedPuller:
             data = json.loads(self._state_path.read_text())
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
             log.warning("feeds: unreadable cursor file %s; starting from the beginning", self._state_path)
             return {}
         if self._notices is not None:

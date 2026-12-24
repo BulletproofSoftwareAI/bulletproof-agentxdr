@@ -49,7 +49,7 @@ def _init_node(config: Config) -> int:
 def _token_create(config: Config, name: str, roles: list[str], tenant: str = DEFAULT_TENANT) -> int:
     try:
         token = add_token(config.tokens_path, name, roles, tenant=tenant)
-    except AuthConfigError as err:
+    except (AuthConfigError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
     where = "" if tenant == DEFAULT_TENANT else f" for tenant {tenant}"
@@ -254,15 +254,6 @@ def _serve(config: Config, host: str, port: int) -> int:
     if not config.tokens_path.exists():
         print(f"warning: no tokens file at {config.tokens_path}; every protected endpoint "
               "will answer 401 (run `agentxdr init node`)", file=sys.stderr)
-    elif config.mode == "enforce":
-        try:
-            units = sorted({e.tenant for e in TokenStore.load(config.tokens_path).entries} - {DEFAULT_TENANT})
-        except AuthConfigError:
-            units = []  # build_app reports the tokens file
-        if units:
-            print(f"warning: enforce mode with {len(units)} business unit(s): verdicts come only from "
-                  "the default tenant's broker feed, so a business unit's held steps are never "
-                  "released (run a node with business units in shadow mode)", file=sys.stderr)
     try:
         app = build_app(config)
     except SettingError as err:

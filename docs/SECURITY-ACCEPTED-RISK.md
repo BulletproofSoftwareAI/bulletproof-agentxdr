@@ -1,6 +1,6 @@
 # Security — accepted risk
 
-Known limits of the Phase-0 scaffold, to close before production.
+Known limits of the current version.
 
 - **Single node key, local file.** Fine per node; federation and key rotation
   come with `bulletproof-core`. The same holds for `privacy.key`: rotating it
@@ -14,8 +14,8 @@ Known limits of the Phase-0 scaffold, to close before production.
   high-consequence or already-flagged steps, content is fenced as data, the
   reply must be an enum-only JSON verdict, its injection and drift verdicts
   are ignored on user-origin steps (kept when origin is unknown), and
-  everything stays shadow. Keep a
-  human on ambiguous calls before any enforce mode.
+  shadow is the default mode. In enforce mode a judge verdict alone never
+  freezes an agent, but its data-exfiltration verdict can hold a step.
 - **The judge sees plaintext, in memory.** On risky steps the judge receives
   prompt/tool content during ingest; the session objective for goal drift is
   held in memory (bounded, 1 h TTL). Nothing it sees is persisted, so old

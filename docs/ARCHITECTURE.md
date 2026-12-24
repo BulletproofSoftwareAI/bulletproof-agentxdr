@@ -45,8 +45,8 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
 
 | Tier | Runs on | Detections |
 | --- | --- | --- |
-| 1 Deterministic policy | every event | indirect injection by provenance, scope violation, excessive agency, exfiltration (untrusted sink × sensitive data), credential patterns |
-| 2 Session + behavioral | every event, against the graph | runaway loop (repeated step, call rate per fingerprint), memory poisoning (tool-sourced write, later recall — matched on digests), multi-agent cascade (consequential step downstream of a flagged agent) |
+| 1 Deterministic policy | every event | indirect injection by provenance, scope violation, excessive agency, exfiltration (untrusted sink × sensitive data), credential patterns, delegator the broker could not verify |
+| 2 Session + behavioral | every event, against the graph | runaway loop (repeated step, call rate per fingerprint), memory poisoning (tool-sourced write, later recall — matched on digests), multi-agent cascade (consequential step downstream of a flagged agent), five delegation rules (scope escalation, principal switch, cycle, depth, fan-out) |
 | 3 Local LLM judge | only high-consequence or already-flagged steps | injected instruction, goal drift vs the session objective, exfiltration, credential exposure |
 
 The judge's injected-instruction and goal-drift verdicts are dropped on steps

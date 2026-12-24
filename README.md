@@ -5,7 +5,8 @@ Formerly AgentDR (renamed 2026-12-11: AgentXDR = agent extended detection and re
 ![bulletproof-agentxdr — overview](docs/media/infographic.png)
 
 > 📺 **Media:** a generated slide deck, explainer video, and briefing document live in
-> [`media/`](media/).
+> [`media/`](media/). They and the overview image above describe version 0.4.5; this README and
+> [CHANGELOG.md](CHANGELOG.md) are current.
 
 The agent detection-and-response control plane (AIEM + ADR) for the Bulletproof
 suite — it records every agent interaction as structured, identity-bound,
@@ -121,7 +122,7 @@ and the design, [docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md](docs/specs
 | Phase | What | Where |
 | --- | --- | --- |
 | 0 | Collector, canonical schema, signed ledger, read-only console, token auth, content minimization — **shipped** | `src/agentxdr/` |
-| 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow-only** | `graph/`, `detect/`, `alerts.py`, `console/` |
+| 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow by default** | `graph/`, `detect/`, `alerts.py`, `console/` |
 | 2 | Response via broker freeze/escalations; memory rollback is not available yet | `respond/` |
 | 3 | **Done:** A2A/delegation detections (six catalog rows), SIEM federation (OTLP and syslog alert export), forensic replay (`agentxdr replay`), multi-tenant business units (per-tenant ledgers and planes), and the `zero-siblings` CI job | `detect/`, `siem.py`, `replay.py`, `tenancy.py`, `tests/conftest.py` |
 

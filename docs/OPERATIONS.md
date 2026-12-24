@@ -95,7 +95,7 @@ when the node does not answer after a change.
 | `AGENTXDR_JUDGE_MODEL` | `llama3.2` | model the judge calls |
 | `AGENTXDR_JUDGE_TIMEOUT_S` | `20` | seconds for all judge calls of one step together; what is not judged by then is recorded and counted (fail-open) |
 | `AGENTXDR_JUDGE_NUM_CTX` | `8192` | context in tokens that the judge asks Ollama for, from 1024 to 1048576; lower it on a small machine: text that does not fit is then not judged, and recorded |
-| `AGENTXDR_MEMGRAPH_URI` | — (in-memory) | Bolt URL of a shared Memgraph; needs `pip install 'bulletproof-agentxdr[memgraph]'` |
+| `AGENTXDR_MEMGRAPH_URI` | — (in-memory) | Bolt URL of a shared Memgraph; needs the `memgraph` extra, from a checkout: `pip install '.[memgraph]'` |
 | `AGENTXDR_MEMGRAPH_USER` / `_PASSWORD` | — | Memgraph auth, if enabled |
 | `AGENTXDR_ALERT_THRESHOLD` | `high` | lowest severity that becomes an alert: `low`, `medium`, `high` |
 | `AGENTXDR_ALERT_WEBHOOK` | — | POST each alert here in the event-router wire shape |

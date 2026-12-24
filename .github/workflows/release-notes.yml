@@ -1,0 +1,58 @@
+name: release-notes
+# Keeps the release pages in step with CHANGELOG.md. On a pull request a new version needs a dated section in CHANGELOG.md.
+# A release published without notes gets its changelog section, and once a day a version tag
+# without a release page gets one with its original date.
+on:
+  pull_request:
+  release:
+    types: [published]
+  schedule:
+    - cron: "50 5 * * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Handle this tag only; empty for every tag without a page"
+        type: string
+        default: ""
+      dry_run:
+        description: "Print the pages, add nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-notes-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Changelog entry
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: BulletproofSoftwareAI/.github/actions/release-notes@b35ddf16b0d2e792842d9e6503890c0971b2db97 # main
+        with:
+          version-file: src/agentxdr/__init__.py
+
+  pages:
+    name: Release pages
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # add release pages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0 # the tags and their dates
+          persist-credentials: false
+      - uses: BulletproofSoftwareAI/.github/actions/release-notes@b35ddf16b0d2e792842d9e6503890c0971b2db97 # main
+        with:
+          only: ${{ inputs.only }}
+          dry-run: ${{ inputs.dry_run }}

@@ -43,7 +43,21 @@ agentxdr serve --host 0.0.0.0 --port 8701
 `init node` writes, under the data dir: `node.key` (Ed25519 ledger signing
 key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 `tokens.yaml` (token hashes). All key files are created 0600; keep the data dir
-out of version control and backups that leave the host.
+out of version control and backups that leave the host. Back up `node.key`, `privacy.key` and
+every `ledger.db` together. With the public key alone you can still check and replay a ledger
+(`agentxdr replay --ledger <file> --public-key <key>`), but the node cannot add to it.
+
+At start the node notices only that `node.key` is missing (see
+[A ledger without its node key](#a-ledger-or-folder-the-node-refuses)). With a different key it
+starts all the same, goes on in the ledger under that new identity, and leaves out the response
+records from before: a start that works does not show that you put back the right key. So after a
+restore, and before you start the node, run `agentxdr verify-ledger` as the node's account, with the
+node's `AGENTXDR_DATA_DIR`, and once more with `--tenant <id>` for each business unit.
+`ledger intact` (exit 0) on a ledger that holds records means that `node.key` signed all of them.
+`ledger BROKEN at seq 1` (exit 1) means that it is not the key that signed the ledger, that record 1 is
+damaged, or that the key was already replaced once before: do not start the node until you know which.
+An empty ledger is `intact` with any key. With `--tenant` an empty one is refused (exit 2), because
+nothing in it shows whose it is.
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
 the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
@@ -457,6 +471,16 @@ and the node's stderr names the file.
   same as another tenant's: it may be another tenant's ledger. Put a backup of this tenant's in
   its place as below; step 4 shows whose it is. The privacy key does not show whose it is: take it
   from the same backup.
+- **A ledger without its node key.** `node.key is missing, but <ledger> is not an empty ledger`:
+  `serve` and `init node` make a key only when no ledger, the default tenant's or a business
+  unit's, holds a record. A new key would not be the one that signed those records. `cannot be read`
+  in place of `is not an empty ledger`: the named file or folder may hold one. Let the node's account
+  read it first; if no ledger is in it, the node then makes a key. Put `node.key`
+  back from the same backup as the ledger, with `privacy.key` (a new privacy key is made if it is
+  missing, and content digests then no longer match the older ones). If the key is lost for good,
+  move `ledger.db*` out of the data dir, and those of each business unit out of its folder, and
+  keep them. The node then starts with a new key and empty ledgers, and no longer knows which
+  classes it froze or still has to freeze: look at the broker.
 - A ledger that is `of` another tenant, `not of` this one: it was put in the wrong folder. Every
   business unit's ledger begins with a signed `ledger_owner` record, and its alerts name the unit.
   So does the default tenant's when this version made it. Move it out and put this tenant's own back.
@@ -472,7 +496,8 @@ and the node's stderr names the file.
   record's hash and the last signature, which covers them all (measured: 0.8 seconds for 100,000
   records on an idle laptop, several times that on a busy one). If only the signature of an
   earlier record is damaged, its content is still proven that way: the node starts, and
-  `verify-ledger`, which checks every signature, names the record. Keep the
+  `verify-ledger`, which checks every signature, names the record. A response record is left out
+  even then (see below). Keep the
   file, and put back a backup that `verify-ledger` calls intact. A node without business units
   starts on a damaged record and goes on recording; `verify-ledger` and `GET /v1/ledger/verify` show
   the break. (One exception: a record number changed to the highest possible value leaves no room
@@ -481,9 +506,52 @@ and the node's stderr names the file.
     `/v1/responses`, `/v1/cases`, `/v1/feed`), and `GET /v1/ledger/export` can end before the last
     record although it answered 200. The web console loads all these lists at sign-in, so it may not open: use
     `agentxdr verify-ledger` on the node.
-  - A record the node cannot read back is left out of its triage, case, verdict and response state,
-    as if it had not been written, without a message. In enforce mode an owed freeze whose
-    cancellation is the damaged record can be sent to the broker again.
+  - A record the node cannot read back is left out of its triage, case and verdict state, as if it
+    had not been written. If its content is not a record at all (broken JSON, say), the start prints
+    `warning: <ledger>: N record(s) cannot be read and were left out` with all their record numbers;
+    otherwise there is no message. One that was altered and can still be read counts there.
+- **An altered response record.** The node acts on these (an owed freeze is sent to the broker), so at
+  start each one needs its own valid signature by this node's key. Any other is left out, and the
+  start prints `warning: <ledger>: N response record(s) are not as this node signed them` with all their
+  record numbers. For a business unit admitted while the node runs, it is printed at its first request. All other response records count as before. A record whose `kind` column was altered
+  and whose content still says `response` is named too. If the content cannot be read and the column does
+  not say `response`, the record is in the warning about records that `cannot be read`: it may have been
+  a response, so compare as below.
+  - Before you freeze or lift anything because of this, compare three things for the class: whether the
+    broker has it frozen now, who froze it and why (the broker's own log and the freeze's reason), and
+    whether that reason still holds (the alert and the steps in this ledger, or in a backup from before
+    the damage). Neither the class nor the outcome in an altered record is proof. While you are not
+    sure, leave a freeze in place.
+  - A freeze owed in such a record is not sent, because the class it names may not be the one that was
+    owed. Look at what led to it, and freeze the class at the broker yourself if it is still needed.
+  - A release or a cancellation in such a record does not count. An owed freeze it had cancelled can be
+    sent again in enforce mode, and a class it had released is listed as contained again. If the
+    comparison shows that it should be free, release it once more.
+  - A class contained in such a record is not listed as contained and cannot be released here. The
+    freeze at the broker stays, and it may still be needed: damage to the signature alone leaves the
+    decision as it was. Lift it at the broker only when the comparison shows that its reason is gone.
+  - If a cancellation is left out, more freezes can be owed than the 1000 the node keeps. It leaves
+    out the newest above that, counts them as `pending_dropped` and prints a second warning with their
+    classes: freeze them at the broker yourself if they are still needed. This is for the current run
+    only. The records stay in the ledger, so once others are settled, a later start takes such a freeze
+    up again and sends it in enforce mode, even if you have lifted it at the broker in the meantime.
+    In the run that left it out it cannot be cancelled (`POST /v1/release` answers 409).
+    - To cancel before anything is sent, start in shadow mode with the broker settings kept: it sends no
+      freeze. Settle each class in `owed` (`GET /v1/responses`) that should be free with
+      `POST /v1/release`. That makes room, and the next start in shadow mode takes up what was left out.
+      Repeat until the second warning is gone and `owed` names only classes that should be frozen. Then
+      start in enforce mode.
+    - This does not always work: there may be nothing to settle, or the broker refuses to lift a freeze
+      that is no longer there (502). Then a start in enforce mode sends the freezes that are owed, also
+      for a class that should be free. They go out as agent steps come in, up to 5 with each. Lift such a
+      freeze with `POST /v1/release` as soon as `contained` names the class and `owed` no longer does.
+      When `owed` is empty and there had been a second warning, go back to the first point: what was
+      left out is still in the ledger.
+  - A node whose `node.key` was replaced at some time leaves out every response record from before that.
+    With business units it does not start while the last record of the default ledger is one of those:
+    `chain is broken at record` N.
+  - A record altered so that neither its column nor its content says `response` is not named at start.
+    `verify-ledger` finds it.
 - A folder or file of another account: do not repair the files in place, copy them. A copy is a
   new file with no other name, so nothing outside changes owner.
   1. Stop the node.
@@ -973,8 +1041,9 @@ the window is owed (`failed` with `pending: true`; `broker_backoff` inside the
 window): it is retried after the window on a later ingest, up to 5 per ingest,
 each as its own `response` record with `retry: true`, and only in enforce mode
 (a node restarted in shadow keeps what it owes but does not act). Owed freezes
-are rebuilt from the ledger at start, at most 1000 are kept (more are counted
-as `pending_dropped`), and one whose playbook no longer contains after a
+are rebuilt from the ledger at start (not from
+[an altered record](#a-ledger-or-folder-the-node-refuses)), at most 1000 are kept (more are counted
+as `pending_dropped`, and named on stderr if that happens at start), and one whose playbook no longer contains after a
 content change is dropped. The health detail shows how many classes are
 contained and how many freezes are owed.
 

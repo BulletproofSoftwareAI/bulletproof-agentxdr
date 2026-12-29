@@ -108,8 +108,11 @@ def test_a_damaged_record_of_any_kind(ready, tmp_path, monkeypatch, capsys, colu
                 code, err = _serve(cfg, monkeypatch, capsys)
                 if column == "signature" and value != WRONG["bytes"] and seq < len(PAYLOADS):
                     # Its content is proven all the same: the next record holds its hash, and the last signature
-                    # covers that. So the node starts, and only the full check names the record.
-                    if (code, err, cli._verify_ledger(cfg)) != (0, "", 1):
+                    # covers that. So the node starts, and only the full check names the record. A response is
+                    # acted on, so it needs its own: it is left out, and the start says so.
+                    told = f" 1 response record(s) are not as this node signed them and were left out: {seq}." in err
+                    acted_on = kind in ("response", "memory_intent")
+                    if (code, err.count("\n"), told, cli._verify_ledger(cfg)) != (0, int(acted_on), acted_on, 1):
                         wrong.append((kind, code, err[:200]))
                     continue
                 if code != 2 or err.count("\n") != 1 or not err.startswith(f"error: {cfg.ledger_path}: the chain is broken"):
@@ -136,13 +139,15 @@ def test_control_the_same_nodes_undamaged(tmp_path, monkeypatch, capsys):
         assert cli._verify_ledger(cfg) == 0
 
 
-def test_the_records_beside_a_damaged_one_are_still_read_back(tmp_path):
+def test_the_records_beside_a_damaged_one_are_still_read_back(tmp_path, capsys):
     cfg, _ = _node(tmp_path / "n", False)
     ledger = Ledger(cfg.ledger_path, SigningKey.load(cfg.key_path))
     ledger.append("triage", {"alert_id": "alr_2", "state": "ack"})
     ledger._db.close()
     _damage(cfg.ledger_path, 10, "body", WRONG["not JSON"])
+    capsys.readouterr()
     plane = build_app(cfg).state.plane
+    assert "1 record(s) cannot be read and were left out: 10." in capsys.readouterr().err
     assert list(plane._triage) == ["alr_2"]
     assert len(plane._cases) == 1 and plane._verdicts_seen == {"b_1"} and plane.responses.link.contained == {"a"}
 
@@ -173,3 +178,100 @@ def test_a_key_file_is_there_whole_or_not_at_all(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         crypto.write_private(tmp_path / "k", b"after")
     assert (tmp_path / "k").read_bytes() == b"before" and [p.name for p in tmp_path.iterdir()] == ["k"]
+
+
+def _start(how, cfg, monkeypatch, capsys):
+    """``(exit code, stderr)`` of ``serve`` or ``init node``."""
+    if how == "serve":
+        return _serve(cfg, monkeypatch, capsys)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    capsys.readouterr()
+    return cli.main(["init", "node"]), capsys.readouterr().err
+
+
+@pytest.mark.parametrize("how", ["serve", "init node"])
+@pytest.mark.parametrize("whose", ["the default tenant's", "a business unit's"])
+def test_a_ledger_with_records_and_no_node_key_is_refused(tmp_path, monkeypatch, capsys, how, whose):
+    cfg, _ = _node(tmp_path / "n", False)
+    ledger = cfg.ledger_path
+    if whose == "a business unit's":  # only that one was restored
+        ledger = cfg.tenant_ledger_path("acme")
+        ledger.parent.mkdir(parents=True)
+        cfg.ledger_path.rename(ledger)
+    before, kept = ledger.read_bytes(), cfg.key_path.rename(tmp_path / "kept")
+    code, err = _start(how, cfg, monkeypatch, capsys)
+    assert code == 2 and err.count("\n") == 1 and err.startswith("error: "), err
+    assert f"{cfg.key_path} is missing, but {ledger} is not an empty ledger" in err and "restore node.key" in err
+    assert not cfg.key_path.exists() and ledger.read_bytes() == before
+    kept.rename(cfg.key_path)  # what the line asks for
+    assert _start(how, cfg, monkeypatch, capsys) == (0, "")
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
+@pytest.mark.parametrize("how", ["serve", "init node"])
+@pytest.mark.parametrize("which", ["the tenants folder", "a business unit's folder"])
+def test_a_folder_that_may_hold_a_ledger_and_cannot_be_read_is_refused(tmp_path, monkeypatch, capsys, how, which):
+    cfg, _ = _node(tmp_path / "n", False)
+    ledger = cfg.tenant_ledger_path("acme")
+    ledger.parent.mkdir(parents=True)
+    cfg.ledger_path.rename(ledger)
+    cfg.key_path.unlink()
+    closed = cfg.tenants_dir if which == "the tenants folder" else ledger.parent
+    closed.chmod(0)
+    try:
+        code, err = _start(how, cfg, monkeypatch, capsys)
+    finally:
+        closed.chmod(0o700)
+    assert code == 2 and err.count("\n") == 1 and err.startswith("error: "), err
+    assert f"{cfg.key_path} is missing, but {closed}" in err and "cannot be read (Permission denied)" in err, err
+    assert not cfg.key_path.exists()
+
+
+@pytest.mark.parametrize("how", ["serve", "init node"])
+def test_a_records_table_named_in_capitals_counts_too(tmp_path, monkeypatch, capsys, how):
+    """SQLite finds a table whatever the case of its name, so the node would use this one."""
+    cfg, _ = _node(tmp_path / "n", False)
+    db = sqlite3.connect(cfg.ledger_path)
+    db.execute("ALTER TABLE records RENAME TO records_")
+    db.execute("ALTER TABLE records_ RENAME TO RECORDS")
+    db.commit()
+    db.close()
+    cfg.key_path.unlink()
+    code, err = _start(how, cfg, monkeypatch, capsys)
+    assert code == 2 and f"{cfg.ledger_path} is not an empty ledger" in err, err
+    assert not cfg.key_path.exists()
+
+
+@pytest.mark.parametrize("how", ["serve", "init node"])
+@pytest.mark.parametrize("ledger", ["none", "no bytes", "no records", "a unit's folder without one"])
+def test_control_a_first_start_makes_a_node_key(tmp_path, monkeypatch, capsys, how, ledger):
+    cfg, _ = _node(tmp_path / "n", False)
+    cfg.ledger_path.unlink()
+    if ledger == "no bytes":
+        cfg.ledger_path.touch()
+    elif ledger == "no records":
+        Ledger(cfg.ledger_path, SigningKey.load(cfg.key_path))._db.close()
+    elif ledger == "a unit's folder without one":
+        cfg.tenant_dir("acme").mkdir(parents=True)
+        (cfg.tenants_dir / "a file").touch()
+    cfg.key_path.unlink()
+    assert _start(how, cfg, monkeypatch, capsys) == (0, "")
+    assert cfg.key_path.exists()
+
+
+@pytest.mark.parametrize("units", [False, True])
+@pytest.mark.parametrize("since", [False, True], ids=["nothing recorded since", "a record since"])
+def test_a_ledger_from_before_the_node_key_was_replaced(tmp_path, monkeypatch, capsys, units, since):
+    cfg, _ = _node(tmp_path / "n", units)
+    cfg.key_path.unlink()
+    new = SigningKey.load_or_create(cfg.key_path)
+    if since:
+        ledger = Ledger(cfg.ledger_path, new)
+        ledger.append("check", {"span_id": "spn_2"})
+        ledger._db.close()
+    assert cli._verify_ledger(cfg) == 1 and "BROKEN at seq 1\n" in capsys.readouterr().err  # the check before a start
+    code, err = _serve(cfg, monkeypatch, capsys)
+    if units and not since:
+        assert code == 2 and f"the chain is broken at record {len(PAYLOADS)}" in err, err
+    else:
+        assert code == 0 and "2 response record(s) are not as this node signed them and were left out: 7, 8." in err, err

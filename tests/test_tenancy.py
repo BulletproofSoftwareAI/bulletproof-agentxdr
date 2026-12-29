@@ -2462,6 +2462,30 @@ def test_health_counts_a_business_unit_admitted_later_whose_ledger_does_not_open
     assert client.get("/health").status_code == 200
 
 
+def test_a_business_unit_admitted_later_says_which_records_it_left_out(tmp_path, capsys):
+    cfg = _cfg(tmp_path)
+    tokens = {t: add_token(cfg.tokens_path, t, ["auditor"], tenant=t) for t in (DEFAULT_TENANT, "acme")}
+    app = build_app(cfg)
+    ledger = app.state.tenants.get("acme").ledger
+    seq = ledger.append("response", {"steps": []})["seq"]
+    ledger._db.execute("DROP TRIGGER records_no_update")
+    ledger._db.execute("UPDATE records SET signature = 'x' WHERE seq = ?", (seq,))
+    ledger._db.commit()
+    ledger.append("check", {})
+    for plane in app.state.tenants.planes():
+        plane.ledger._db.close()
+    both = TokenStore.load(cfg.tokens_path)
+    one = TokenStore([e for e in both.entries if e.tenant == DEFAULT_TENANT])
+    app = build_app(cfg, tokens=one)
+    assert "left out" not in capsys.readouterr().err
+    app.state.tokens = both
+    client = TestClient(app)
+    for _ in range(2):  # said once
+        client.get("/v1/stats", headers=H(tokens["acme"]))
+    err = capsys.readouterr().err
+    assert err.count(f"left out: {seq}.") == 1 and "acme" in err, err
+
+
 def test_verify_ledger_changes_no_mode_and_lets_another_account_look(tmp_path, monkeypatch, capsys):
     """An administrator (root, say) checks a ledger the node's account owns."""
     cfg = _two_tenants(tmp_path)

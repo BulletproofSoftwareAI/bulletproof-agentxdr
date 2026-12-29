@@ -307,7 +307,8 @@ class PlaybookRunner:
         """Rebuild contained and owed state from this node's ``response`` records, oldest first.
 
         An owed freeze whose playbook no longer contains (the content changed
-        since) is dropped, not retried; likewise an owed rollback.
+        since) is dropped, not retried; likewise an owed rollback. More than
+        ``MAX_PENDING`` can be owed until :meth:`drop_excess`: a later record may make room.
         """
         for body in responses:
             if body.get("state") == INTENDED and body.get("request_id"):  # a MEMORY_INTENT record
@@ -329,8 +330,17 @@ class PlaybookRunner:
                     self.link.pending.pop(cls, None)
                 elif outcome == "failed" and step.get("pending"):
                     playbook = body.get("playbook") or step.get("playbook")
-                    if playbook in self._containing and len(self.link.pending) < MAX_PENDING:
+                    if playbook in self._containing:
                         self.link.pending[cls] = (playbook, "retry after restart")
+
+    def drop_excess(self) -> list[str]:
+        """After the last record was restored: drop and count what is owed beyond ``MAX_PENDING``,
+        the newest first to go. Returns the classes dropped."""
+        dropped = list(self.link.pending)[MAX_PENDING:]
+        for cls in dropped:
+            del self.link.pending[cls]
+            self._counters["pending_dropped"] += 1
+        return dropped
 
     def run(self, *, record_id: str, trace_id: str, agent_id: str, agent_class: Optional[str],
             identity_verified: bool, mode: str, detections: list[dict[str, Any]],

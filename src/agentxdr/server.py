@@ -67,7 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger, verify_row, verify_rows
+from ._core.ledger import Ledger, first_not_empty, verify_row, verify_rows
 from .alerts import Alerter, check_threshold
 from .siem import SiemExporter, check_siem_settings
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
@@ -113,6 +113,8 @@ CONSOLE_RECORD_COALESCE_S = 60.0
 EXPORT_MIN_INTERVAL_S = 10.0
 #: The window of the per-token triage limit (Config.triage_per_minute).
 TRIAGE_WINDOW_S = 60.0
+#: Record kinds the node acts on after a start (an owed freeze is sent): each needs its own valid signature.
+ACTED_ON = ("response", MEMORY_INTENT)
 EXPORT_PAGE = 1000
 
 
@@ -232,6 +234,15 @@ class CaseStatusBody(BaseModel):
     note: Optional[_Note] = None
 
 
+def _signed_as_response(body: Any) -> Optional[bool]:
+    """Whether a stored body names itself a record the node acts on, whatever its ``kind`` column says. None if it
+    cannot be read: a word somewhere in it does not say what it was."""
+    try:
+        return json.loads(body).get("kind") in ACTED_ON
+    except Exception:  # noqa: BLE001 - damaged
+        return None
+
+
 class UnknownId(KeyError):
     """An id a request names that this tenant's ledger does not hold. Its text says where in the
     request the id was, never the id: what a caller sent may be a token pasted in the wrong field."""
@@ -279,7 +290,7 @@ class Plane:
             # Its folder and files must be its own (no link, no other tenant's file) and its
             # folder 0700, whether new or already there; checked before anything is opened.
             config.check_tenant(tenant, start=True)
-        self.key = key or SigningKey.load_or_create(config.key_path)
+        self.key = key or SigningKey.load_or_create(config.key_path, lambda: first_not_empty(config.ledger_paths()))
         ledger_path, privacy_path = config.tenant_ledger_path(tenant), config.tenant_privacy_key_path(tenant)
         try:  # tried, not predicted: a node that cannot record would answer and lose every event
             self.ledger = Ledger(ledger_path, self.key)
@@ -342,6 +353,9 @@ class Plane:
         # Cases (C2.6), rebuilt from the signed ``case`` records.
         self._case_lock = threading.Lock()
         self._cases: dict[str, dict[str, Any]] = {}
+        self._left_out: list[int] = []  # response records that are not as this node signed them
+        self._unreadable: list[int] = []  # records whose content cannot be read, and whose kind is not response
+        self._not_kept: list[str] = []  # classes owed a freeze in the ledger, more than are kept
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
@@ -354,12 +368,22 @@ class Plane:
 
     def _read_back(self) -> None:
         """Rebuild the state above from the ledger, in its order. A damaged record is left out if it cannot be
-        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it)."""
+        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it).
+        A response is acted on (an owed freeze is sent), so it also needs its own signature. That a later record is
+        chained to it is not enough: this node goes on recording after a damaged record."""
+        public_hex = self.key.public_hex()
         for r in self.ledger:
+            response = _signed_as_response(r["body"])
+            if (r["kind"] in ACTED_ON or response) and not verify_row(r, public_hex):
+                self._left_out.append(r["seq"])
+                continue
+            if response is None:
+                self._unreadable.append(r["seq"])
+                continue
             with suppress(Exception):
                 kind = r["kind"]
-                payload = json.loads(r["body"])["payload"] if kind in ("response", MEMORY_INTENT, "verdict", "triage", CASE_KIND) else None
-                if kind in ("response", MEMORY_INTENT):  # and the memory rollback's write-ahead retire intents
+                payload = json.loads(r["body"])["payload"] if kind in (*ACTED_ON, "verdict", "triage", CASE_KIND) else None
+                if kind in ACTED_ON:  # and the memory rollback's write-ahead retire intents
                     self.responses.restore([payload])
                 elif kind == "verdict":
                     self._verdicts_seen.add(payload["broker_record_id"])
@@ -367,6 +391,23 @@ class Plane:
                     self._triage[payload["alert_id"]] = {**payload, "record_id": r["record_id"], "ts": r["ts"]}
                 elif kind == CASE_KIND:
                     apply_case_record(self._cases, r["record_id"], r["ts"], payload)
+        self._not_kept = self.responses.drop_excess()
+
+    def report_left_out(self) -> None:
+        """Say which records and owed freezes :meth:`_read_back` left out, once the start is not refused."""
+        if self._left_out:
+            named = ", ".join(map(str, self._left_out))
+            print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._left_out)} response record(s) are not as "
+                  f"this node signed them and were left out: {named}. A freeze owed in one is not sent, and a release or a "
+                  f"cancellation in one does not count (see \"An altered response record\" in docs/OPERATIONS.md)", file=sys.stderr)
+        if self._unreadable:
+            print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._unreadable)} record(s) cannot be read "
+                  f"and were left out: {', '.join(map(str, self._unreadable))}. What they were is not known (see \"An altered "
+                  f"response record\" in docs/OPERATIONS.md)", file=sys.stderr)
+        if self._not_kept:
+            print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._not_kept)} owed freeze(s) are more than "
+                  f"the node keeps and are left out until the next start (see \"An altered response record\" in "
+                  f"docs/OPERATIONS.md): {', '.join(map(ascii, self._not_kept))}", file=sys.stderr)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:
@@ -671,11 +712,16 @@ class Plane:
     def records(self, kind: str, limit: int, id_key: str | None = None) -> list[dict[str, Any]]:
         """The newest ``limit`` records of a kind, payload flattened. A payload's own
         ``record_id`` (the step it is about) wins over the record's; ``id_key`` adds the
-        record's own id under that name."""
-        rows = [r for r in self.ledger if r["kind"] == kind][-limit:]
-        return [{"seq": r["seq"], "record_id": r["record_id"], "ts": r["ts"],
-                 **json.loads(r["body"])["payload"], **({id_key: r["record_id"]} if id_key else {})}
-                for r in rows]
+        record's own id under that name. A record whose content cannot be read is left out: one
+        damaged record must not hide the others, and ``verify-ledger`` finds the damage."""
+        out: list[dict[str, Any]] = []
+        for r in reversed([r for r in self.ledger if r["kind"] == kind]):
+            if len(out) == limit:
+                break
+            with suppress(ValueError, KeyError, TypeError, RecursionError):
+                out.append({"seq": r["seq"], "record_id": r["record_id"], "ts": r["ts"],
+                            **json.loads(r["body"])["payload"], **({id_key: r["record_id"]} if id_key else {})})
+        return out[::-1]
 
     def alerts(self, limit: int, status: str | None = None) -> list[dict[str, Any]]:
         """Alerts with their latest triage (``new`` when never triaged), newest last.
@@ -905,8 +951,12 @@ class Tenants:
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._failed: set[str] = set()  # admitted after start, and its state could not be used
         self._lock = threading.Lock()
+        self._started = False
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
             self.get(tenant)
+        self._started = True
+        for plane in self._planes.values():
+            plane.report_left_out()
 
     def get(self, tenant: str) -> Plane:
         with self._lock:
@@ -922,6 +972,8 @@ class Tenants:
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
                 self._failed.discard(tenant)
+                if self._started:
+                    plane.report_left_out()
             return plane
 
     def plane_for(self, caller: TokenEntry) -> Plane:

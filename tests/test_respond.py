@@ -2,7 +2,9 @@
 enforce mode with a broker link. Each playbook has a firing test and a
 non-firing control."""
 
+import hashlib
 import json
+import sqlite3
 from collections import defaultdict
 
 import httpx
@@ -688,3 +690,271 @@ def test_agent_class_is_set_only_for_a_caller_the_broker_bound(principal_identit
         rec["reason"], rec["detail"] = BROKER_BINDING_REASON, detail
     assert from_broker_record(rec).identity.agent_class is None
     assert from_broker_record(broker_exfil()).identity.agent_class == "research"
+
+
+def _reopen(folder, mode="enforce", apps=None):
+    """The node of ``node()`` started again on its data folder, and the calls its broker gets."""
+    calls = []
+
+    def handler(request):
+        if request.url.path == "/v1/feed":
+            return httpx.Response(200, json={"records": []})
+        calls.append((request.url.path, json.loads(request.content)["agent_class"]))
+        return httpx.Response(200, json={"decision_id": "rec_1"})
+
+    cfg = Config(data_dir=folder, mode=mode, broker_url="http://broker", broker_token=None, broker_contain_token="op")
+    app = build_app(cfg, broker_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    if apps is not None:
+        apps.append(app)
+    return app.state.plane, calls
+
+
+def _alter(folder, seq, old, new, *, rehash=False):
+    """Edit a stored body as an editor of the file can: still JSON, and with ``rehash`` with a hash that fits."""
+    db = sqlite3.connect(folder / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    body = db.execute("SELECT body FROM records WHERE seq = ?", (seq,)).fetchone()[0]
+    assert old in body
+    body = body.replace(old, new)
+    db.execute("UPDATE records SET body = ? WHERE seq = ?", (body, seq))
+    if rehash:
+        db.execute("UPDATE records SET hash = ? WHERE seq = ?", ("sha256:" + hashlib.sha256(body.encode()).hexdigest(), seq))
+    db.commit()
+    db.close()
+
+
+def _owe(plane, cls):
+    body = {"record_id": "rec_x", "playbook": "contain-exfiltration", "steps": [
+        {"action": "contain", "target": {"agent_class": cls}, "outcome": "failed", "pending": True}]}
+    return plane.ledger.append("response", body)["seq"]
+
+
+def test_an_altered_owed_freeze_is_not_sent_and_the_others_are(tmp_path, monkeypatch, capsys):
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    altered = _owe(plane, "owed-class")
+    _owe(plane, "last")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", altered, "owed-class", "other-class")
+    capsys.readouterr()
+    plane, calls = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    plane.responses.retry_pending("enforce")
+    assert calls == [("/v1/freeze", "first"), ("/v1/freeze", "last")]
+    assert err.count("\n") == 1 and f"left out: {altered}." in err and "ledger.db" in err and "-class" not in err, err
+
+
+def test_an_altered_owed_freeze_stays_left_out_once_later_records_are_chained_to_it(tmp_path, monkeypatch, capsys):
+    """The node records on after the damage, so its own signature then stands over the altered record's hash."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    altered = _owe(plane, "owed-class")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", altered, "owed-class", "other-class", rehash=True)
+    for _ in range(2):
+        plane, _ = _reopen(tmp_path / "n")
+        assert plane.responses.link.pending == {} and f"left out: {altered}." in capsys.readouterr().err
+        plane.ledger.append("check", {"span_id": "s"})
+        plane.ledger._db.close()
+
+
+def test_an_altered_cancellation_leaves_the_signed_freeze_owed(tmp_path, monkeypatch, capsys):
+    """Of the two, the record that can be trusted counts: the freeze is sent, and a person can lift it."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "a")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    seq = plane.ledger.head()
+    plane.ledger._db.close()
+    assert _reopen(tmp_path / "n")[0].responses.link.pending == {}  # control: the cancellation counts
+    assert capsys.readouterr().err == ""
+    _alter(tmp_path / "n", seq, "false positive", "true positive")
+    plane, _ = _reopen(tmp_path / "n")
+    assert set(plane.responses.link.pending) == {"a"} and f"left out: {seq}." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("body", [
+    lambda b: b,
+    lambda b: json.dumps(json.loads(b), indent=1),
+    lambda b: b.replace('"kind":"response"', '"\\u006bind":"\\u0072esponse"'),
+], ids=["as signed", "other spaces", "escapes"])
+@pytest.mark.parametrize("kind", ["check", "Response"])
+def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch, capsys, kind, body):
+    """Its content still says that it is a response, however it is written."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    altered = _owe(plane, "owed-class")
+    plane.ledger.append("check", {"note": {"kind": "response"}})  # not one: only its content says so
+    plane.ledger._db.close()
+    db = sqlite3.connect(tmp_path / "n" / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    stored = db.execute("SELECT body FROM records WHERE seq = ?", (altered,)).fetchone()[0]
+    db.execute("UPDATE records SET kind = ?, body = ? WHERE seq = ?", (kind, body(stored), altered))
+    db.commit()
+    db.close()
+    capsys.readouterr()
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"first"}
+    assert err.count("\n") == 1 and f"left out: {altered}." in err, err
+
+
+@pytest.mark.parametrize("kind", ["check", "response"])
+@pytest.mark.parametrize("note", ["response timeout", "timeout"])
+def test_a_record_that_is_not_json_any_more_is_named_as_what_is_known_of_it(tmp_path, monkeypatch, capsys, kind, note):
+    """A response if its column says so. Else unreadable: a word somewhere in its text does not make it one."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    damaged = plane.ledger.append(kind, {"note": note})["seq"]
+    _owe(plane, "last")
+    plane.ledger._db.close()
+    capsys.readouterr()
+    _alter(tmp_path / "n", damaged, "}", "")
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"first", "last"}
+    says = "1 response record(s) are not as this node signed them" if kind == "response" else "1 record(s) cannot be read"
+    assert err.count("\n") == 1 and says in err and f"left out: {damaged}." in err, err
+
+
+def test_a_record_that_cannot_be_read_does_not_hide_the_others(tmp_path, monkeypatch):
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    kept = [_owe(plane, "a"), _owe(plane, "b")]
+    damaged = _owe(plane, "c")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", damaged, "}", "")
+    _reopen(tmp_path / "n", "shadow", apps := [])
+    client = TestClient(apps[0])
+    for limit, seqs in ((100, kept), (1, kept[-1:])):  # the damaged one does not use up the limit
+        r = client.get(f"/v1/responses?limit={limit}", headers=h["auditor"])
+        assert r.status_code == 200 and r.json()["owed"] == ["a", "b"]
+        assert [x["seq"] for x in r.json()["responses"]] == seqs
+
+
+def test_an_owed_freeze_that_no_longer_fits_at_start_is_counted_and_named(tmp_path, monkeypatch, capsys):
+    """Without the altered cancellation, one class more is owed than the node keeps."""
+    import agentxdr.respond.playbooks as pbmod
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "a")
+    _owe(plane, "b")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    seq = plane.ledger.head()
+    _owe(plane, "c")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")  # control: all that is owed fits
+    assert set(plane.responses.link.pending) == {"b", "c"} and capsys.readouterr().err == ""
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", seq, "false positive", "true positive")
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"a", "b"} and plane.engine.counters["pending_dropped"] == 1
+    assert err.count("\n") == 2 and "1 owed freeze(s)" in err and err.endswith(" docs/OPERATIONS.md): 'c'\n"), err
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")  # room again: only that start had left it out
+    assert set(plane.responses.link.pending) == {"b", "c"}
+
+
+def test_every_left_out_record_is_named(tmp_path, monkeypatch, capsys):
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    altered = [_owe(plane, f"owed-{i}") for i in range(12)]
+    plane.ledger._db.close()
+    db = sqlite3.connect(tmp_path / "n" / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    db.execute("UPDATE records SET body = replace(body, 'owed-', 'other-') WHERE kind = 'response'")
+    db.commit()
+    db.close()
+    capsys.readouterr()
+    _reopen(tmp_path / "n")
+    assert f"left out: {', '.join(map(str, altered))}." in capsys.readouterr().err
+
+
+def test_an_owed_freeze_fits_again_when_a_later_record_makes_room(tmp_path, monkeypatch, capsys):
+    import agentxdr.respond.playbooks as pbmod
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger.append("response", {"playbook": "contain-exfiltration", "steps": [
+        {"action": "contain", "target": {"agent_class": "a"}, "outcome": "contained"}]})
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    capsys.readouterr()
+    plane, _ = _reopen(tmp_path / "n")
+    assert set(plane.responses.link.pending) == {"b", "c"} and capsys.readouterr().err == ""
+
+
+def test_the_way_out_for_a_freeze_that_did_not_fit(tmp_path, monkeypatch, capsys):
+    """docs/OPERATIONS.md, "An altered response record": cancel in shadow mode, through the API."""
+    import agentxdr.respond.playbooks as pbmod
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+
+    def start(mode):
+        capsys.readouterr()
+        plane, calls = _reopen(tmp_path / "n", mode, apps := [])
+        return TestClient(apps[0]), plane, calls, capsys.readouterr().err
+
+    def cancel(client, cls):
+        r = client.post("/v1/release", json={"agent_class": cls, "step_up": step_up(h["operator"])}, headers=h["operator"])
+        return r.status_code, r.json().get("outcome")
+
+    def owed(client):
+        return client.get("/v1/responses", headers=h["auditor"]).json()["owed"]
+
+    client, plane, calls, err = start("shadow")
+    assert owed(client) == ["a", "b"] and err.endswith(": 'c'\n")
+    assert cancel(client, "a") == (200, "cancelled")  # makes room
+    assert cancel(client, "c") == (409, None)  # not in this run: it was left out
+    plane.ledger._db.close()
+    client, plane, calls, err = start("shadow")
+    assert owed(client) == ["b", "c"] and err == ""
+    assert cancel(client, "c") == (200, "cancelled")
+    assert owed(client) == ["b"]
+    assert plane.responses.retry_pending("shadow") == [] and calls == []  # nothing was sent up to here
+    plane.ledger._db.close()
+    client, plane, calls, err = start("enforce")
+    plane.responses.retry_pending("enforce")
+    assert calls == [("/v1/freeze", "b")] and err == ""
+
+
+def test_the_way_out_when_every_owed_freeze_is_still_needed(tmp_path, monkeypatch, capsys):
+    """The same place, nothing to settle: enforce mode sends what was kept, and a sent freeze can be lifted."""
+    import agentxdr.respond.playbooks as pbmod
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    plane, calls = _reopen(tmp_path / "n", "enforce", apps := [])
+    client = TestClient(apps[0])
+    assert client.get("/v1/responses", headers=h["auditor"]).json()["owed"] == ["a", "b"] and calls == []  # idle
+    assert client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"]).status_code == 200
+    assert sorted(calls) == [("/v1/freeze", "a"), ("/v1/freeze", "b")]
+    state = client.get("/v1/responses", headers=h["auditor"]).json()
+    assert state["owed"] == [] and sorted(state["contained"]) == ["a", "b"]
+    plane.ledger._db.close()
+    plane, calls = _reopen(tmp_path / "n", "shadow", apps := [])
+    client = TestClient(apps[0])
+    state = client.get("/v1/responses", headers=h["auditor"]).json()
+    assert state["owed"] == ["c"] and sorted(state["contained"]) == ["a", "b"]
+    r = client.post("/v1/release", json={"agent_class": "c", "step_up": step_up(h["operator"])}, headers=h["operator"])
+    assert (r.status_code, r.json()["outcome"]) == (200, "cancelled") and calls == []
+    r = client.post("/v1/release", json={"agent_class": "a", "step_up": step_up(h["operator"])}, headers=h["operator"])
+    assert (r.status_code, r.json()["outcome"]) == (200, "released") and calls == [("/v1/unfreeze", "a")]

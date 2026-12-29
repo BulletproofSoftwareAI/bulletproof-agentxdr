@@ -108,7 +108,7 @@ class TokenStore:
     def load_or_empty(cls, path: str | os.PathLike) -> "TokenStore":
         """The configured store, or an empty one (fail-closed) when the file is absent."""
         try:
-            os.stat(path)
+            Path(path).stat()
         except (FileNotFoundError, NotADirectoryError):
             return cls.empty()
         except OSError:

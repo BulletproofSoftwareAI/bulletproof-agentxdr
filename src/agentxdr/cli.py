@@ -34,9 +34,15 @@ def _init_node(config: Config) -> int:
     ContentHasher.load_or_create(config.privacy_key_path)
     Ledger(config.ledger_path, key)  # creates the ledger schema
     print(f"public key: {key.public_hex()}")
-    if config.tokens_path.exists():
+    try:
+        config.tokens_path.stat()
         print(f"tokens file already present at {config.tokens_path}")
         return 0
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as err:
+        print(f"error: tokens file {config.tokens_path} cannot be read: {err.strerror}", file=sys.stderr)
+        return 2
     ingest = add_token(config.tokens_path, "collector", ["ingest"])
     operator = add_token(config.tokens_path, "operator", ["operator"])
     print(f"created tokens file at {config.tokens_path}")

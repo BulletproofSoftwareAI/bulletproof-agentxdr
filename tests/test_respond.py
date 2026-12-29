@@ -822,6 +822,21 @@ def test_a_record_that_is_not_json_any_more_is_named_as_what_is_known_of_it(tmp_
     assert err.count("\n") == 1 and says in err and f"left out: {damaged}." in err, err
 
 
+def test_a_record_that_cannot_be_read_does_not_hide_the_others(tmp_path, monkeypatch):
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    kept = [_owe(plane, "a"), _owe(plane, "b")]
+    damaged = _owe(plane, "c")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", damaged, "}", "")
+    _reopen(tmp_path / "n", "shadow", apps := [])
+    client = TestClient(apps[0])
+    for limit, seqs in ((100, kept), (1, kept[-1:])):  # the damaged one does not use up the limit
+        r = client.get(f"/v1/responses?limit={limit}", headers=h["auditor"])
+        assert r.status_code == 200 and r.json()["owed"] == ["a", "b"]
+        assert [x["seq"] for x in r.json()["responses"]] == seqs
+
+
 def test_an_owed_freeze_that_no_longer_fits_at_start_is_counted_and_named(tmp_path, monkeypatch, capsys):
     """Without the altered cancellation, one class more is owed than the node keeps."""
     import agentxdr.respond.playbooks as pbmod

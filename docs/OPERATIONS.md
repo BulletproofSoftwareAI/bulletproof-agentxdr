@@ -545,6 +545,8 @@ and the node's stderr names the file.
       that is no longer there (502). Then a start in enforce mode sends the freezes that are owed, also
       for a class that should be free. They go out as agent steps come in, up to 5 with each. Lift such a
       freeze with `POST /v1/release` as soon as `contained` names the class and `owed` no longer does.
+      When `owed` is empty and there had been a second warning, go back to the first point: what was
+      left out is still in the ledger.
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
     With business units it does not start while the last record of the default ledger is one of those:
     `chain is broken at record` N.

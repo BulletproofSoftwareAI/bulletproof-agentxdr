@@ -712,11 +712,16 @@ class Plane:
     def records(self, kind: str, limit: int, id_key: str | None = None) -> list[dict[str, Any]]:
         """The newest ``limit`` records of a kind, payload flattened. A payload's own
         ``record_id`` (the step it is about) wins over the record's; ``id_key`` adds the
-        record's own id under that name."""
-        rows = [r for r in self.ledger if r["kind"] == kind][-limit:]
-        return [{"seq": r["seq"], "record_id": r["record_id"], "ts": r["ts"],
-                 **json.loads(r["body"])["payload"], **({id_key: r["record_id"]} if id_key else {})}
-                for r in rows]
+        record's own id under that name. A record whose content cannot be read is left out: the
+        start names it, and one damaged record must not hide the others."""
+        out: list[dict[str, Any]] = []
+        for r in reversed([r for r in self.ledger if r["kind"] == kind]):
+            if len(out) == limit:
+                break
+            with suppress(ValueError, KeyError, TypeError, RecursionError):
+                out.append({"seq": r["seq"], "record_id": r["record_id"], "ts": r["ts"],
+                            **json.loads(r["body"])["payload"], **({id_key: r["record_id"]} if id_key else {})})
+        return out[::-1]
 
     def alerts(self, limit: int, status: str | None = None) -> list[dict[str, Any]]:
         """Alerts with their latest triage (``new`` when never triaged), newest last.

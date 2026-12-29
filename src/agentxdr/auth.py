@@ -107,7 +107,13 @@ class TokenStore:
     @classmethod
     def load_or_empty(cls, path: str | os.PathLike) -> "TokenStore":
         """The configured store, or an empty one (fail-closed) when the file is absent."""
-        return cls.load(path) if Path(path).exists() else cls.empty()
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return cls.empty()
+        except OSError:
+            pass  # there or not, it cannot be read: load() refuses it and says why
+        return cls.load(path)
 
     def authenticate(self, token: Optional[str]) -> Optional[TokenEntry]:
         if not token or len(token) > 512:

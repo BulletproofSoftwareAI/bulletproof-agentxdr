@@ -251,9 +251,13 @@ def _serve(config: Config, host: str, port: int) -> int:
 
     from .server import build_app
 
-    if not config.tokens_path.exists():
+    try:
+        config.tokens_path.stat()
+    except (FileNotFoundError, NotADirectoryError):
         print(f"warning: no tokens file at {config.tokens_path}; every protected endpoint "
               "will answer 401 (run `agentxdr init node`)", file=sys.stderr)
+    except OSError:
+        pass  # build_app refuses it below and says why
     try:
         app = build_app(config)
     except SettingError as err:

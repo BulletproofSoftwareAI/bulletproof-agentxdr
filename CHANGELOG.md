@@ -4,7 +4,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.5.2 — 2026-12-29 — a damaged response record, and a ledger without its node key
 
 ### Before you upgrade
 
@@ -64,6 +64,10 @@ Memory rollback, which is still not available in this version (#18):
 
 - CI checks that the built wheel holds every package file (`scripts/check-wheel.py`). Until now it looked for two.
 - `media/system-overview.md` describes 0.5.1. The slide deck and the video still describe 0.4.5.
+- The docs say that shadow is the default mode and not the only one, and that the Memgraph extra is installed from a
+  checkout. (#41)
+- The release pages on GitHub are filled from this file, and a pull request with a new version needs a dated section
+  here. (#42)
 
 ### Tests
 

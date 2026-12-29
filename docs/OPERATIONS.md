@@ -537,18 +537,19 @@ and the node's stderr names the file.
     up again and sends it in enforce mode, even if you have lifted it at the broker in the meantime.
     In the run that left it out it cannot be cancelled (`POST /v1/release` answers 409). To get rid of it
     before anything is sent, keep the broker settings and:
-    1. Start in shadow mode, which sends no freeze, and make room: cancel owed freezes that are no longer
-       needed (`POST /v1/release`, outcome `cancelled`), at least as many as the warning names.
-       Do not cancel one that `GET /v1/responses` also names under `contained`: that would lift its freeze
-       at the broker. If all are still needed, cancel none. Start in enforce mode once instead: the node
-       sends these, and not the one it left out. It sends them only as agent steps come in, up to 5 with
-       each, so an idle node sends nothing. When `owed` is empty, stop the node and go on with step 2.
-       Do not let it start in enforce mode again before that: such a start would send the left-out one too.
+    1. Start in shadow mode, which sends no freeze, and cancel every owed freeze that is no longer needed
+       (`POST /v1/release`, outcome `cancelled`). That makes room. Do not cancel one that
+       `GET /v1/responses` also names under `contained`: that would lift its freeze at the broker.
+       - If you cancelled at least one, go on with step 2, even if the warning names more than that.
+       - If there was none to cancel, start in enforce mode once: the node sends the freezes it kept, and
+         not the ones it left out. It sends them only as agent steps come in, up to 5 with each, so an
+         idle node sends nothing. When `owed` is empty, stop the node and go on with step 2. Do not let
+         it start in enforce mode again before that: such a start would take up and send others too.
     2. Start in shadow mode again. This start takes up what was left out. If it still prints the
        second warning, go back to step 1.
-    3. Cancel the freeze that had been left out, if it is no longer needed.
-    4. Check that `owed` in `GET /v1/responses` no longer names its class, and names only classes that you
-       want frozen.
+    3. Cancel the freezes that had been left out and are no longer needed.
+    4. Check that `owed` in `GET /v1/responses` names only classes that you want
+       frozen.
     5. Only then start in enforce mode.
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
     With business units it does not start while the last record of the default ledger is one of those:

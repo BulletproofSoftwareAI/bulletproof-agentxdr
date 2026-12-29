@@ -67,7 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger, verify_row, verify_rows
+from ._core.ledger import Ledger, first_not_empty, verify_row, verify_rows
 from .alerts import Alerter, check_threshold
 from .siem import SiemExporter, check_siem_settings
 from .auth import ROLES, StepUpError, TokenEntry, TokenStore, check_step_up
@@ -279,7 +279,7 @@ class Plane:
             # Its folder and files must be its own (no link, no other tenant's file) and its
             # folder 0700, whether new or already there; checked before anything is opened.
             config.check_tenant(tenant, start=True)
-        self.key = key or SigningKey.load_or_create(config.key_path)
+        self.key = key or SigningKey.load_or_create(config.key_path, lambda: first_not_empty(config.ledger_paths()))
         ledger_path, privacy_path = config.tenant_ledger_path(tenant), config.tenant_privacy_key_path(tenant)
         try:  # tried, not predicted: a node that cannot record would answer and lose every event
             self.ledger = Ledger(ledger_path, self.key)
@@ -342,6 +342,7 @@ class Plane:
         # Cases (C2.6), rebuilt from the signed ``case`` records.
         self._case_lock = threading.Lock()
         self._cases: dict[str, dict[str, Any]] = {}
+        self._left_out: list[int] = []  # response records that are not as this node signed them
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
                                 config.tenant_dir(tenant) / "feeds.json", config.feed_interval_s,
@@ -354,8 +355,14 @@ class Plane:
 
     def _read_back(self) -> None:
         """Rebuild the state above from the ledger, in its order. A damaged record is left out if it cannot be
-        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it)."""
+        read back, and does not stop the start: the chain check shows it (or, with business units, refuses it).
+        A response is acted on (an owed freeze is sent), so it also needs its own signature. That a later record is
+        chained to it is not enough: this node goes on recording after a damaged record."""
+        public_hex = self.key.public_hex()
         for r in self.ledger:
+            if r["kind"] in ("response", MEMORY_INTENT) and not verify_row(r, public_hex):
+                self._left_out.append(r["seq"])
+                continue
             with suppress(Exception):
                 kind = r["kind"]
                 payload = json.loads(r["body"])["payload"] if kind in ("response", MEMORY_INTENT, "verdict", "triage", CASE_KIND) else None
@@ -367,6 +374,14 @@ class Plane:
                     self._triage[payload["alert_id"]] = {**payload, "record_id": r["record_id"], "ts": r["ts"]}
                 elif kind == CASE_KIND:
                     apply_case_record(self._cases, r["record_id"], r["ts"], payload)
+
+    def report_left_out(self) -> None:
+        """Say which response records :meth:`_read_back` left out, once the start is not refused."""
+        if self._left_out:
+            named = ", ".join(map(str, self._left_out[:10])) + (", ..." if len(self._left_out) > 10 else "")
+            print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._left_out)} response record(s) are not as "
+                  f"this node signed them and were left out: {named}. A freeze owed in one is not sent, and a release or a "
+                  f"cancellation in one does not count (see \"An altered response record\" in docs/OPERATIONS.md)", file=sys.stderr)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:
@@ -907,6 +922,8 @@ class Tenants:
         self._lock = threading.Lock()
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
             self.get(tenant)
+        for plane in self._planes.values():
+            plane.report_left_out()
 
     def get(self, tenant: str) -> Plane:
         with self._lock:

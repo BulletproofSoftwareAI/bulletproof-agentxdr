@@ -304,6 +304,25 @@ def read_rows(path: Path) -> list[Any]:
         raise ValueError(f"{path} was not checked: {why}") from None
 
 
+def first_not_empty(paths: Iterable[Path]) -> Optional[Path]:
+    """The first of these ledger files that holds a record, or that cannot be read and so may
+    hold one; None when each is absent or empty. Opened read-only."""
+    for path in paths:
+        try:
+            if not path.exists() or not path.stat().st_size:
+                continue
+            db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()
+                        and db.execute("SELECT 1 FROM records LIMIT 1").fetchone()):
+                    return path
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            return path
+    return None
+
+
 #: Stored columns that repeat a field of the signed body; they must agree with it.
 STORED_FIELDS = ("seq", "record_id", "ts", "kind", "prev_hash")
 

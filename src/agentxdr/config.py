@@ -604,6 +604,10 @@ class Config:
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"
 
+    def ledger_paths(self) -> list[Path]:
+        """The default tenant's ledger and each business unit's there is: one node key signs them all."""
+        return [self.ledger_path, *sorted(self.tenants_dir.glob("*/ledger.db"))]
+
     def tenant_privacy_key_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "privacy.key"
 

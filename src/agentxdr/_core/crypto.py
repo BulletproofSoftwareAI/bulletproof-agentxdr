@@ -12,7 +12,7 @@ import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator, Optional
 
 try:
     import fcntl
@@ -73,17 +73,23 @@ class SigningKey:
         return cls(private)
 
     @classmethod
-    def load_or_create(cls, path: Path) -> "SigningKey":
-        """``ValueError`` when it can be neither read nor made."""
+    def load_or_create(cls, path: Path, signed: Callable[[], Optional[Path]] = lambda: None) -> "SigningKey":
+        """``ValueError`` when it can be neither read nor made, or when it is missing and ``signed``
+        names a ledger that is not empty: a new key would not be the one that signed its records."""
         try:
             with one_at_a_time(Path(path).parent):
                 if Path(path).exists():
                     return cls.load(path)
-                key = cls.generate()
-                key.save(path)
-                return key
+                ledger = signed()  # under the lock: a node that starts beside this one makes its key first
+                if ledger is None:
+                    key = cls.generate()
+                    key.save(path)
+                    return key
         except (OSError, ValueError, TypeError) as err:  # TypeError: a key with a password
             raise ValueError(f"{path} cannot be used: {getattr(err, 'strerror', None) or 'not a node key'}") from None
+        raise ValueError(f"{path} is missing, but {ledger} is not an empty ledger, and its records were signed with that "
+                         f"key. No new key was made: restore {Path(path).name} from the same backup as the ledger (see "
+                         f"\"A ledger without its node key\" in docs/OPERATIONS.md)")
 
     def save(self, path: Path) -> None:
         pem = self._private.private_bytes(

@@ -2,7 +2,9 @@
 enforce mode with a broker link. Each playbook has a firing test and a
 non-firing control."""
 
+import hashlib
 import json
+import sqlite3
 from collections import defaultdict
 
 import httpx
@@ -688,3 +690,84 @@ def test_agent_class_is_set_only_for_a_caller_the_broker_bound(principal_identit
         rec["reason"], rec["detail"] = BROKER_BINDING_REASON, detail
     assert from_broker_record(rec).identity.agent_class is None
     assert from_broker_record(broker_exfil()).identity.agent_class == "research"
+
+
+def _reopen(folder):
+    """The node of ``node()`` started again on its data folder, and the calls its broker gets."""
+    calls = []
+
+    def handler(request):
+        if request.url.path == "/v1/feed":
+            return httpx.Response(200, json={"records": []})
+        calls.append((request.url.path, json.loads(request.content)["agent_class"]))
+        return httpx.Response(200, json={"decision_id": "rec_1"})
+
+    cfg = Config(data_dir=folder, mode="enforce", broker_url="http://broker", broker_token=None, broker_contain_token="op")
+    return build_app(cfg, broker_client=httpx.Client(transport=httpx.MockTransport(handler))).state.plane, calls
+
+
+def _alter(folder, seq, old, new, *, rehash=False):
+    """Edit a stored body as an editor of the file can: still JSON, and with ``rehash`` with a hash that fits."""
+    db = sqlite3.connect(folder / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    body = db.execute("SELECT body FROM records WHERE seq = ?", (seq,)).fetchone()[0]
+    assert old in body
+    body = body.replace(old, new)
+    db.execute("UPDATE records SET body = ? WHERE seq = ?", (body, seq))
+    if rehash:
+        db.execute("UPDATE records SET hash = ? WHERE seq = ?", ("sha256:" + hashlib.sha256(body.encode()).hexdigest(), seq))
+    db.commit()
+    db.close()
+
+
+def _owe(plane, cls):
+    body = {"record_id": "rec_x", "playbook": "contain-exfiltration", "steps": [
+        {"action": "contain", "target": {"agent_class": cls}, "outcome": "failed", "pending": True}]}
+    return plane.ledger.append("response", body)["seq"]
+
+
+def test_an_altered_owed_freeze_is_not_sent_and_the_others_are(tmp_path, monkeypatch, capsys):
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    altered = _owe(plane, "owed-class")
+    _owe(plane, "last")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", altered, "owed-class", "other-class")
+    capsys.readouterr()
+    plane, calls = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    plane.responses.retry_pending("enforce")
+    assert calls == [("/v1/freeze", "first"), ("/v1/freeze", "last")]
+    assert err.count("\n") == 1 and f"left out: {altered}." in err and "ledger.db" in err and "-class" not in err, err
+
+
+def test_an_altered_owed_freeze_stays_left_out_once_later_records_are_chained_to_it(tmp_path, monkeypatch, capsys):
+    """The node records on after the damage, so its own signature then stands over the altered record's hash."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    altered = _owe(plane, "owed-class")
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", altered, "owed-class", "other-class", rehash=True)
+    for _ in range(2):
+        plane, _ = _reopen(tmp_path / "n")
+        assert plane.responses.link.pending == {} and f"left out: {altered}." in capsys.readouterr().err
+        plane.ledger.append("check", {"span_id": "s"})
+        plane.ledger._db.close()
+
+
+def test_an_altered_cancellation_leaves_the_signed_freeze_owed(tmp_path, monkeypatch, capsys):
+    """Of the two, the record that can be trusted counts: the freeze is sent, and a person can lift it."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "a")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    seq = plane.ledger.head()
+    plane.ledger._db.close()
+    assert _reopen(tmp_path / "n")[0].responses.link.pending == {}  # control: the cancellation counts
+    assert capsys.readouterr().err == ""
+    _alter(tmp_path / "n", seq, "false positive", "true positive")
+    plane, _ = _reopen(tmp_path / "n")
+    assert set(plane.responses.link.pending) == {"a"} and f"left out: {seq}." in capsys.readouterr().err

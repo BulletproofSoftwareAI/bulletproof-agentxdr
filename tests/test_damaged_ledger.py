@@ -108,8 +108,11 @@ def test_a_damaged_record_of_any_kind(ready, tmp_path, monkeypatch, capsys, colu
                 code, err = _serve(cfg, monkeypatch, capsys)
                 if column == "signature" and value != WRONG["bytes"] and seq < len(PAYLOADS):
                     # Its content is proven all the same: the next record holds its hash, and the last signature
-                    # covers that. So the node starts, and only the full check names the record.
-                    if (code, err, cli._verify_ledger(cfg)) != (0, "", 1):
+                    # covers that. So the node starts, and only the full check names the record. A response is
+                    # acted on, so it needs its own: it is left out, and the start says so.
+                    told = f" 1 response record(s) are not as this node signed them and were left out: {seq}." in err
+                    acted_on = kind in ("response", "memory_intent")
+                    if (code, err.count("\n"), told, cli._verify_ledger(cfg)) != (0, int(acted_on), acted_on, 1):
                         wrong.append((kind, code, err[:200]))
                     continue
                 if code != 2 or err.count("\n") != 1 or not err.startswith(f"error: {cfg.ledger_path}: the chain is broken"):
@@ -173,3 +176,44 @@ def test_a_key_file_is_there_whole_or_not_at_all(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         crypto.write_private(tmp_path / "k", b"after")
     assert (tmp_path / "k").read_bytes() == b"before" and [p.name for p in tmp_path.iterdir()] == ["k"]
+
+
+def _start(how, cfg, monkeypatch, capsys):
+    """``(exit code, stderr)`` of ``serve`` or ``init node``."""
+    if how == "serve":
+        return _serve(cfg, monkeypatch, capsys)
+    monkeypatch.setenv("AGENTXDR_DATA_DIR", str(cfg.data_dir))
+    capsys.readouterr()
+    return cli.main(["init", "node"]), capsys.readouterr().err
+
+
+@pytest.mark.parametrize("how", ["serve", "init node"])
+@pytest.mark.parametrize("whose", ["the default tenant's", "a business unit's"])
+def test_a_ledger_with_records_and_no_node_key_is_refused(tmp_path, monkeypatch, capsys, how, whose):
+    cfg, _ = _node(tmp_path / "n", False)
+    ledger = cfg.ledger_path
+    if whose == "a business unit's":  # only that one was restored
+        ledger = cfg.tenant_ledger_path("acme")
+        ledger.parent.mkdir(parents=True)
+        cfg.ledger_path.rename(ledger)
+    before, kept = ledger.read_bytes(), cfg.key_path.rename(tmp_path / "kept")
+    code, err = _start(how, cfg, monkeypatch, capsys)
+    assert code == 2 and err.count("\n") == 1 and err.startswith("error: "), err
+    assert f"{cfg.key_path} is missing, but {ledger} is not an empty ledger" in err and "restore node.key" in err
+    assert not cfg.key_path.exists() and ledger.read_bytes() == before
+    kept.rename(cfg.key_path)  # what the line asks for
+    assert _start(how, cfg, monkeypatch, capsys) == (0, "")
+
+
+@pytest.mark.parametrize("how", ["serve", "init node"])
+@pytest.mark.parametrize("ledger", ["none", "no bytes", "no records"])
+def test_control_a_first_start_makes_a_node_key(tmp_path, monkeypatch, capsys, how, ledger):
+    cfg, _ = _node(tmp_path / "n", False)
+    cfg.ledger_path.unlink()
+    if ledger == "no bytes":
+        cfg.ledger_path.touch()
+    elif ledger == "no records":
+        Ledger(cfg.ledger_path, SigningKey.load(cfg.key_path))._db.close()
+    cfg.key_path.unlink()
+    assert _start(how, cfg, monkeypatch, capsys) == (0, "")
+    assert cfg.key_path.exists()

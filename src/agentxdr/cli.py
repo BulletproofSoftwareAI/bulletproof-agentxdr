@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from ._core.crypto import SigningKey
-from ._core.ledger import Ledger, read_rows, verify_rows
+from ._core.ledger import Ledger, first_not_empty, read_rows, verify_rows
 from .auth import ROLES, AuthConfigError, TokenStore, add_token
 from .config import WHERE_TO_CHANGE, Config, SettingError, mode_line
 from .privacy import ContentHasher
@@ -29,7 +29,7 @@ from .tenancy import DEFAULT_TENANT, TenantIdError, check_ledger_owner, check_te
 def _init_node(config: Config) -> int:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     there = config.key_path.exists()
-    key = SigningKey.load_or_create(config.key_path)
+    key = SigningKey.load_or_create(config.key_path, lambda: first_not_empty(config.ledger_paths()))
     print(f"node key already present at {config.key_path}" if there else f"created node key at {config.key_path}")
     ContentHasher.load_or_create(config.privacy_key_path)
     Ledger(config.ledger_path, key)  # creates the ledger schema

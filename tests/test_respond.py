@@ -773,9 +773,15 @@ def test_an_altered_cancellation_leaves_the_signed_freeze_owed(tmp_path, monkeyp
     assert set(plane.responses.link.pending) == {"a"} and f"left out: {seq}." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("body", [
+    lambda b: b,
+    lambda b: json.dumps(json.loads(b), indent=1),
+    lambda b: b.replace('"kind":"response"', '"\\u006bind":"\\u0072esponse"'),
+    lambda b: b.replace('"kind":"response"', '"kind": "response')[:-1],
+], ids=["as signed", "other spaces", "escapes", "not JSON any more"])
 @pytest.mark.parametrize("kind", ["check", "Response"])
-def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch, capsys, kind):
-    """The signed body still says that it is a response."""
+def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch, capsys, kind, body):
+    """Its content still says that it is a response, however it is written."""
     node(tmp_path, monkeypatch)
     plane, _ = _reopen(tmp_path / "n")
     _owe(plane, "first")
@@ -784,7 +790,8 @@ def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch
     plane.ledger._db.close()
     db = sqlite3.connect(tmp_path / "n" / "ledger.db")
     db.execute("DROP TRIGGER records_no_update")
-    db.execute("UPDATE records SET kind = ? WHERE seq = ?", (kind, altered))
+    stored = db.execute("SELECT body FROM records WHERE seq = ?", (altered,)).fetchone()[0]
+    db.execute("UPDATE records SET kind = ?, body = ? WHERE seq = ?", (kind, body(stored), altered))
     db.commit()
     db.close()
     capsys.readouterr()
@@ -815,7 +822,26 @@ def test_an_owed_freeze_that_no_longer_fits_at_start_is_counted_and_named(tmp_pa
     plane, _ = _reopen(tmp_path / "n")
     err = capsys.readouterr().err
     assert set(plane.responses.link.pending) == {"a", "b"} and plane.engine.counters["pending_dropped"] == 1
-    assert err.count("\n") == 2 and "1 owed freeze(s)" in err and err.endswith("yourself if still needed: 'c'\n"), err
+    assert err.count("\n") == 2 and "1 owed freeze(s)" in err and err.endswith(" docs/OPERATIONS.md): 'c'\n"), err
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")  # room again: only that start had left it out
+    assert set(plane.responses.link.pending) == {"b", "c"}
+
+
+def test_every_left_out_record_is_named(tmp_path, monkeypatch, capsys):
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    altered = [_owe(plane, f"owed-{i}") for i in range(12)]
+    plane.ledger._db.close()
+    db = sqlite3.connect(tmp_path / "n" / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    db.execute("UPDATE records SET body = replace(body, 'owed-', 'other-') WHERE kind = 'response'")
+    db.commit()
+    db.close()
+    capsys.readouterr()
+    _reopen(tmp_path / "n")
+    assert f"left out: {', '.join(map(str, altered))}." in capsys.readouterr().err
 
 
 def test_an_owed_freeze_fits_again_when_a_later_record_makes_room(tmp_path, monkeypatch, capsys):

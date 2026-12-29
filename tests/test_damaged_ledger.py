@@ -205,7 +205,7 @@ def test_a_ledger_with_records_and_no_node_key_is_refused(tmp_path, monkeypatch,
     assert _start(how, cfg, monkeypatch, capsys) == (0, "")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="the superuser can read any folder")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
 @pytest.mark.parametrize("how", ["serve", "init node"])
 @pytest.mark.parametrize("which", ["the tenants folder", "a business unit's folder"])
 def test_a_folder_that_may_hold_a_ledger_and_cannot_be_read_is_refused(tmp_path, monkeypatch, capsys, how, which):

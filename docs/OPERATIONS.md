@@ -44,7 +44,9 @@ agentxdr serve --host 0.0.0.0 --port 8701
 key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 `tokens.yaml` (token hashes). All key files are created 0600; keep the data dir
 out of version control and backups that leave the host. Back up `node.key`, `privacy.key` and
-every `ledger.db` together: a ledger is of use only with the key that signed it (see
+every `ledger.db` together: the node goes on with a ledger only with the key that signed it. With
+the public key alone you can still check and replay it (`agentxdr replay --ledger <file> --public-key
+<key>`), but the node cannot add to it (see
 [A ledger without its node key](#a-ledger-or-folder-the-node-refuses)).
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
@@ -498,8 +500,8 @@ and the node's stderr names the file.
     had not been written, without a message. One that was altered and can still be read counts there.
 - **An altered response record.** The node acts on these (an owed freeze is sent to the broker), so at
   start each one needs its own valid signature by this node's key. Any other is left out, and the
-  start prints `warning: <ledger>: N response record(s) are not as this node signed them` with their
-  record numbers. All other response records count as before. A record whose `kind` column was altered
+  start prints `warning: <ledger>: N response record(s) are not as this node signed them` with all their
+  record numbers. For a business unit admitted while the node runs, it is printed at its first request. All other response records count as before. A record whose `kind` column was altered
   and whose content still says `response` is named too.
   - Before you freeze or lift anything because of this, compare three things for the class: whether the
     broker has it frozen now, who froze it and why (the broker's own log and the freeze's reason), and
@@ -514,9 +516,13 @@ and the node's stderr names the file.
   - A class contained in such a record is not listed as contained and cannot be released here. The
     freeze at the broker stays, and it may still be needed: damage to the signature alone leaves the
     decision as it was. Lift it at the broker only when the comparison shows that its reason is gone.
-  - If a cancellation is left out, more freezes can be owed than the 1000 the node keeps. It drops the
-    newest above that, counts them as `pending_dropped` and prints a second warning with their classes:
-    freeze them at the broker yourself if they are still needed.
+  - If a cancellation is left out, more freezes can be owed than the 1000 the node keeps. It leaves
+    out the newest above that, counts them as `pending_dropped` and prints a second warning with their
+    classes: freeze them at the broker yourself if they are still needed. This is for the current run
+    only. The records stay in the ledger, so once others are settled, a later start takes such a freeze
+    up again and sends it in enforce mode, even if you have lifted it at the broker in the meantime.
+    Before a start in enforce mode, start in shadow mode and cancel what is no longer needed
+    (`POST /v1/release`).
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
     With business units it does not start while the last record of the default ledger is one of those:
     `chain is broken at record` N.

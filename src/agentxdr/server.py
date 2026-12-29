@@ -235,14 +235,11 @@ class CaseStatusBody(BaseModel):
 
 
 def _signed_as_response(body: Any) -> bool:
-    """Whether a stored body names itself a record the node acts on, whatever its ``kind`` column says.
-    The text is looked at first: parsing every body would slow the start."""
-    if not isinstance(body, str) or not any(f'"kind":"{k}"' in body for k in ACTED_ON):
-        return False
+    """Whether a stored body names itself a record the node acts on, whatever its ``kind`` column says."""
     try:
         return json.loads(body).get("kind") in ACTED_ON
     except Exception:  # noqa: BLE001 - damaged, and it may have been one
-        return True
+        return any(k in str(body) for k in ACTED_ON)
 
 
 class UnknownId(KeyError):
@@ -393,14 +390,14 @@ class Plane:
     def report_left_out(self) -> None:
         """Say which response records and owed freezes :meth:`_read_back` left out, once the start is not refused."""
         if self._left_out:
-            named = ", ".join(map(str, self._left_out[:10])) + (", ..." if len(self._left_out) > 10 else "")
+            named = ", ".join(map(str, self._left_out))
             print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._left_out)} response record(s) are not as "
                   f"this node signed them and were left out: {named}. A freeze owed in one is not sent, and a release or a "
                   f"cancellation in one does not count (see \"An altered response record\" in docs/OPERATIONS.md)", file=sys.stderr)
         if self._not_kept:
             print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._not_kept)} owed freeze(s) are more than "
-                  f"the node keeps and were dropped. Freeze these classes at the broker yourself if still needed: "
-                  f"{', '.join(map(ascii, self._not_kept))}", file=sys.stderr)
+                  f"the node keeps and are left out until the next start (see \"An altered response record\" in "
+                  f"docs/OPERATIONS.md): {', '.join(map(ascii, self._not_kept))}", file=sys.stderr)
 
     @staticmethod
     def _graph(config: Config, tenant: str = DEFAULT_TENANT) -> GraphStore:
@@ -939,8 +936,10 @@ class Tenants:
         self._planes: dict[str, Plane] = {DEFAULT_TENANT: self.default}
         self._failed: set[str] = set()  # admitted after start, and its state could not be used
         self._lock = threading.Lock()
+        self._started = False
         for tenant in sorted({e.tenant for e in tokens.entries} - {DEFAULT_TENANT}):
             self.get(tenant)
+        self._started = True
         for plane in self._planes.values():
             plane.report_left_out()
 
@@ -958,6 +957,8 @@ class Tenants:
                 plane = Plane(self.config, tenant=tenant, key=self.default.key)
                 self._planes[tenant] = plane
                 self._failed.discard(tenant)
+                if self._started:
+                    plane.report_left_out()
             return plane
 
     def plane_for(self, caller: TokenEntry) -> Plane:

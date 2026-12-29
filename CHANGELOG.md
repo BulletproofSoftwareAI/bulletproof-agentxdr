@@ -37,7 +37,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   any other unreadable file.
 - A freeze owed in a response record that was altered is no longer sent to the broker after a start. The node leaves out
   each response record that does not carry its own valid signature, says so on stderr with the record numbers, and sends
-  the other owed freezes as before. If more are then owed than the 1000 it keeps, it counts and names those it drops.
+  the other owed freezes as before. If more are then owed than the 1000 it keeps, it counts and names those it leaves out
+  of that run.
   See "An altered response record" in `docs/OPERATIONS.md`.
 - `serve` and `init node` no longer make a new `node.key` beside a ledger that holds records. They stop and say to restore
   the key from the same backup. The same when a ledger or a business unit's folder cannot be read. A first start, with no

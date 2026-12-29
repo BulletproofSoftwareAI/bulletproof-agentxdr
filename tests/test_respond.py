@@ -928,9 +928,11 @@ def test_the_way_out_when_every_owed_freeze_is_still_needed(tmp_path, monkeypatc
     plane.ledger._db.close()
     monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
     plane, calls = _reopen(tmp_path / "n", "enforce", apps := [])
-    plane.responses.retry_pending("enforce")
+    client = TestClient(apps[0])
+    assert client.get("/v1/responses", headers=h["auditor"]).json()["owed"] == ["a", "b"] and calls == []  # idle
+    assert client.post("/v1/ingest/otel", json=_exfil_span(), headers=h["ingest"]).status_code == 200
     assert sorted(calls) == [("/v1/freeze", "a"), ("/v1/freeze", "b")]
-    state = TestClient(apps[0]).get("/v1/responses", headers=h["auditor"]).json()
+    state = client.get("/v1/responses", headers=h["auditor"]).json()
     assert state["owed"] == [] and sorted(state["contained"]) == ["a", "b"]
     plane.ledger._db.close()
     plane, calls = _reopen(tmp_path / "n", "shadow", apps := [])

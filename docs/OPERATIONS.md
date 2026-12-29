@@ -541,7 +541,8 @@ and the node's stderr names the file.
        needed (`POST /v1/release`, outcome `cancelled`), at least as many as the warning names.
        Do not cancel one that `GET /v1/responses` also names under `contained`: that would lift its freeze
        at the broker. If all are still needed, cancel none. Start in enforce mode once instead: the node
-       sends these, and not the one it left out. When `owed` is empty, stop the node and go on with step 2.
+       sends these, and not the one it left out. It sends them only as agent steps come in, up to 5 with
+       each, so an idle node sends nothing. When `owed` is empty, stop the node and go on with step 2.
        Do not let it start in enforce mode again before that: such a start would send the left-out one too.
     2. Start in shadow mode again. This start takes up what was left out. If it still prints the
        second warning, go back to step 1.

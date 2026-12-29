@@ -44,10 +44,19 @@ agentxdr serve --host 0.0.0.0 --port 8701
 key), `privacy.key` (HMAC key for content digests), `ledger.db`, and
 `tokens.yaml` (token hashes). All key files are created 0600; keep the data dir
 out of version control and backups that leave the host. Back up `node.key`, `privacy.key` and
-every `ledger.db` together: the node goes on with a ledger only with the key that signed it. With
-the public key alone you can still check and replay it (`agentxdr replay --ledger <file> --public-key
-<key>`), but the node cannot add to it (see
-[A ledger without its node key](#a-ledger-or-folder-the-node-refuses)).
+every `ledger.db` together. With the public key alone you can still check and replay a ledger
+(`agentxdr replay --ledger <file> --public-key <key>`), but the node cannot add to it.
+
+At start the node notices only that `node.key` is missing (see
+[A ledger without its node key](#a-ledger-or-folder-the-node-refuses)). With a different key it
+starts all the same, goes on in the ledger under that new identity, and leaves out the response
+records from before: a start that works does not show that you put back the right key. So after a
+restore, and before you start the node, run `agentxdr verify-ledger` as the node's account, with the
+node's `AGENTXDR_DATA_DIR`, and once more with `--tenant <id>` for each business unit.
+`ledger intact` (exit 0) on a ledger that holds records means that `node.key` signed all of them.
+`ledger BROKEN at seq 1` (exit 1) means that it is not the key that signed the ledger, that record 1 is
+damaged, or that the key was already replaced once before: do not start the node until you know which.
+An empty ledger is `intact` with any key.
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
 the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
@@ -497,12 +506,16 @@ and the node's stderr names the file.
     record although it answered 200. The web console loads all these lists at sign-in, so it may not open: use
     `agentxdr verify-ledger` on the node.
   - A record the node cannot read back is left out of its triage, case and verdict state, as if it
-    had not been written, without a message. One that was altered and can still be read counts there.
+    had not been written. If its content is not a record at all (broken JSON, say), the start prints
+    `warning: <ledger>: N record(s) cannot be read and were left out` with all their record numbers;
+    otherwise there is no message. One that was altered and can still be read counts there.
 - **An altered response record.** The node acts on these (an owed freeze is sent to the broker), so at
   start each one needs its own valid signature by this node's key. Any other is left out, and the
   start prints `warning: <ledger>: N response record(s) are not as this node signed them` with all their
   record numbers. For a business unit admitted while the node runs, it is printed at its first request. All other response records count as before. A record whose `kind` column was altered
-  and whose content still says `response` is named too.
+  and whose content still says `response` is named too. If the content cannot be read and the column does
+  not say `response`, the record is in the warning about records that `cannot be read`: it may have been
+  a response, so compare as below.
   - Before you freeze or lift anything because of this, compare three things for the class: whether the
     broker has it frozen now, who froze it and why (the broker's own log and the freeze's reason), and
     whether that reason still holds (the alert and the steps in this ledger, or in a backup from before
@@ -521,8 +534,16 @@ and the node's stderr names the file.
     classes: freeze them at the broker yourself if they are still needed. This is for the current run
     only. The records stay in the ledger, so once others are settled, a later start takes such a freeze
     up again and sends it in enforce mode, even if you have lifted it at the broker in the meantime.
-    Before a start in enforce mode, start in shadow mode and cancel what is no longer needed
-    (`POST /v1/release`).
+    In the run that left it out it cannot be cancelled (`POST /v1/release` answers 409). To get rid of it
+    before anything is sent, keep the broker settings and:
+    1. Start in shadow mode, which sends no freeze, and make room: cancel owed freezes that are no longer
+       needed (`POST /v1/release`, outcome `cancelled`), at least as many as the warning names.
+    2. Start in shadow mode again. This start takes up what was left out. If it still prints the
+       second warning, go back to step 1.
+    3. Cancel the freeze that had been left out, if it is no longer needed.
+    4. Check that `owed` in `GET /v1/responses` no longer names its class, and names only classes that you
+       want frozen.
+    5. Only then start in enforce mode.
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
     With business units it does not start while the last record of the default ledger is one of those:
     `chain is broken at record` N.

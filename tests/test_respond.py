@@ -692,7 +692,7 @@ def test_agent_class_is_set_only_for_a_caller_the_broker_bound(principal_identit
     assert from_broker_record(broker_exfil()).identity.agent_class == "research"
 
 
-def _reopen(folder):
+def _reopen(folder, mode="enforce", apps=None):
     """The node of ``node()`` started again on its data folder, and the calls its broker gets."""
     calls = []
 
@@ -702,8 +702,11 @@ def _reopen(folder):
         calls.append((request.url.path, json.loads(request.content)["agent_class"]))
         return httpx.Response(200, json={"decision_id": "rec_1"})
 
-    cfg = Config(data_dir=folder, mode="enforce", broker_url="http://broker", broker_token=None, broker_contain_token="op")
-    return build_app(cfg, broker_client=httpx.Client(transport=httpx.MockTransport(handler))).state.plane, calls
+    cfg = Config(data_dir=folder, mode=mode, broker_url="http://broker", broker_token=None, broker_contain_token="op")
+    app = build_app(cfg, broker_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    if apps is not None:
+        apps.append(app)
+    return app.state.plane, calls
 
 
 def _alter(folder, seq, old, new, *, rehash=False):
@@ -777,8 +780,7 @@ def test_an_altered_cancellation_leaves_the_signed_freeze_owed(tmp_path, monkeyp
     lambda b: b,
     lambda b: json.dumps(json.loads(b), indent=1),
     lambda b: b.replace('"kind":"response"', '"\\u006bind":"\\u0072esponse"'),
-    lambda b: b.replace('"kind":"response"', '"kind": "response')[:-1],
-], ids=["as signed", "other spaces", "escapes", "not JSON any more"])
+], ids=["as signed", "other spaces", "escapes"])
 @pytest.mark.parametrize("kind", ["check", "Response"])
 def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch, capsys, kind, body):
     """Its content still says that it is a response, however it is written."""
@@ -799,6 +801,25 @@ def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch
     err = capsys.readouterr().err
     assert set(plane.responses.link.pending) == {"first"}
     assert err.count("\n") == 1 and f"left out: {altered}." in err, err
+
+
+@pytest.mark.parametrize("kind", ["check", "response"])
+@pytest.mark.parametrize("note", ["response timeout", "timeout"])
+def test_a_record_that_is_not_json_any_more_is_named_as_what_is_known_of_it(tmp_path, monkeypatch, capsys, kind, note):
+    """A response if its column says so. Else unreadable: a word somewhere in its text does not make it one."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    damaged = plane.ledger.append(kind, {"note": note})["seq"]
+    _owe(plane, "last")
+    plane.ledger._db.close()
+    capsys.readouterr()
+    _alter(tmp_path / "n", damaged, "}", "")
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"first", "last"}
+    says = "1 response record(s) are not as this node signed them" if kind == "response" else "1 record(s) cannot be read"
+    assert err.count("\n") == 1 and says in err and f"left out: {damaged}." in err, err
 
 
 def test_an_owed_freeze_that_no_longer_fits_at_start_is_counted_and_named(tmp_path, monkeypatch, capsys):
@@ -857,3 +878,41 @@ def test_an_owed_freeze_fits_again_when_a_later_record_makes_room(tmp_path, monk
     capsys.readouterr()
     plane, _ = _reopen(tmp_path / "n")
     assert set(plane.responses.link.pending) == {"b", "c"} and capsys.readouterr().err == ""
+
+
+def test_the_way_out_for_a_freeze_that_did_not_fit(tmp_path, monkeypatch, capsys):
+    """The steps of docs/OPERATIONS.md, "An altered response record", through the API."""
+    import agentxdr.respond.playbooks as pbmod
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+
+    def start(mode):
+        capsys.readouterr()
+        plane, calls = _reopen(tmp_path / "n", mode, apps := [])
+        return TestClient(apps[0]), plane, calls, capsys.readouterr().err
+
+    def cancel(client, cls):
+        r = client.post("/v1/release", json={"agent_class": cls, "step_up": step_up(h["operator"])}, headers=h["operator"])
+        return r.status_code, r.json().get("outcome")
+
+    def owed(client):
+        return client.get("/v1/responses", headers=h["auditor"]).json()["owed"]
+
+    client, plane, calls, err = start("shadow")
+    assert owed(client) == ["a", "b"] and err.endswith(": 'c'\n")
+    assert cancel(client, "a") == (200, "cancelled")  # makes room
+    assert cancel(client, "c") == (409, None)  # not in this run: it was left out
+    plane.ledger._db.close()
+    client, plane, calls, err = start("shadow")
+    assert owed(client) == ["b", "c"] and err == ""
+    assert cancel(client, "c") == (200, "cancelled")
+    assert owed(client) == ["b"]
+    assert plane.responses.retry_pending("shadow") == [] and calls == []  # nothing was sent up to here
+    plane.ledger._db.close()
+    client, plane, calls, err = start("enforce")
+    plane.responses.retry_pending("enforce")
+    assert calls == [("/v1/freeze", "b")] and err == ""

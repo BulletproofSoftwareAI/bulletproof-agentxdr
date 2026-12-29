@@ -139,13 +139,15 @@ def test_control_the_same_nodes_undamaged(tmp_path, monkeypatch, capsys):
         assert cli._verify_ledger(cfg) == 0
 
 
-def test_the_records_beside_a_damaged_one_are_still_read_back(tmp_path):
+def test_the_records_beside_a_damaged_one_are_still_read_back(tmp_path, capsys):
     cfg, _ = _node(tmp_path / "n", False)
     ledger = Ledger(cfg.ledger_path, SigningKey.load(cfg.key_path))
     ledger.append("triage", {"alert_id": "alr_2", "state": "ack"})
     ledger._db.close()
     _damage(cfg.ledger_path, 10, "body", WRONG["not JSON"])
+    capsys.readouterr()
     plane = build_app(cfg).state.plane
+    assert "1 record(s) cannot be read and were left out: 10." in capsys.readouterr().err
     assert list(plane._triage) == ["alr_2"]
     assert len(plane._cases) == 1 and plane._verdicts_seen == {"b_1"} and plane.responses.link.contained == {"a"}
 
@@ -267,6 +269,7 @@ def test_a_ledger_from_before_the_node_key_was_replaced(tmp_path, monkeypatch, c
         ledger = Ledger(cfg.ledger_path, new)
         ledger.append("check", {"span_id": "spn_2"})
         ledger._db.close()
+    assert cli._verify_ledger(cfg) == 1 and "BROKEN at seq 1\n" in capsys.readouterr().err  # the check before a start
     code, err = _serve(cfg, monkeypatch, capsys)
     if units and not since:
         assert code == 2 and f"the chain is broken at record {len(PAYLOADS)}" in err, err

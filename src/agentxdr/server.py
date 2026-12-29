@@ -234,12 +234,13 @@ class CaseStatusBody(BaseModel):
     note: Optional[_Note] = None
 
 
-def _signed_as_response(body: Any) -> bool:
-    """Whether a stored body names itself a record the node acts on, whatever its ``kind`` column says."""
+def _signed_as_response(body: Any) -> Optional[bool]:
+    """Whether a stored body names itself a record the node acts on, whatever its ``kind`` column says. None if it
+    cannot be read: a word somewhere in it does not say what it was."""
     try:
         return json.loads(body).get("kind") in ACTED_ON
-    except Exception:  # noqa: BLE001 - damaged, and it may have been one
-        return any(k in str(body) for k in ACTED_ON)
+    except Exception:  # noqa: BLE001 - damaged
+        return None
 
 
 class UnknownId(KeyError):
@@ -353,6 +354,7 @@ class Plane:
         self._case_lock = threading.Lock()
         self._cases: dict[str, dict[str, Any]] = {}
         self._left_out: list[int] = []  # response records that are not as this node signed them
+        self._unreadable: list[int] = []  # records whose content cannot be read, and whose kind is not response
         self._not_kept: list[str] = []  # classes owed a freeze in the ledger, more than are kept
         self._read_back()
         self.feeds = FeedPuller(lambda event: self.ingest(event, inline=False),
@@ -371,8 +373,12 @@ class Plane:
         chained to it is not enough: this node goes on recording after a damaged record."""
         public_hex = self.key.public_hex()
         for r in self.ledger:
-            if (r["kind"] in ACTED_ON or _signed_as_response(r["body"])) and not verify_row(r, public_hex):
+            response = _signed_as_response(r["body"])
+            if (r["kind"] in ACTED_ON or response) and not verify_row(r, public_hex):
                 self._left_out.append(r["seq"])
+                continue
+            if response is None:
+                self._unreadable.append(r["seq"])
                 continue
             with suppress(Exception):
                 kind = r["kind"]
@@ -388,12 +394,16 @@ class Plane:
         self._not_kept = self.responses.drop_excess()
 
     def report_left_out(self) -> None:
-        """Say which response records and owed freezes :meth:`_read_back` left out, once the start is not refused."""
+        """Say which records and owed freezes :meth:`_read_back` left out, once the start is not refused."""
         if self._left_out:
             named = ", ".join(map(str, self._left_out))
             print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._left_out)} response record(s) are not as "
                   f"this node signed them and were left out: {named}. A freeze owed in one is not sent, and a release or a "
                   f"cancellation in one does not count (see \"An altered response record\" in docs/OPERATIONS.md)", file=sys.stderr)
+        if self._unreadable:
+            print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._unreadable)} record(s) cannot be read "
+                  f"and were left out: {', '.join(map(str, self._unreadable))}. What they were is not known (see \"An altered "
+                  f"response record\" in docs/OPERATIONS.md)", file=sys.stderr)
         if self._not_kept:
             print(f"warning: {self.config.tenant_ledger_path(self.tenant)}: {len(self._not_kept)} owed freeze(s) are more than "
                   f"the node keeps and are left out until the next start (see \"An altered response record\" in "

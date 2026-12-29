@@ -38,11 +38,12 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - A freeze owed in a response record that was altered is no longer sent to the broker after a start. The node leaves out
   each response record that does not carry its own valid signature, says so on stderr with the record numbers, and sends
   the other owed freezes as before. If more are then owed than the 1000 it keeps, it counts and names those it leaves out
-  of that run.
+  of that run. A record whose content cannot be read is named on stderr too, as unreadable.
   See "An altered response record" in `docs/OPERATIONS.md`.
 - `serve` and `init node` no longer make a new `node.key` beside a ledger that holds records. They stop and say to restore
   the key from the same backup. The same when a ledger or a business unit's folder cannot be read. A first start, with no
-  ledger or an empty one, makes the key as before.
+  ledger or an empty one, makes the key as before. A different key is still not noticed at start: "Run" in
+  `docs/OPERATIONS.md` has the check to run after a restore.
 - Error lines about the alert threshold, the SIEM settings and Memgraph name the old `AGENTDR_` setting when that is the
   one that is set.
 - Started as a Uvicorn factory (`agentxdr.server:build_app`), the node also logs its mode and warns about business units

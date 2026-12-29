@@ -104,6 +104,11 @@ def test_add_token_rejects_duplicates_and_bad_roles(tmp_path):
         add_token(path, "c", [])
 
 
+def test_a_tokens_path_with_a_slash_at_its_end_is_loaded(tmp_path):
+    add_token(tmp_path / "tokens.yaml", "a", ["auditor"])
+    assert [e.name for e in TokenStore.load_or_empty(f"{tmp_path}/tokens.yaml/").entries] == ["a"]
+
+
 def test_malformed_tokens_file_is_rejected(tmp_path):
     path = tmp_path / "tokens.yaml"
     path.write_text("tokens:\n  - name: x\n    sha256: nothex\n    roles: [ingest]\n")

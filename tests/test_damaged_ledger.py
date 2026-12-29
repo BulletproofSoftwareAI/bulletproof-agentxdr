@@ -227,6 +227,27 @@ def test_a_folder_that_may_hold_a_ledger_and_cannot_be_read_is_refused(tmp_path,
     assert not cfg.key_path.exists()
 
 
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root reads a folder whatever its mode, and Windows has no owner")
+@pytest.mark.parametrize("how", ["serve", "init node"])
+def test_a_tokens_file_in_a_folder_that_cannot_be_read_is_refused(tmp_path, monkeypatch, capsys, how):
+    """On Python 3.12 the look for the file ended a start in a traceback; 3.14 took it as absent."""
+    cfg, _ = _node(tmp_path / "n", False)
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    cfg = dataclasses.replace(cfg, tokens_file=cfg.tokens_path.rename(closed / "tokens.yaml"))
+    monkeypatch.setenv("AGENTXDR_TOKENS_FILE", str(cfg.tokens_path))  # for init node
+    closed.chmod(0)
+    try:
+        code, err = _start(how, cfg, monkeypatch, capsys)
+    finally:
+        closed.chmod(0o700)
+    assert (code, err) == (2, f"error: tokens file {cfg.tokens_path} cannot be read: Permission denied\n")
+    assert _serve(cfg, monkeypatch, capsys) == (0, "")
+    cfg.tokens_path.unlink()
+    code, err = _serve(cfg, monkeypatch, capsys)
+    assert code == 0 and err.startswith("warning: no tokens file at"), err
+
+
 @pytest.mark.parametrize("how", ["serve", "init node"])
 def test_a_records_table_named_in_capitals_counts_too(tmp_path, monkeypatch, capsys, how):
     """SQLite finds a table whatever the case of its name, so the node would use this one."""

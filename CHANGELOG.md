@@ -4,6 +4,14 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Fixed
+
+- `agentxdr serve` refuses a tokens file that cannot be looked at, for example in a folder the node may not open, in one
+  line. On Python 3.11 and 3.12 it ended in a traceback; 3.14 took the file as absent. `agentxdr init node` now names the
+  tokens file in that case; it blamed the node's keys or the ledger.
+
 ## 0.5.2 — 2026-12-29 — a damaged response record, and a ledger without its node key
 
 ### Before you upgrade

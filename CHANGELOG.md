@@ -4,7 +4,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.5.2 — 2026-12-29 — a damaged response record, and a ledger without its node key
 
 ### Before you upgrade
 

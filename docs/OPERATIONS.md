@@ -539,9 +539,10 @@ and the node's stderr names the file.
     before anything is sent, keep the broker settings and:
     1. Start in shadow mode, which sends no freeze, and make room: cancel owed freezes that are no longer
        needed (`POST /v1/release`, outcome `cancelled`), at least as many as the warning names.
-       If all of them are still needed, freeze such a class at the broker yourself, check there that it is
-       frozen, and only then cancel it here. The cancellation sends nothing, so the freeze at the broker
-       stays, but it is not listed as contained here: lift it later at the broker.
+       Do not cancel one that `GET /v1/responses` also names under `contained`: that would lift its freeze
+       at the broker. If all are still needed, cancel none. Start in enforce mode once instead: the node
+       sends these, and not the one it left out. When `owed` is empty, stop the node and go on with step 2.
+       Do not let it start in enforce mode again before that: such a start would send the left-out one too.
     2. Start in shadow mode again. This start takes up what was left out. If it still prints the
        second warning, go back to step 1.
     3. Cancel the freeze that had been left out, if it is no longer needed.

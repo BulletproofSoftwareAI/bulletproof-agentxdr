@@ -916,3 +916,26 @@ def test_the_way_out_for_a_freeze_that_did_not_fit(tmp_path, monkeypatch, capsys
     client, plane, calls, err = start("enforce")
     plane.responses.retry_pending("enforce")
     assert calls == [("/v1/freeze", "b")] and err == ""
+
+
+def test_the_way_out_when_every_owed_freeze_is_still_needed(tmp_path, monkeypatch, capsys):
+    """The other way in step 1 of those steps: one start in enforce mode settles what was kept, and only that."""
+    import agentxdr.respond.playbooks as pbmod
+    _, h, _ = node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    plane, calls = _reopen(tmp_path / "n", "enforce", apps := [])
+    plane.responses.retry_pending("enforce")
+    assert sorted(calls) == [("/v1/freeze", "a"), ("/v1/freeze", "b")]
+    state = TestClient(apps[0]).get("/v1/responses", headers=h["auditor"]).json()
+    assert state["owed"] == [] and sorted(state["contained"]) == ["a", "b"]
+    plane.ledger._db.close()
+    plane, calls = _reopen(tmp_path / "n", "shadow", apps := [])
+    client = TestClient(apps[0])
+    state = client.get("/v1/responses", headers=h["auditor"]).json()
+    assert state["owed"] == ["c"] and sorted(state["contained"]) == ["a", "b"]
+    r = client.post("/v1/release", json={"agent_class": "c", "step_up": step_up(h["operator"])}, headers=h["operator"])
+    assert (r.status_code, r.json()["outcome"]) == (200, "cancelled") and calls == []

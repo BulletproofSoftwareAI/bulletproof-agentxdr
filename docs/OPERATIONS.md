@@ -56,7 +56,8 @@ node's `AGENTXDR_DATA_DIR`, and once more with `--tenant <id>` for each business
 `ledger intact` (exit 0) on a ledger that holds records means that `node.key` signed all of them.
 `ledger BROKEN at seq 1` (exit 1) means that it is not the key that signed the ledger, that record 1 is
 damaged, or that the key was already replaced once before: do not start the node until you know which.
-An empty ledger is `intact` with any key.
+An empty ledger is `intact` with any key. With `--tenant` an empty one is refused (exit 2), because
+nothing in it shows whose it is.
 
 Environment. With the standalone install (`install.sh` or `compose.yaml`), put these in
 the `.env` file beside `compose.yaml` and run `docker compose up -d` there. The compose
@@ -538,6 +539,9 @@ and the node's stderr names the file.
     before anything is sent, keep the broker settings and:
     1. Start in shadow mode, which sends no freeze, and make room: cancel owed freezes that are no longer
        needed (`POST /v1/release`, outcome `cancelled`), at least as many as the warning names.
+       If all of them are still needed, freeze such a class at the broker yourself, check there that it is
+       frozen, and only then cancel it here. The cancellation sends nothing, so the freeze at the broker
+       stays, but it is not listed as contained here: lift it later at the broker.
     2. Start in shadow mode again. This start takes up what was left out. If it still prints the
        second warning, go back to step 1.
     3. Cancel the freeze that had been left out, if it is no longer needed.

@@ -41,7 +41,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   of that run. A record whose content cannot be read is named on stderr too, as unreadable.
   See "An altered response record" in `docs/OPERATIONS.md`.
 - One record whose content cannot be read no longer makes `GET /v1/responses`, `/v1/alerts`, `/v1/holds` and
-  `/v1/verdicts` answer 500. It is left out of the list; `verify-ledger` and the start name it.
+  `/v1/verdicts` answer 500. It is left out of the list; `verify-ledger` finds the damage.
 - `serve` and `init node` no longer make a new `node.key` beside a ledger that holds records. They stop and say to restore
   the key from the same backup. The same when a ledger or a business unit's folder cannot be read. A first start, with no
   ledger or an empty one, makes the key as before. A different key is still not noticed at start: "Run" in

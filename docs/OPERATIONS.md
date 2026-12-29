@@ -461,7 +461,9 @@ and the node's stderr names the file.
   from the same backup.
 - **A ledger without its node key.** `node.key is missing, but <ledger> is not an empty ledger`:
   `serve` and `init node` make a key only when no ledger, the default tenant's or a business
-  unit's, holds a record. A new key would not be the one that signed those records. Put `node.key`
+  unit's, holds a record. A new key would not be the one that signed those records. `cannot be read`
+  in place of `is not an empty ledger`: the named file or folder may hold one. Let the node's account
+  read it first; if no ledger is in it, the node then makes a key. Put `node.key`
   back from the same backup as the ledger, with `privacy.key` (a new privacy key is made if it is
   missing, and content digests then no longer match the older ones). If the key is lost for good,
   move `ledger.db*` out of the data dir, and those of each business unit out of its folder, and
@@ -497,16 +499,29 @@ and the node's stderr names the file.
 - **An altered response record.** The node acts on these (an owed freeze is sent to the broker), so at
   start each one needs its own valid signature by this node's key. Any other is left out, and the
   start prints `warning: <ledger>: N response record(s) are not as this node signed them` with their
-  record numbers. All other response records count as before.
+  record numbers. All other response records count as before. A record whose `kind` column was altered
+  and whose content still says `response` is named too.
+  - Before you freeze or lift anything because of this, compare three things for the class: whether the
+    broker has it frozen now, who froze it and why (the broker's own log and the freeze's reason), and
+    whether that reason still holds (the alert and the steps in this ledger, or in a backup from before
+    the damage). Neither the class nor the outcome in an altered record is proof. While you are not
+    sure, leave a freeze in place.
   - A freeze owed in such a record is not sent, because the class it names may not be the one that was
     owed. Look at what led to it, and freeze the class at the broker yourself if it is still needed.
   - A release or a cancellation in such a record does not count. An owed freeze it had cancelled can be
-    sent again in enforce mode, and a class it had released is listed as contained again. Release the
-    class once more if it should be free.
-  - A class contained in such a record is not listed as contained. Lift that freeze at the broker.
+    sent again in enforce mode, and a class it had released is listed as contained again. If the
+    comparison shows that it should be free, release it once more.
+  - A class contained in such a record is not listed as contained and cannot be released here. The
+    freeze at the broker stays, and it may still be needed: damage to the signature alone leaves the
+    decision as it was. Lift it at the broker only when the comparison shows that its reason is gone.
+  - If a cancellation is left out, more freezes can be owed than the 1000 the node keeps. It drops the
+    newest above that, counts them as `pending_dropped` and prints a second warning with their classes:
+    freeze them at the broker yourself if they are still needed.
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
-  - A record altered so that it no longer counts as a response is not named at start. `verify-ledger`
-    finds it.
+    With business units it does not start while the last record of the default ledger is one of those:
+    `chain is broken at record` N.
+  - A record altered so that neither its column nor its content says `response` is not named at start.
+    `verify-ledger` finds it.
 - A folder or file of another account: do not repair the files in place, copy them. A copy is a
   new file with no other name, so nothing outside changes owner.
   1. Stop the node.
@@ -998,7 +1013,7 @@ each as its own `response` record with `retry: true`, and only in enforce mode
 (a node restarted in shadow keeps what it owes but does not act). Owed freezes
 are rebuilt from the ledger at start (not from
 [an altered record](#a-ledger-or-folder-the-node-refuses)), at most 1000 are kept (more are counted
-as `pending_dropped`), and one whose playbook no longer contains after a
+as `pending_dropped`, and named on stderr if that happens at start), and one whose playbook no longer contains after a
 content change is dropped. The health detail shows how many classes are
 contained and how many freezes are owed.
 

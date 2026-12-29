@@ -73,9 +73,9 @@ class SigningKey:
         return cls(private)
 
     @classmethod
-    def load_or_create(cls, path: Path, signed: Callable[[], Optional[Path]] = lambda: None) -> "SigningKey":
+    def load_or_create(cls, path: Path, signed: Callable[[], Optional[str]] = lambda: None) -> "SigningKey":
         """``ValueError`` when it can be neither read nor made, or when it is missing and ``signed``
-        names a ledger that is not empty: a new key would not be the one that signed its records."""
+        says which ledger is not empty: a new key would not be the one that signed its records."""
         try:
             with one_at_a_time(Path(path).parent):
                 if Path(path).exists():
@@ -87,8 +87,8 @@ class SigningKey:
                     return key
         except (OSError, ValueError, TypeError) as err:  # TypeError: a key with a password
             raise ValueError(f"{path} cannot be used: {getattr(err, 'strerror', None) or 'not a node key'}") from None
-        raise ValueError(f"{path} is missing, but {ledger} is not an empty ledger, and its records were signed with that "
-                         f"key. No new key was made: restore {Path(path).name} from the same backup as the ledger (see "
+        raise ValueError(f"{path} is missing, but {ledger}. The records of a ledger are signed with that key, so "
+                         f"no new one was made: restore {Path(path).name} from the same backup as the ledger (see "
                          f"\"A ledger without its node key\" in docs/OPERATIONS.md)")
 
     def save(self, path: Path) -> None:

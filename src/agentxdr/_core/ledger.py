@@ -304,22 +304,29 @@ def read_rows(path: Path) -> list[Any]:
         raise ValueError(f"{path} was not checked: {why}") from None
 
 
-def first_not_empty(paths: Iterable[Path]) -> Optional[Path]:
-    """The first of these ledger files that holds a record, or that cannot be read and so may
-    hold one; None when each is absent or empty. Opened read-only."""
-    for path in paths:
-        try:
-            if not path.exists() or not path.stat().st_size:
+def first_not_empty(paths: Iterable[Path]) -> Optional[str]:
+    """Says which of these ledger files is the first that holds a record, or that cannot be read and so
+    may hold one; None when each is absent or empty. Opened read-only."""
+    path: Any = None
+    try:
+        for path in paths:
+            try:
+                if not path.stat().st_size:
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
             try:
-                if (db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()
+                # SQLite finds a table whatever the case of its name.
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records' COLLATE NOCASE").fetchone()
                         and db.execute("SELECT 1 FROM records LIMIT 1").fetchone()):
-                    return path
+                    return f"{path} is not an empty ledger"
             finally:
                 db.close()
-        except (OSError, sqlite3.Error):
-            return path
+    except OSError as err:
+        return f"{err.filename or path} cannot be read ({err.strerror}) and may be or hold a ledger that is not empty"
+    except sqlite3.Error as err:
+        return f"{path} cannot be read ({err}) and may be a ledger that is not empty"
     return None
 
 

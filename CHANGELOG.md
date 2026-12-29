@@ -19,6 +19,8 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 - **`GET /v1/playbooks` has no `memory_link` any more**, since memory rollback is not available.
 - **A node whose `node.key` was replaced at some time** leaves out the response records from before that, and says so at
   each start: freezes owed in them are not sent, and classes contained in them are not listed. Compare with the broker.
+  With business units, such a node does not start as long as the last record of the default ledger is from before the
+  replacement (`chain is broken at record`); this is not new.
 
 ### Fixed
 
@@ -35,9 +37,11 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
   any other unreadable file.
 - A freeze owed in a response record that was altered is no longer sent to the broker after a start. The node leaves out
   each response record that does not carry its own valid signature, says so on stderr with the record numbers, and sends
-  the other owed freezes as before. See "An altered response record" in `docs/OPERATIONS.md`.
+  the other owed freezes as before. If more are then owed than the 1000 it keeps, it counts and names those it drops.
+  See "An altered response record" in `docs/OPERATIONS.md`.
 - `serve` and `init node` no longer make a new `node.key` beside a ledger that holds records. They stop and say to restore
-  the key from the same backup. A first start, with no ledger or an empty one, makes the key as before.
+  the key from the same backup. The same when a ledger or a business unit's folder cannot be read. A first start, with no
+  ledger or an empty one, makes the key as before.
 - Error lines about the alert threshold, the SIEM settings and Memgraph name the old `AGENTDR_` setting when that is the
   one that is set.
 - Started as a Uvicorn factory (`agentxdr.server:build_app`), the node also logs its mode and warns about business units

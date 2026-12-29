@@ -58,6 +58,7 @@ import os
 import re
 import sys
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -604,9 +605,15 @@ class Config:
     def tenant_ledger_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "ledger.db"
 
-    def ledger_paths(self) -> list[Path]:
-        """The default tenant's ledger and each business unit's there is: one node key signs them all."""
-        return [self.ledger_path, *sorted(self.tenants_dir.glob("*/ledger.db"))]
+    def ledger_paths(self) -> Iterator[Path]:
+        """Where the default tenant's ledger and each business unit's are, if there: one node key signs
+        them all. ``OSError`` when the tenants folder is there and cannot be listed."""
+        yield self.ledger_path
+        try:
+            folders = sorted(self.tenants_dir.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        yield from (d / "ledger.db" for d in folders)
 
     def tenant_privacy_key_path(self, tenant: str) -> Path:
         return self.tenant_dir(tenant) / "privacy.key"

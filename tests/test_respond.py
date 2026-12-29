@@ -771,3 +771,63 @@ def test_an_altered_cancellation_leaves_the_signed_freeze_owed(tmp_path, monkeyp
     _alter(tmp_path / "n", seq, "false positive", "true positive")
     plane, _ = _reopen(tmp_path / "n")
     assert set(plane.responses.link.pending) == {"a"} and f"left out: {seq}." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["check", "Response"])
+def test_a_response_whose_kind_column_was_altered_is_named(tmp_path, monkeypatch, capsys, kind):
+    """The signed body still says that it is a response."""
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "first")
+    altered = _owe(plane, "owed-class")
+    plane.ledger.append("check", {"note": {"kind": "response"}})  # not one: only its content says so
+    plane.ledger._db.close()
+    db = sqlite3.connect(tmp_path / "n" / "ledger.db")
+    db.execute("DROP TRIGGER records_no_update")
+    db.execute("UPDATE records SET kind = ? WHERE seq = ?", (kind, altered))
+    db.commit()
+    db.close()
+    capsys.readouterr()
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"first"}
+    assert err.count("\n") == 1 and f"left out: {altered}." in err, err
+
+
+def test_an_owed_freeze_that_no_longer_fits_at_start_is_counted_and_named(tmp_path, monkeypatch, capsys):
+    """Without the altered cancellation, one class more is owed than the node keeps."""
+    import agentxdr.respond.playbooks as pbmod
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    _owe(plane, "a")
+    _owe(plane, "b")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")
+    plane.responses.release("a", actor="oncall", reason="false positive")
+    seq = plane.ledger.head()
+    _owe(plane, "c")
+    plane.ledger._db.close()
+    plane, _ = _reopen(tmp_path / "n")  # control: all that is owed fits
+    assert set(plane.responses.link.pending) == {"b", "c"} and capsys.readouterr().err == ""
+    plane.ledger._db.close()
+    _alter(tmp_path / "n", seq, "false positive", "true positive")
+    plane, _ = _reopen(tmp_path / "n")
+    err = capsys.readouterr().err
+    assert set(plane.responses.link.pending) == {"a", "b"} and plane.engine.counters["pending_dropped"] == 1
+    assert err.count("\n") == 2 and "1 owed freeze(s)" in err and err.endswith("yourself if still needed: 'c'\n"), err
+
+
+def test_an_owed_freeze_fits_again_when_a_later_record_makes_room(tmp_path, monkeypatch, capsys):
+    import agentxdr.respond.playbooks as pbmod
+    node(tmp_path, monkeypatch)
+    plane, _ = _reopen(tmp_path / "n")
+    for cls in "abc":
+        _owe(plane, cls)
+    plane.ledger.append("response", {"playbook": "contain-exfiltration", "steps": [
+        {"action": "contain", "target": {"agent_class": "a"}, "outcome": "contained"}]})
+    plane.ledger._db.close()
+    monkeypatch.setattr(pbmod, "MAX_PENDING", 2)
+    capsys.readouterr()
+    plane, _ = _reopen(tmp_path / "n")
+    assert set(plane.responses.link.pending) == {"b", "c"} and capsys.readouterr().err == ""

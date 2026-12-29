@@ -535,22 +535,16 @@ and the node's stderr names the file.
     classes: freeze them at the broker yourself if they are still needed. This is for the current run
     only. The records stay in the ledger, so once others are settled, a later start takes such a freeze
     up again and sends it in enforce mode, even if you have lifted it at the broker in the meantime.
-    In the run that left it out it cannot be cancelled (`POST /v1/release` answers 409). To get rid of it
-    before anything is sent, keep the broker settings and:
-    1. Start in shadow mode, which sends no freeze, and cancel every owed freeze that is no longer needed
-       (`POST /v1/release`, outcome `cancelled`). That makes room. Do not cancel one that
-       `GET /v1/responses` also names under `contained`: that would lift its freeze at the broker.
-       - If you cancelled at least one, go on with step 2, even if the warning names more than that.
-       - If there was none to cancel, start in enforce mode once: the node sends the freezes it kept, and
-         not the ones it left out. It sends them only as agent steps come in, up to 5 with each, so an
-         idle node sends nothing. When `owed` is empty, stop the node and go on with step 2. Do not let
-         it start in enforce mode again before that: such a start would take up and send others too.
-    2. Start in shadow mode again. This start takes up what was left out. If it still prints the
-       second warning, go back to step 1.
-    3. Cancel the freezes that had been left out and are no longer needed.
-    4. Check that `owed` in `GET /v1/responses` names only classes that you want
-       frozen.
-    5. Only then start in enforce mode.
+    In the run that left it out it cannot be cancelled (`POST /v1/release` answers 409).
+    - To cancel before anything is sent, start in shadow mode with the broker settings kept: it sends no
+      freeze. Settle each class in `owed` (`GET /v1/responses`) that should be free with
+      `POST /v1/release`. That makes room, and the next start in shadow mode takes up what was left out.
+      Repeat until the second warning is gone and `owed` names only classes that should be frozen. Then
+      start in enforce mode.
+    - This does not always work: there may be nothing to settle, or the broker refuses to lift a freeze
+      that is no longer there (502). Then a start in enforce mode sends the freezes that are owed, also
+      for a class that should be free. They go out as agent steps come in, up to 5 with each. Lift such a
+      freeze with `POST /v1/release` as soon as `contained` names the class and `owed` no longer does.
   - A node whose `node.key` was replaced at some time leaves out every response record from before that.
     With business units it does not start while the last record of the default ledger is one of those:
     `chain is broken at record` N.

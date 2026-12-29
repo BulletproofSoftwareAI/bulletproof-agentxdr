@@ -881,7 +881,7 @@ def test_an_owed_freeze_fits_again_when_a_later_record_makes_room(tmp_path, monk
 
 
 def test_the_way_out_for_a_freeze_that_did_not_fit(tmp_path, monkeypatch, capsys):
-    """The steps of docs/OPERATIONS.md, "An altered response record", through the API."""
+    """docs/OPERATIONS.md, "An altered response record": cancel in shadow mode, through the API."""
     import agentxdr.respond.playbooks as pbmod
     _, h, _ = node(tmp_path, monkeypatch)
     plane, _ = _reopen(tmp_path / "n")
@@ -919,7 +919,7 @@ def test_the_way_out_for_a_freeze_that_did_not_fit(tmp_path, monkeypatch, capsys
 
 
 def test_the_way_out_when_every_owed_freeze_is_still_needed(tmp_path, monkeypatch, capsys):
-    """The other way in step 1 of those steps: one start in enforce mode settles what was kept, and only that."""
+    """The same place, nothing to settle: enforce mode sends what was kept, and a sent freeze can be lifted."""
     import agentxdr.respond.playbooks as pbmod
     _, h, _ = node(tmp_path, monkeypatch)
     plane, _ = _reopen(tmp_path / "n")
@@ -941,3 +941,5 @@ def test_the_way_out_when_every_owed_freeze_is_still_needed(tmp_path, monkeypatc
     assert state["owed"] == ["c"] and sorted(state["contained"]) == ["a", "b"]
     r = client.post("/v1/release", json={"agent_class": "c", "step_up": step_up(h["operator"])}, headers=h["operator"])
     assert (r.status_code, r.json()["outcome"]) == (200, "cancelled") and calls == []
+    r = client.post("/v1/release", json={"agent_class": "a", "step_up": step_up(h["operator"])}, headers=h["operator"])
+    assert (r.status_code, r.json()["outcome"]) == (200, "released") and calls == [("/v1/unfreeze", "a")]

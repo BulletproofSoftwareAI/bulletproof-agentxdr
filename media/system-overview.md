@@ -1,6 +1,6 @@
 # bulletproof-agentxdr: System Overview Briefing
 
-This briefing describes version **0.5.1**. The slide deck and the video beside it were made for 0.4.5. The [README](../README.md), [docs/OPERATIONS.md](../docs/OPERATIONS.md) and [CHANGELOG.md](../CHANGELOG.md) are the reference.
+This briefing and the slide deck beside it describe version **0.5.2**. The video was made for 0.4.5. The [README](../README.md), [docs/OPERATIONS.md](../docs/OPERATIONS.md) and [CHANGELOG.md](../CHANGELOG.md) are the reference.
 
 ## Executive Summary
 

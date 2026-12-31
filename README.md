@@ -5,8 +5,8 @@ Formerly AgentDR (renamed 2026-12-11: AgentXDR = agent extended detection and re
 ![bulletproof-agentxdr — overview](docs/media/infographic.png)
 
 > 📺 **Media:** a generated slide deck, explainer video, and briefing document live in
-> [`media/`](media/). The deck, the video and the overview image above describe version 0.4.5, the
-> briefing document 0.5.1; this README and [CHANGELOG.md](CHANGELOG.md) are current.
+> [`media/`](media/). The overview image above, the deck and the briefing document describe
+> version 0.5.2, the video 0.4.5; this README and [CHANGELOG.md](CHANGELOG.md) are current.
 
 The agent detection-and-response control plane (AIEM + ADR) for the Bulletproof
 suite — it records every agent interaction as structured, identity-bound,

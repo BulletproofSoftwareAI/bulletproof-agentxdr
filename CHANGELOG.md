@@ -6,6 +6,10 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ## Unreleased
 
+### Changed
+
+- **New overview picture, briefing and slide deck.** They describe 0.5.2 (before: 0.4.5). The video is still the one for 0.4.5.
+
 ### Fixed
 
 - `agentxdr serve` refuses a tokens file that cannot be looked at, for example in a folder the node may not open, in one

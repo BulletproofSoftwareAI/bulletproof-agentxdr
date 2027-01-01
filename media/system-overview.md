@@ -50,7 +50,7 @@ One repository, five components over a shared core:
 | :--- | :--- | :--- | :--- |
 | **0** | Collector, canonical schema, signed ledger, console, token auth, content minimization | **Shipped** | `collector/`, `normalizer/`, `_core/`, `auth.py`, `privacy.py` |
 | **1** | Correlation graph, three-tier detection, alerting, analyst console | **Shipped, shadow by default** | `graph/`, `detect/`, `alerts.py`, `console/` |
-| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped, except memory rollback, which is not available yet** | `respond/`, `cases.py` |
+| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped** (memory is not rolled back) | `respond/`, `cases.py` |
 | **3** | Delegation detections, alert export to a SIEM, forensic replay, business units | **Shipped** | `detect/delegation.py`, `siem.py`, `replay.py`, `tenancy.py` |
 
 #### Detection Catalog

@@ -8,6 +8,9 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 
 ### Changed
 
+- **Memory rollback is no longer planned.** The documents promised it for later; they now say what the node does:
+  it detects a poisoned memory write, alerts when it is read again, and changes nothing in a memory server. The node behaves as before.
+- The roadmap in `docs/PRD.md` marks phases 0 to 3 as shipped and describes what was built.
 - **New overview picture, briefing and slide deck.** They describe 0.5.2 (before: 0.4.5). The video is still the one for 0.4.5.
 
 ### Fixed

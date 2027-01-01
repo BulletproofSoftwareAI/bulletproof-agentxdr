@@ -89,7 +89,7 @@ Detections are versioned content mapped to [MITRE ATLAS](https://atlas.mitre.org
 | Data exfiltration | Sensitive data to an untrusted sink (email, URL, lower-trust agent) | Data-flow / IFC + sink allowlist + classifier | Block + revoke token | OWASP LLM02/06 |
 | Excessive agency | Irreversible, financial, publish or delete action without authorization | Consequence-class policy + step-up gate | Require human approval | OWASP Excessive Agency |
 | Goal drift | Actions not traceable to the original objective | Trajectory evaluation vs task intent (LLM judge) | Alert + freeze session | ATLAS |
-| Memory poisoning | False facts written to persistent memory, later recalled as instruction | Write-time validation + provenance tag carried to recall | Quarantine the write, roll back | OWASP Agentic |
+| Memory poisoning | False facts written to persistent memory, later recalled as instruction | Write-time validation + provenance tag carried to recall | Detect the write, alert on a later read | OWASP Agentic |
 | Runaway loop / cost | Repeated identical steps; cost or call-rate spike | Threshold + anomaly | Throttle, freeze session | Operational |
 | Multi-agent cascade | One compromised agent steering others over A2A | Correlation across the delegation graph | Contain identity, cut A2A edges | ATLAS (agentic gap) |
 | Credential / secret handling | Secrets in prompts, logs, or outbound payloads | Pattern + classifier | Redact, block, alert | OWASP LLM02 |
@@ -98,7 +98,7 @@ Detections are versioned content mapped to [MITRE ATLAS](https://atlas.mitre.org
 
 Response is graduated, and the choice of inline versus out-of-band is made per consequence class, never globally.
 
-- **Response taxonomy, in order of force:** alert → human step-up → freeze session → narrow token scope → revoke token → roll back memory writes → quarantine identity.
+- **Response taxonomy, in order of force:** alert → human step-up → freeze session → narrow token scope → revoke token → quarantine identity. AgentXDR does not roll back memory writes: it detects them and changes nothing in a memory server.
 - **Inline, fail-closed** on irreversible, financial, and exfiltration actions: the broker holds the action until a verdict returns. **Out-of-band, fail-open** on read-only steps: observe and react, with no latency tax on the common path.
 - **The kill switch is identity-bound.** Revoke the AAB capability and the agent loses authority everywhere at once, including mid-chain across A2A. This is the single most important enforcement primitive, and the reason the AIEM and the broker ship together.
 - **Gap to close now:** the suite's existing hook-based gate fails open on uncertain verdicts — correct for a developer governance gate, wrong as the default for consequential actions. Action-tiering makes the fail stance explicit per class.
@@ -125,10 +125,10 @@ Roughly 70% of the primitives already exist. The work is unification into one na
 
 Each phase is independently useful and shippable. A2A-first matches the broker's own phasing.
 
-1. **Phase 0 — Telemetry spine.** Canonical schema, runtime emitters (OTel GenAI), signed append-only store, read-only trace and console reusing the Conductor dashboard. Implements the logging controls; gives immediate forensic value with zero enforcement risk.
-2. **Phase 1 — Detection.** Tiered engine (deterministic policy → behavioral baseline → LLM judge), threat catalog mapped to ATLAS/OWASP, session correlation in Memgraph, alerting. Implements the detect-and-alert controls.
-3. **Phase 2 — Response (ADR).** Graduated playbooks, AAB integration for identity-bound containment, action-tiered fail stance, memory rollback, human step-up, case management.
-4. **Phase 3 — Multi-agent & scale.** A2A and delegation-graph detections, SIEM federation, multi-tenant (business-unit) deployment, forensic replay.
+1. **Phase 0 — Telemetry spine (shipped).** Canonical schema, a collector for OTel GenAI spans and event-router events, signed append-only ledger, read-only trace and console. Implements the logging controls; gives immediate forensic value with zero enforcement risk.
+2. **Phase 1 — Detection (shipped, shadow mode by default).** Tiered engine (deterministic policy → session correlation and behavioral thresholds → LLM judge), threat catalog mapped to ATLAS/OWASP, session graph (in memory, or in Memgraph), alerting, analyst console. Implements the detect-and-alert controls.
+3. **Phase 2 — Response (ADR) (shipped).** Playbooks, AAB integration for identity-bound containment, action-tiered fail stance, human step-up, case management.
+4. **Phase 3 — Multi-agent & scale (shipped).** A2A and delegation-graph detections, SIEM federation, multi-tenant (business-unit) deployment, forensic replay.
 
 ## Differentiators and moat
 

@@ -51,7 +51,10 @@ def test_release_scans_every_platform_before_it_pushes_any():
         built = [b for b in builds if b < i and steps[b]["with"].get("tags") == ref]
         assert len(built) == 1, f"{ref} is not built exactly once before its scan"
         build = steps[built[0]]["with"]
-        assert build["load"] is True and build["context"] == steps[push]["with"]["context"]
+        # Apart from where the result goes and what describes it, both builds have the same inputs.
+        output = {"load", "push", "tags", "labels", "platforms", "provenance"}
+        same = [{k: v for k, v in b.items() if k not in output} for b in (build, steps[push]["with"])]
+        assert build["load"] is True and same[0] == same[1]
         assert at("docker/setup-qemu-action")[0] < built[0] and i < push
         for step in (steps[built[0]], steps[i], steps[push]):
             assert "if" not in step and "continue-on-error" not in step

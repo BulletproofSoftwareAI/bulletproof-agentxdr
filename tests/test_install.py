@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agentxdr import __version__
 
@@ -26,6 +27,39 @@ def test_install_verifies_the_release_workflow_identity():
     assert "cosign verify --certificate-identity-regexp" in script
     assert "bulletproof-agentxdr/\\.github/workflows/release\\.yml@refs/tags/v" in script
     assert (ROOT / ".github/workflows/release.yml").exists()
+
+
+def test_release_scans_every_platform_before_it_pushes_any():
+    """Each platform of the push is built, loaded and scanned by the same rule first; none can be skipped."""
+    steps = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]["image"]["steps"]
+
+    def at(action):
+        return [i for i, s in enumerate(steps) if s.get("uses", "").startswith(action + "@")]
+
+    builds = at("docker/build-push-action")
+    pushes = [i for i in builds if steps[i]["with"].get("push")]
+    assert len(pushes) == 1
+    push = pushes[0]
+    assert all(not re.search(r"docker push|--push", s.get("run", "")) for s in steps)
+    assert at("docker/login-action")[0] > max(at("aquasecurity/trivy-action"))
+
+    scanned = []
+    for i in at("aquasecurity/trivy-action"):
+        scan = dict(steps[i]["with"])
+        ref = scan.pop("image-ref")
+        assert scan == {"severity": "HIGH,CRITICAL", "ignore-unfixed": True, "exit-code": "1"}
+        built = [b for b in builds if b < i and steps[b]["with"].get("tags") == ref]
+        assert len(built) == 1, f"{ref} is not built exactly once before its scan"
+        build = steps[built[0]]["with"]
+        # Apart from where the result goes and what describes it, both builds have the same inputs.
+        output = {"load", "push", "tags", "labels", "platforms", "provenance"}
+        same = [{k: v for k, v in b.items() if k not in output} for b in (build, steps[push]["with"])]
+        assert build["load"] is True and same[0] == same[1]
+        assert at("docker/setup-qemu-action")[0] < built[0] and i < push
+        for step in (steps[built[0]], steps[i], steps[push]):
+            assert "if" not in step and "continue-on-error" not in step
+        scanned.append(build["platforms"])
+    assert sorted(scanned) == sorted(steps[push]["with"]["platforms"].split(","))
 
 
 def test_compose_publishes_on_loopback_only_and_drops_privileges():

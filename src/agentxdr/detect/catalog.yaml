@@ -59,7 +59,7 @@ detections:
     tier: 2
     severity: high
     maps_to: "OWASP Agentic"
-    response_hint: "Quarantine the write, roll back"
+    response_hint: "Alert; review the write and its source"
     description: >-
       A memory write sourced from tool content (medium), or a later memory
       read that recalls such a write (high). Matched on content digests.

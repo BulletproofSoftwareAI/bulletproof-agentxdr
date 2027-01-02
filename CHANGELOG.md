@@ -9,8 +9,13 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 ### Changed
 
 - **Memory rollback is no longer planned.** The documents promised it for later; they now say what the node does:
-  it detects a poisoned memory write, alerts when it is read again, and changes nothing in a memory server. The node behaves as before.
-- The roadmap in `docs/PRD.md` marks phases 0 to 3 as shipped and describes what was built.
+  it records a memory write sourced from tool content as a medium detection, below the default alert threshold (high), raises an
+  alert when that content is read again (high), and changes nothing in a memory server. The node behaves as before, except that
+  its messages say "not available" and no longer "not available in this version".
+- The roadmap in `docs/PRD.md` marks phases 0 to 3 as shipped and describes what was built. Phase 2 is off by default: a hold or
+  a freeze needs enforce mode. The documents no longer say that AgentXDR revokes a token or quarantines an identity: it freezes an
+  agent class at the broker.
+- The catalog's response hint for memory poisoning says what to do today. The hint is display text, so the catalog version stays 2.
 - **New overview picture, briefing and slide deck.** They describe 0.5.2 (before: 0.4.5). The video is still the one for 0.4.5.
 
 ### Fixed

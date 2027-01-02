@@ -27,7 +27,7 @@ One repo, five components, each a standalone package over a shared core:
 - **detect** — tiered engine: deterministic policy → session/behavioral → local LLM judge, over a versioned catalog. *(Phase 1)*
 - **respond** — graduated, identity-bound response via the broker: playbooks alert
   everywhere and, in enforce mode with a broker link, freeze the agent class the broker bound the caller to;
-  a person's approve or reject of a held step at the broker is recorded as a signed verdict. *(Phase 2, in progress)*
+  a person's approve or reject of a held step at the broker is recorded as a signed verdict. *(Phase 2)*
 
 `src/agentxdr/_core/` is the proto-`bulletproof-core`: `canonical`, `ids`,
 `crypto`, `ledger`, `wire` — vendored from the broker, destined for a shared
@@ -37,7 +37,7 @@ package both components depend on.
 
 1. Emit from the runtime, never self-reported by the agent.
 2. Provenance is a first-class field — it is what makes injection detectable.
-3. Contain by identity, not by process — the broker revokes the capability.
+3. Contain by identity, not by process — the broker freezes the agent's class.
 4. Fail-closed on irreversible/financial actions, fail-open on read-only.
 5. Shadow by default — detections measure before they act.
 6. Standards-native — OTel GenAI on the wire, portable to any backend.
@@ -123,7 +123,7 @@ and the design, [docs/specs/2026-12-21-agentxdr-multi-tenant-spec.md](docs/specs
 | --- | --- | --- |
 | 0 | Collector, canonical schema, signed ledger, read-only console, token auth, content minimization — **shipped** | `src/agentxdr/` |
 | 1 | Correlation graph, tiered detection (3 tiers), 9-behavior catalog, alerting, analyst console — **shipped, shadow by default** | `graph/`, `detect/`, `alerts.py`, `console/` |
-| 2 | Response via broker freeze/escalations, playbooks, step-up, cases — **shipped**. AgentXDR alerts on poisoned memory and does not roll memory back | `respond/`, `cases.py` |
+| 2 | Response via broker freeze/escalations, playbooks, step-up, cases — **shipped, off by default**: shadow mode records and alerts, and holds or freezes nothing. A freeze needs enforce mode and a broker link, and only the exfiltration playbook freezes an agent class. A memory write sourced from tool content is a medium detection, below the default alert threshold (high); a later read of it is high and alerts. Memory is not rolled back | `respond/`, `cases.py` |
 | 3 | **Shipped:** A2A/delegation detections (six catalog rows), SIEM federation (OTLP and syslog alert export), forensic replay (`agentxdr replay`), multi-tenant business units (per-tenant ledgers and planes), and the `zero-siblings` CI job | `detect/`, `siem.py`, `replay.py`, `tenancy.py`, `tests/conftest.py` |
 
 Released: **0.5.2** (phases 0 and 1, feed pullers, standalone install, signed image, health/v1; renamed from AgentDR in 0.4.0; unverified and unbound callers are not filed under the agent they name; enforce mode holds unlabeled, irreversible, financial and exfiltration steps, and `POST /v1/check` answers the broker's hold check; phase 2: response playbooks, class containment through the broker, and people's verdicts on held steps; 0.4.6: `AGENTXDR_MODE` and every other setting in the standalone install now reach the container, and an unknown mode is refused; 0.4.7: the installer keeps the node's files on the data volume and never starts a new node over existing files; 0.4.8: the node refuses to start with its state off the data volume; 0.4.9: `install.sh --tokens-out FILE` writes new tokens to a 0600 file instead of printing them, and the installer and the node check the data volume more strictly; 0.5.0: business units, delegation detections, alert export to OTLP and syslog, forensic replay, the `analyst` role, alert triage and cases, step-up on `POST /v1/release`, and one rule for the mode; read "Before you upgrade" first; 0.5.1: long steps are judged in parts, a step the judge did not see whole is recorded, and decimal token counts are accepted; 0.5.2: a response record without the node's own valid signature is left out at start, a ledger that holds records but has no `node.key` stops the start instead of getting a new key, and installer fixes; read "Before you upgrade" first) — see [CHANGELOG.md](CHANGELOG.md).

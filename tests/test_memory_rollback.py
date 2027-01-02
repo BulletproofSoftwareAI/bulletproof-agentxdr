@@ -1,4 +1,4 @@
-"""C2.4: memory rollback as a response playbook action. Not available in this version: no
+"""C2.4: memory rollback as a response playbook action. Not available: no
 setting and no shipped playbook reaches this code (test_memory_rollback_unavailable.py).
 
 A memory write sourced from tool content (``memory_poisoning`` on a ``memory_write``

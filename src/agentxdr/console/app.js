@@ -28,7 +28,7 @@ const FEED_LIMIT = 500;
 const ALERT_LIMIT = 200;
 const REFRESH_MS = 15000;
 const LIST_LIMIT = 200;
-// Memory rollback is not available in this version: its panel stays hidden and its routes are not called.
+// Memory rollback is not available: its panel stays hidden and its routes are not called.
 const MEMORY_ROLLBACK = false;
 const SEVERITIES = ['high', 'medium', 'low'];
 const RANK = { low: 0, medium: 1, high: 2 };

@@ -25,7 +25,7 @@ tokens writes no file. Any other argument is refused.
 | `judge` | no | `off` if not configured; `degraded` after a failed call (tier 3 is skipped until it answers); names how many steps were not or only partly judged |
 | `broker_feed`, `router_feed` | no | `off` if not configured; `degraded` with the error class and cursor after a failed pull |
 | `containment` | no | `off` with no broker link; `degraded` after a failed freeze or unfreeze (a broker refusal is named) |
-| `memory_rollback` | no | always `off`: memory rollback is not available in this version |
+| `memory_rollback` | no | always `off`: memory rollback is not available |
 | `alert_webhook` | no | `off` if not configured; `degraded` after a failed delivery |
 | `siem_otlp`, `siem_syslog` | no | `off` if not configured; `degraded` after a failed export (see [SIEM export](#siem-export)) |
 
@@ -103,7 +103,7 @@ when the node does not answer after a change.
 | `AGENTXDR_BROKER_URL` | — | broker base URL; when set, its decision feed is pulled, and with a containment token playbooks can freeze agents there |
 | `AGENTXDR_BROKER_TOKEN` | — | bearer token for the broker; the feed needs the `auditor` role |
 | `AGENTXDR_BROKER_CONTAIN_TOKEN` | — (alert-only) | broker token with the `responder` role only (brokers after 0.3.1), used only for `/v1/freeze` and `/v1/unfreeze` of an agent class. Responder-only is required for release on brokers after 0.4.0: an `operator` token there still freezes, but the broker refuses its unfreeze (step-up required). `operator` works for both only on brokers 0.4.0 and older, and is the only choice on 0.3.1 and older (see [Response playbooks](#response-playbooks)) |
-| `AGENTXDR_MEMORY_ROLLBACK` | unset | memory rollback is not available in this version: leave it unset or `off`. Any other value is refused at startup |
+| `AGENTXDR_MEMORY_ROLLBACK` | unset | memory rollback is not available: leave it unset or `off`. Any other value is refused at startup |
 | `AGENTXDR_ROUTER_URL` | — | event-router base URL; when set, its routing log is pulled |
 | `AGENTXDR_ROUTER_TOKEN` | — | event-router's token (its `EVENT_ROUTER_TOKEN`) |
 | `AGENTXDR_FEED_INTERVAL_S` | `5` | seconds between pulls of each feed, 0 or more |
@@ -1089,8 +1089,11 @@ release lifts that freeze too.
 
 ### Memory rollback
 
-AgentXDR does not roll back memory. A poisoned memory write is detected and alerted on
-(playbook `alert-memory-poisoning`); AgentXDR hides or changes nothing in a memory server.
+AgentXDR does not roll back memory. A memory write sourced from tool content is recorded as a
+medium detection, which is below the default alert threshold (`high`). A later read of the same
+content is a high detection and raises an alert. To be alerted on the write too, set
+`AGENTXDR_ALERT_THRESHOLD=medium`, which applies to every detection. The playbook
+`alert-memory-poisoning` records both; AgentXDR hides or changes nothing in a memory server.
 `GET /v1/memory/rollbacks` and `POST /v1/memory/rollbacks/{id}/undo` answer 501.
 A step may name the ids it wrote (`bulletproof.memory_ids` in an OTel span, `memory_ids` in
 an event-router payload: 1 to 1000 printable strings of up to 128 characters; a malformed

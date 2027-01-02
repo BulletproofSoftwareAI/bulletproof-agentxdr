@@ -24,7 +24,7 @@ from agentxdr.server import build_app
 
 ROOT = Path(__file__).resolve().parents[1]
 CONSOLE = ROOT / "src" / "agentxdr" / "console"
-GONE = "memory rollback is not available in this version"
+GONE = "memory rollback is not available"
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +124,7 @@ def test_health_says_off_and_stays_ok(tmp_path):
     c, _ = _node(tmp_path, [])
     doc = c.get("/health").json()
     check = next(x for x in doc["checks"] if x["name"] == "memory_rollback")
-    assert (check["status"], check["detail"]) == ("off", "not available in this version")
+    assert (check["status"], check["detail"]) == ("off", "not available")
     assert doc["status"] == "ok"
 
 

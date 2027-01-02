@@ -472,10 +472,10 @@ def _masked(resp, ids: list[str]) -> tuple[int, str, str]:
 
 
 def _not_available(path: str, resp) -> bool:
-    """Memory rollback is not available in this version: its routes give every tenant this one
+    """Memory rollback is not available: its routes give every tenant this one
     answer. The linked node of the tests has it on, so the sweep also covers their real answers."""
     return (path.startswith("/v1/memory/rollbacks") and resp.status_code == 501
-            and resp.json() == {"detail": "memory rollback is not available in this version"})
+            and resp.json() == {"detail": "memory rollback is not available"})
 
 
 def sweep(client: TestClient, seeds: dict[str, Seed], app) -> list[str]:

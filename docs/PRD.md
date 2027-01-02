@@ -33,7 +33,7 @@ The two camps do not talk to each other, and that seam is the product. Observabi
 
 AgentXDR is the missing middle — a security operations and response layer for agents. It takes the observability camp's trace/span telemetry as its event feed, folds the guardrails camp's semantic detection in as one tier of its engine, and adds the two things nobody ships: session-level correlation bound to identity, and graduated response.
 
-The idea that ties it together: **containment acts on identity, not on a process.** Agents are ephemeral and distributed; you cannot reliably kill one. But if every consequential action requires a short-lived capability from the Agent Authorization Broker, then revoking that capability is an instant, A2A-wide kill switch. The AIEM is the brain that decides; the broker is the hand that enforces. They are co-designed — which is what makes this defensible rather than a reskinned trace viewer.
+The idea that ties it together: **containment acts on identity, not on a process.** Agents are ephemeral and distributed; you cannot reliably kill one. But if every consequential action requires a short-lived capability from the Agent Authorization Broker, then freezing the agent's class there is an instant, A2A-wide kill switch. The AIEM is the brain that decides; the broker is the hand that enforces. They are co-designed — which is what makes this defensible rather than a reskinned trace viewer.
 
 ## Goals and non-goals
 
@@ -64,7 +64,7 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
 
 Component detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Telemetry flows up from the agents into the plane; the plane's verdict flows back to the broker, which contains the agent by revoking its capability — not by stopping a process. The broker already sits in the action path, so every consequential action can be gated or cut there.
+Telemetry flows up from the agents into the plane; the plane's verdict flows back to the broker, which contains the agent by freezing its class — not by stopping a process. The broker already sits in the action path, so every consequential action can be gated or cut there.
 
 ## Canonical agent-event schema
 
@@ -127,7 +127,7 @@ Each phase is independently useful and shippable. A2A-first matches the broker's
 
 1. **Phase 0 — Telemetry spine (shipped).** Canonical schema, a collector for OTel GenAI spans and event-router events, signed append-only ledger, read-only trace and console. Implements the logging controls; gives immediate forensic value with zero enforcement risk.
 2. **Phase 1 — Detection (shipped, shadow mode by default).** Tiered engine (deterministic policy → session correlation and behavioral thresholds → LLM judge), threat catalog mapped to ATLAS/OWASP, session graph (in memory, or in Memgraph), alerting, analyst console. Implements the detect-and-alert controls.
-3. **Phase 2 — Response (ADR) (shipped, off by default).** Playbooks, AAB integration for identity-bound containment, action-tiered fail stance, human step-up, case management. Shadow mode, the default, records and alerts, and holds or freezes nothing. Containment needs enforce mode and a broker link, and only the exfiltration playbook freezes an agent class.
+3. **Phase 2 — Response (ADR) (shipped; holds and freezes are off by default).** Playbooks, AAB integration for identity-bound containment, action-tiered fail stance, human step-up, case management. Shadow mode, the default, records and alerts, and holds or freezes nothing. Containment needs enforce mode and a broker link, and only the exfiltration playbook freezes an agent class.
 4. **Phase 3 — Multi-agent & scale (shipped).** A2A and delegation-graph detections, SIEM federation, multi-tenant (business-unit) deployment, forensic replay.
 
 ## Differentiators and moat

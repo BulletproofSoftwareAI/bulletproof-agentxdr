@@ -52,7 +52,7 @@ playbooks:
   - id: alert-indirect-injection
     signals: [indirect_injection]
     actions: [alert]
-    description: The hold (DEC-07) stops the consequential step; step-up arrives with C2.5.
+    description: The hold (DEC-07) stops the consequential step; a person decides at the broker.
 
   - id: alert-scope-violation
     signals: [scope_violation]

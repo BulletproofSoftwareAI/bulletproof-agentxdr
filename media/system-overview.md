@@ -4,7 +4,7 @@ This briefing and the slide deck beside it describe version **0.5.2**. The video
 
 ## Executive Summary
 
-**bulletproof-agentxdr** (named **AgentDR** until **2026-12-11**) is the agent detection-and-response control plane (**AIEM** + **ADR**) of the Bulletproof suite. It records agent activity in a signed ledger, detects dangerous behavior across a session, and contains it by revoking an agent's authority at a companion authorization broker, not by killing a process.
+**bulletproof-agentxdr** (named **AgentDR** until **2026-12-11**) is the agent detection-and-response control plane (**AIEM** + **ADR**) of the Bulletproof suite. It records agent activity in a signed ledger, detects dangerous behavior across a session, and contains it by freezing the agent's class at a companion authorization broker, not by killing a process.
 
 **bulletproof-agentxdr** is the "brain" (it observes and decides) and **bulletproof-authz-broker** is the "hand" (it enforces). AgentXDR also runs alone: it then detects, records and alerts, and answers its callers whether a step must wait.
 
@@ -50,7 +50,7 @@ One repository, five components over a shared core:
 | :--- | :--- | :--- | :--- |
 | **0** | Collector, canonical schema, signed ledger, console, token auth, content minimization | **Shipped** | `collector/`, `normalizer/`, `_core/`, `auth.py`, `privacy.py` |
 | **1** | Correlation graph, three-tier detection, alerting, analyst console | **Shipped, shadow by default** | `graph/`, `detect/`, `alerts.py`, `console/` |
-| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped, off by default**: shadow mode records and alerts only (memory is not rolled back) | `respond/`, `cases.py` |
+| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped; holds and freezes are off by default**: shadow mode records and alerts only (memory is not rolled back) | `respond/`, `cases.py` |
 | **3** | Delegation detections, alert export to a SIEM, forensic replay, business units | **Shipped** | `detect/delegation.py`, `siem.py`, `replay.py`, `tenancy.py` |
 
 #### Detection Catalog

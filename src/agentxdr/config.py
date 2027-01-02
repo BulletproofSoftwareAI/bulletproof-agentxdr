@@ -17,8 +17,7 @@ AGENTXDR_BROKER_CONTAIN_TOKEN  bearer token for containment at the broker
                     but its unfreeze needs a step-up AgentXDR cannot send, so release
                     fails; operator on 0.3.1 and older. Unset = alert-only; with it,
                     the broker URL and enforce mode, playbooks can freeze an agent
-AGENTXDR_MEMORY_ROLLBACK  memory rollback is not available in this version: unset
-                    or off; any other value is refused at startup
+AGENTXDR_MEMORY_ROLLBACK  memory rollback is not available: unset or off; any other value is refused at startup
 AGENTXDR_ROUTER_URL    event-router base url; set it to pull the routing log
 AGENTXDR_ROUTER_TOKEN  bearer token for event-router
 AGENTXDR_FEED_INTERVAL_S  seconds between feed pulls (default 5)
@@ -160,10 +159,10 @@ def mode_line() -> str:
 
 
 def refuse_memory_rollback(value: str | None) -> bool:
-    """Memory rollback is not available in this version: always False, and any value but
+    """Memory rollback is not available: always False, and any value but
     empty or ``off`` is refused, so nobody believes it runs."""
     if (value or "").strip().lower() not in ("", "off"):
-        raise SettingError(f"memory rollback is not available in this version: remove {_named('MEMORY_ROLLBACK')} "
+        raise SettingError(f"memory rollback is not available: remove {_named('MEMORY_ROLLBACK')} "
                            f"or set it to off (it is {value!r})")
     return False
 
@@ -375,7 +374,7 @@ class Config:
     broker_contain_token: str | None = None
     memory_url: str | None = None
     memory_key: str | None = field(default=None, repr=False)  # can retire any memory at the bridge (read + rollback grants)
-    memory_rollback: bool = False  # not available in this version: no setting turns it on (tests of the code do)
+    memory_rollback: bool = False  # not available: no setting turns it on (tests of the code do)
     console_idle_s: int = DEFAULT_CONSOLE_IDLE_S
     console_origins: frozenset[str] = field(default_factory=frozenset)
     export_min_interval_s: float = 10.0

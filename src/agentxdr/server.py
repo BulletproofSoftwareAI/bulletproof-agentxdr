@@ -24,7 +24,7 @@ Phase 0 surface (role required; see :mod:`agentxdr.auth`):
   GET  /v1/responses       reader              playbook responses, and the classes contained / owed now
   GET  /v1/playbooks       reader              the loaded response playbooks
   POST /v1/release         operator + step-up  unfreeze an agent class this node froze, or cancel an owed freeze
-  GET  /v1/memory/rollbacks, POST /v1/memory/rollbacks/{id}/undo  501: memory rollback is not available in this version
+  GET  /v1/memory/rollbacks, POST /v1/memory/rollbacks/{id}/undo  501: memory rollback is not available
   GET  /v1/cases           reader              cases (?status= open | closed)
   POST /v1/cases           analyst | operator  open a case from alerts and/or sessions (signed case record)
   GET  /v1/cases/{id}      reader              one case: state, notes, and its timeline from the ledger
@@ -331,7 +331,7 @@ class Plane:
         if node_links and config.broker_url and config.broker_contain_token:
             link.responder = Responder(config.broker_url, config.broker_contain_token, enforce=True,
                                        client=broker_client)
-        # Memory rollback (C2.4) is not available in this version: no setting makes
+        # Memory rollback (C2.4) is not available: no setting makes
         # config.memory_rollback true, no shipped playbook names it, and both routes answer 501.
         memory = MemoryLink(enabled=config.memory_rollback)
         if node_links and config.memory_url and config.memory_key:
@@ -685,7 +685,7 @@ class Plane:
         memory = self.responses.memory
         if not memory.enabled:
             checks.append({"name": "memory_rollback", "status": "off",
-                           "detail": "not available in this version"})
+                           "detail": "not available"})
         elif not memory.configured:
             checks.append({"name": "memory_rollback", "status": "off", "detail": "not configured (no memory link)"})
         elif memory.last_ok is False:
@@ -1397,7 +1397,7 @@ def build_app(config: Config | None = None, tokens: TokenStore | None = None,
 
     def memory_rollback_or_501() -> None:
         if not config.memory_rollback:
-            raise HTTPException(501, "memory rollback is not available in this version")
+            raise HTTPException(501, "memory rollback is not available")
 
     @app.get("/v1/memory/rollbacks")
     def memory_rollbacks(s: Scope = reader) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 """The shipped playbooks with the ``rollback`` action on memory poisoning.
 
-Memory rollback is not available in this version, so no shipped playbook names the action
+Memory rollback is not available, so no shipped playbook names the action
 (tests/test_memory_rollback_unavailable.py). Its code stays in the tree and stays tested,
 with these."""
 

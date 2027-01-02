@@ -4,7 +4,7 @@ This briefing and the slide deck beside it describe version **0.5.2**. The video
 
 ## Executive Summary
 
-**bulletproof-agentxdr** (named **AgentDR** until **2026-12-11**) is the agent detection-and-response control plane (**AIEM** + **ADR**) of the Bulletproof suite. It records agent activity in a signed ledger, detects dangerous behavior across a session, and contains it by revoking an agent's authority at a companion authorization broker, not by killing a process.
+**bulletproof-agentxdr** (named **AgentDR** until **2026-12-11**) is the agent detection-and-response control plane (**AIEM** + **ADR**) of the Bulletproof suite. It records agent activity in a signed ledger, detects dangerous behavior across a session, and contains it by freezing the agent's class at a companion authorization broker, not by killing a process.
 
 **bulletproof-agentxdr** is the "brain" (it observes and decides) and **bulletproof-authz-broker** is the "hand" (it enforces). AgentXDR also runs alone: it then detects, records and alerts, and answers its callers whether a step must wait.
 
@@ -29,7 +29,7 @@ It starts in **shadow** mode: it records what it would hold or contain and stops
 
 1. **Emit from the runtime, never self-reported by the agent:** telemetry comes from the runtime that executes the step.
 2. **Provenance is a first-class field:** knowing where an instruction came from is what makes injection detectable.
-3. **Contain by identity, not by process:** the broker revokes the capability.
+3. **Contain by identity, not by process:** the broker freezes the agent's class.
 4. **Fail-closed on irreversible/financial actions, fail-open on read-only:** in enforce mode these steps are held, while read-only steps go on.
 5. **Shadow by default:** detections measure before they act.
 6. **Standards-native:** OpenTelemetry (**OTel**) GenAI attributes on the wire.
@@ -50,7 +50,7 @@ One repository, five components over a shared core:
 | :--- | :--- | :--- | :--- |
 | **0** | Collector, canonical schema, signed ledger, console, token auth, content minimization | **Shipped** | `collector/`, `normalizer/`, `_core/`, `auth.py`, `privacy.py` |
 | **1** | Correlation graph, three-tier detection, alerting, analyst console | **Shipped, shadow by default** | `graph/`, `detect/`, `alerts.py`, `console/` |
-| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped, except memory rollback, which is not available yet** | `respond/`, `cases.py` |
+| **2** | Hold checks, playbooks, containment through the broker, verdict records, alert triage, cases | **Shipped; holds and freezes are off by default**: shadow mode records and alerts only (memory is not rolled back) | `respond/`, `cases.py` |
 | **3** | Delegation detections, alert export to a SIEM, forensic replay, business units | **Shipped** | `detect/delegation.py`, `siem.py`, `replay.py`, `tenancy.py` |
 
 #### Detection Catalog
@@ -97,6 +97,7 @@ Settings are environment variables, in `~/agentxdr/.env` for the standard instal
 
 * **Holds:** in enforce mode, a caller that waits for the answer (`POST /v1/ingest/router`, `POST /v1/ingest/otel`, `POST /v1/check`) is told to hold a tool call without a consequence label, an irreversible or financial step, and data exfiltration. AgentXDR answers; the caller or the broker is what stops the step. A step pulled from a feed has already happened and is never held.
 * **Containment:** in enforce mode, with a broker URL and a containment token, exfiltration freezes the caller's agent **class** at the broker. It needs a tier-1 detection on a step from the broker's feed whose caller the broker bound to that class. Every other playbook only alerts.
+* **Memory poisoning:** a memory write sourced from tool content is recorded as a medium detection, below the default alert threshold (high). A later read of it is high and raises an alert.
 * **Caller attribution:** a caller the broker could not verify or bind is filed as `unverified:<name>`, never as the agent it names. The agent name in a step sent over HTTP is not checked, so such a step never causes containment.
 * **Content:** prompt and tool text is read in memory at ingest. The ledger keeps keyed digests, not the text.
 * **Alerts and cases:** alerts can be triaged, grouped into cases, and exported with the signed records so that they verify offline.
@@ -119,7 +120,7 @@ Settings are environment variables, in `~/agentxdr/.env` for the standard instal
 *Context:* the line under the README's title. The rename came with version `0.4.0`; the old names of settings and commands work until `0.6.0`.
 
 ### 3. Containment by Identity
-> "Contain by identity, not by process — the broker revokes the capability."
+> "Contain by identity, not by process — the broker freezes the agent's class."
 
 *Context:* the third core principle. Many agents can share one process, so stopping a process is the wrong tool.
 

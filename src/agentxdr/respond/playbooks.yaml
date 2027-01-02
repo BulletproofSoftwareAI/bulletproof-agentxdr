@@ -7,15 +7,15 @@
 #
 #   alert     record that the step was alerted on (or that its detections were
 #             below AGENTXDR_ALERT_THRESHOLD); runs in every deployment
-#   rollback  memory rollback: not available in this version, and named by no playbook
+#   rollback  memory rollback: not available, and named by no playbook
 #   contain   freeze the caller's agent class at the authz broker
 #             (POST /v1/freeze). Only acts in enforce mode with
 #             AGENTXDR_BROKER_URL and AGENTXDR_BROKER_CONTAIN_TOKEN set;
 #             otherwise it is recorded as would_contain / not acted, so a
 #             standalone node is alert-only.
 #
-# Order of force: alert, contain. The rest of the
-# PRD's ladder (memory rollback, revoke, quarantine) arrives with the tasks that build it; an
+# Order of force: alert, contain. Of the rest of the PRD's ladder, revoke and
+# quarantine are not built, and memory rollback is not planned; an
 # action name this version cannot run is refused when the file loads, never
 # skipped silently. Human step-up (C2.5) is the broker's escalation, recorded
 # from its feed, not an action here.
@@ -52,7 +52,7 @@ playbooks:
   - id: alert-indirect-injection
     signals: [indirect_injection]
     actions: [alert]
-    description: The hold (DEC-07) stops the consequential step; step-up arrives with C2.5.
+    description: The hold (DEC-07) stops the consequential step; a person decides at the broker.
 
   - id: alert-scope-violation
     signals: [scope_violation]

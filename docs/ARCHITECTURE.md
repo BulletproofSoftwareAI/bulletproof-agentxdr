@@ -1,7 +1,7 @@
 # Architecture
 
 Telemetry flows up from the agents into the plane; the plane's verdict flows
-back to the broker, which contains the agent by revoking its capability.
+back to the broker, which contains the agent by freezing its class.
 
 ```
 agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer ─▶ ledger

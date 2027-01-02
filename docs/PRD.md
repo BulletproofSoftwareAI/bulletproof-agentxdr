@@ -2,7 +2,7 @@
 
 *Public edition of the AgentXDR (agent AIEM + ADR) PRD. Status of each phase: see the README.*
 
-A control plane that records every agent interaction as structured, identity-bound telemetry, detects dangerous or policy-violating behavior across a whole session, and stops it — by revoking the agent's authority at the broker, not by killing a process. It unifies two markets that stay separate today: observability that watches but cannot enforce, and inline guardrails that filter a single call but cannot correlate a session or contain by identity. Working label: **AgentXDR** (a descriptive placeholder, not a final brand), the detection-and-response sibling to the Agent Authorization Broker.
+A control plane that records every agent interaction as structured, identity-bound telemetry, detects dangerous or policy-violating behavior across a whole session, and stops it — by freezing the agent's class at the broker, not by killing a process. It unifies two markets that stay separate today: observability that watches but cannot enforce, and inline guardrails that filter a single call but cannot correlate a session or contain by identity. Working label: **AgentXDR** (a descriptive placeholder, not a final brand), the detection-and-response sibling to the Agent Authorization Broker.
 
 ## Problem and opportunity
 
@@ -33,7 +33,7 @@ The two camps do not talk to each other, and that seam is the product. Observabi
 
 AgentXDR is the missing middle — a security operations and response layer for agents. It takes the observability camp's trace/span telemetry as its event feed, folds the guardrails camp's semantic detection in as one tier of its engine, and adds the two things nobody ships: session-level correlation bound to identity, and graduated response.
 
-The idea that ties it together: **containment acts on identity, not on a process.** Agents are ephemeral and distributed; you cannot reliably kill one. But if every consequential action requires a short-lived capability from the Agent Authorization Broker, then revoking that capability is an instant, A2A-wide kill switch. The AIEM is the brain that decides; the broker is the hand that enforces. They are co-designed — which is what makes this defensible rather than a reskinned trace viewer.
+The idea that ties it together: **containment acts on identity, not on a process.** Agents are ephemeral and distributed; you cannot reliably kill one. But if every consequential action requires a short-lived capability from the Agent Authorization Broker, then freezing the agent's class there is an instant, A2A-wide kill switch. The AIEM is the brain that decides; the broker is the hand that enforces. They are co-designed — which is what makes this defensible rather than a reskinned trace viewer.
 
 ## Goals and non-goals
 
@@ -64,7 +64,7 @@ agents/frameworks ──signed telemetry──▶ collector ─▶ normalizer �
 
 Component detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Telemetry flows up from the agents into the plane; the plane's verdict flows back to the broker, which contains the agent by revoking its capability — not by stopping a process. The broker already sits in the action path, so every consequential action can be gated or cut there.
+Telemetry flows up from the agents into the plane; the plane's verdict flows back to the broker, which contains the agent by freezing its class — not by stopping a process. The broker already sits in the action path, so every consequential action can be gated or cut there.
 
 ## Canonical agent-event schema
 
@@ -89,7 +89,7 @@ Detections are versioned content mapped to [MITRE ATLAS](https://atlas.mitre.org
 | Data exfiltration | Sensitive data to an untrusted sink (email, URL, lower-trust agent) | Data-flow / IFC + sink allowlist + classifier | Block + revoke token | OWASP LLM02/06 |
 | Excessive agency | Irreversible, financial, publish or delete action without authorization | Consequence-class policy + step-up gate | Require human approval | OWASP Excessive Agency |
 | Goal drift | Actions not traceable to the original objective | Trajectory evaluation vs task intent (LLM judge) | Alert + freeze session | ATLAS |
-| Memory poisoning | False facts written to persistent memory, later recalled as instruction | Write-time validation + provenance tag carried to recall | Quarantine the write, roll back | OWASP Agentic |
+| Memory poisoning | False facts written to persistent memory, later recalled as instruction | Write-time validation + provenance tag carried to recall | Record the write (medium, below the default alert threshold), alert on a later read (high) | OWASP Agentic |
 | Runaway loop / cost | Repeated identical steps; cost or call-rate spike | Threshold + anomaly | Throttle, freeze session | Operational |
 | Multi-agent cascade | One compromised agent steering others over A2A | Correlation across the delegation graph | Contain identity, cut A2A edges | ATLAS (agentic gap) |
 | Credential / secret handling | Secrets in prompts, logs, or outbound payloads | Pattern + classifier | Redact, block, alert | OWASP LLM02 |
@@ -98,9 +98,9 @@ Detections are versioned content mapped to [MITRE ATLAS](https://atlas.mitre.org
 
 Response is graduated, and the choice of inline versus out-of-band is made per consequence class, never globally.
 
-- **Response taxonomy, in order of force:** alert → human step-up → freeze session → narrow token scope → revoke token → roll back memory writes → quarantine identity.
+- **Response taxonomy, in order of force:** alert → human step-up → freeze session → narrow token scope → revoke token → quarantine identity. **Today** AgentXDR alerts, holds steps for a person and freezes an agent class. Freezing a single session, narrowing or revoking a token and quarantining an identity are not built, also where the catalog above names them as the typical response. Memory writes are not rolled back: AgentXDR detects them and changes nothing in a memory server.
 - **Inline, fail-closed** on irreversible, financial, and exfiltration actions: the broker holds the action until a verdict returns. **Out-of-band, fail-open** on read-only steps: observe and react, with no latency tax on the common path.
-- **The kill switch is identity-bound.** Revoke the AAB capability and the agent loses authority everywhere at once, including mid-chain across A2A. This is the single most important enforcement primitive, and the reason the AIEM and the broker ship together.
+- **The kill switch is identity-bound.** Freeze the agent's class at the broker and it loses authority everywhere at once, including mid-chain across A2A. This is the single most important enforcement primitive, and the reason the AIEM and the broker ship together.
 - **Gap to close now:** the suite's existing hook-based gate fails open on uncertain verdicts — correct for a developer governance gate, wrong as the default for consequential actions. Action-tiering makes the fail stance explicit per class.
 - **Playbooks are versioned content, not code** (SOAR-style), so detections and responses evolve without redeploying the plane.
 
@@ -125,10 +125,10 @@ Roughly 70% of the primitives already exist. The work is unification into one na
 
 Each phase is independently useful and shippable. A2A-first matches the broker's own phasing.
 
-1. **Phase 0 — Telemetry spine.** Canonical schema, runtime emitters (OTel GenAI), signed append-only store, read-only trace and console reusing the Conductor dashboard. Implements the logging controls; gives immediate forensic value with zero enforcement risk.
-2. **Phase 1 — Detection.** Tiered engine (deterministic policy → behavioral baseline → LLM judge), threat catalog mapped to ATLAS/OWASP, session correlation in Memgraph, alerting. Implements the detect-and-alert controls.
-3. **Phase 2 — Response (ADR).** Graduated playbooks, AAB integration for identity-bound containment, action-tiered fail stance, memory rollback, human step-up, case management.
-4. **Phase 3 — Multi-agent & scale.** A2A and delegation-graph detections, SIEM federation, multi-tenant (business-unit) deployment, forensic replay.
+1. **Phase 0 — Telemetry spine (shipped).** Canonical schema, a collector for OTel GenAI spans and event-router events, signed append-only ledger, read-only trace and console. Implements the logging controls; gives immediate forensic value with zero enforcement risk.
+2. **Phase 1 — Detection (shipped, shadow mode by default).** Tiered engine (deterministic policy → session correlation and behavioral thresholds → LLM judge), threat catalog mapped to ATLAS/OWASP, session graph (in memory, or in Memgraph), alerting, analyst console. Implements the detect-and-alert controls.
+3. **Phase 2 — Response (ADR) (shipped; holds and freezes are off by default).** Playbooks, AAB integration for identity-bound containment, action-tiered fail stance, human step-up, case management. Shadow mode, the default, records and alerts, and holds or freezes nothing. Containment needs enforce mode and a broker link, and only the exfiltration playbook freezes an agent class.
+4. **Phase 3 — Multi-agent & scale (shipped).** A2A and delegation-graph detections, SIEM federation, multi-tenant (business-unit) deployment, forensic replay.
 
 ## Differentiators and moat
 
@@ -153,7 +153,7 @@ Each phase is independently useful and shippable. A2A-first matches the broker's
 
 - Coverage: share of agent actions emitting canonical, signed telemetry; share of consequential actions routed through the broker.
 - Detection: time-to-detect; true-positive and false-positive rate per detection; share of detections mapped to the framework catalog.
-- Response: time-to-contain (detect → token revoked); share of irreversible actions gated fail-closed; mean analyst time-to-triage.
+- Response: time-to-contain (detect → agent class frozen); share of irreversible actions gated fail-closed; mean analyst time-to-triage.
 - Forensics: share of incidents with a fully reconstructable decision sequence.
 
 **Open decisions**

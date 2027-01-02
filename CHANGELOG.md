@@ -4,6 +4,13 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
+## Unreleased
+
+### Security
+
+- The release workflow scans the arm64 image as well as the amd64 image before it pushes either one. A fixable HIGH or
+  CRITICAL vulnerability in either stops the release. Before, only amd64 was scanned.
+
 ## 0.5.3 — 2027-01-01 — what the response phase does, and a clear error for an unreadable tokens file
 
 ### Changed

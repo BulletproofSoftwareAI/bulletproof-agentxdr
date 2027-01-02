@@ -4,7 +4,7 @@ All notable changes to `bulletproof-agentxdr` are recorded here. The project fol
 [Semantic Versioning](https://semver.org/). The version has one source,
 `src/agentxdr/__init__.py` (`__version__`); `pyproject.toml` reads it.
 
-## Unreleased
+## 0.5.3 — 2027-01-01 — what the response phase does, and a clear error for an unreadable tokens file
 
 ### Changed
 
